@@ -11,6 +11,10 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+### Added: `convert_local`, a confined offline conversion entry
+
+- **`docparse/services/convert_local.ail`**: `main(req: {input: string, outDir: string}) ! {IO, FS}` converts one document to Markdown at `<outDir>/<file name>.md` through `parseDocumentPure`, for every format that needs no AI, network or subprocess (DOCX, PPTX, XLSX, ODF, EPUB, HTML, Markdown, CSV, email, RTF, text). Its effect row is only `{IO, FS}`, and the argument comes as one record through `--args-json`, so no `Env` is needed to read argv. A host that grants filesystem access alone can run it, and can check that from the type first: AILANG World's base run policy (`security_mode = "restricted"`, caps `[IO, FS]`) is the first such host. PDF and the other AI formats are refused (exit 1) with `parseDocumentPure`'s reason. `outDir` must be relative, with no `..` and no leading `-`. A refused or failed conversion writes nothing. The pure helpers carry 18 inline tests, and `markdownPath`'s `ensures` is Z3-verified. Measured on AILANG v0.64.1 under World's exact policy and scrubbed environment: seven formats converted in 0.4–0.6 s each, warm.
+
 ## [v0.61.0](https://github.com/sunholo-data/ailang-parse/compare/v0.60.0...v0.61.0) — 2026-11-27
 
 **Requires AILANG >= 0.61.0** (unchanged). The Floor Check job compiles against v0.61.0, and the package also builds on v0.64.x.
