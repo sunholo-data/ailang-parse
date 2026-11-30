@@ -13,7 +13,7 @@ module docparse/services/eml_parser
 import std/string (length, substring, find, split, join, trim, toLower, startsWith, endsWith, contains, chars, foldChars, charAt, intToStr, replace, decodeQuotedPrintable as builtinDecodeQP)
 import std/list (map, flatMap, filter, foldl, concat, reverse, length as listLength)
 import std/option (Option, Some, None)
-import std/bytes (fromBase64, toString as bytesToString, fromString as stringToBytes, fromInts, toInts)
+import std/bytes (fromBase64, toBase64, toString as bytesToString, fromString as stringToBytes, fromInts, toInts)
 import docparse/types/document (mkText, Block, TextBlock, HeadingBlock, SectionBlock, DocMetadata, emptyMetadata, mkSection, mkNamedSection)
 import docparse/services/html_parser (parseHtml)
 import docparse/services/csv_parser (parseCsv)
@@ -427,8 +427,39 @@ pure func emlResolvableExtension(mimeType: string) -> string {
   else if contains(mt, "wordprocessingml") then "docx"
   else if contains(mt, "spreadsheetml") then "xlsx"
   else if contains(mt, "presentationml") then "pptx"
+  else if mt == "message/rfc822" then "eml"
   else "bin"
 }
+
+-- The bytes of a message/rfc822 part, base64-encoded for attachment-data.
+--
+-- A forwarded message is parsed inline (its headers, body and nested
+-- attachments become blocks), but it is ALSO a file the reader may want back:
+-- the .eml a mail client would save. Every other kept attachment carries its
+-- bytes; this one only carried its meta line, so `--extract` had nothing to
+-- write. RFC 2046 §5.2.1 restricts message/rfc822 to 7bit/8bit/binary, where
+-- the part body IS the message; base64 is what real mailers send anyway, and
+-- its payload is already the encoding we store. Quoted-printable is decoded
+-- byte-wise first. Line endings are those of the parse (LF), since parseEml
+-- normalises CRLF before splitting.
+pure func emlRfc822DataBase64(body: string, encoding: string) -> string {
+  let enc = trim(toLower(encoding));
+  if enc == "base64" then emlStripBodyWhitespace(body)
+  else if enc == "quoted-printable" then toBase64(stringToBytes(builtinDecodeQP(body)))
+  else toBase64(stringToBytes(emlDropDelimiterNewline(body)))
+}
+
+-- The line break before a multipart delimiter belongs to the delimiter
+-- (RFC 2046 §5.1.1), not to the part. Drop exactly one trailing "\n" without
+-- substring, which is rune-indexed and would corrupt non-UTF-8 bytes (see
+-- emlSplitHeaderBody).
+pure func emlDropDelimiterNewline(body: string) -> string =
+  if endsWith(body, "\n") then
+    match reverse(split(body, "\n")) {
+      [] => body,
+      _ :: initRev => join("\n", reverse(initRev))
+    }
+  else body
 
 -- Check if a MIME type can be parsed inline (text-based attachments)
 pure func emlIsParseableMime(mimeType: string) -> bool {
@@ -467,6 +498,10 @@ pure func emlIsAttachmentPart(disposition: string, mimeType: string, filename: s
   if contains(toLower(disposition), "attachment") then true
   else if startsWith(mimeType, "multipart/") then false
   else if length(filename) > 0 then true
+  -- An encapsulated message with no disposition and no name (a client that
+  -- forwards "inline") is still a message: without this it fell through to
+  -- the binary placeholder and its whole content was dropped.
+  else if mimeType == "message/rfc822" then true
   else emlIsResolvableMime(mimeType)
 }
 
@@ -506,7 +541,15 @@ pure func emlParseMimePart(part: string) -> [Block] {
       let decoded = emlDecodeBody(splitResult.body, partEnc, partCharset);
       let parsedBlocks = emlParseAttachmentContent(decoded, mimeType);
       let metaBlock = mkText("${filename} (${mimeType})", "attachment-meta", 0);
-      [mkNamedSection("attachment", filename, metaBlock :: parsedBlocks)]
+      -- A forwarded message also keeps its bytes (data + ext, like any other
+      -- kept attachment), ahead of the parsed content so the meta/data/ext
+      -- triple reads the same as everywhere else. orchStripAttachmentData
+      -- removes them under --no-attachment-data and leaves the parse.
+      let dataBlocks = if mimeType == "message/rfc822" then
+        [mkText(emlRfc822DataBase64(splitResult.body, partEnc), "attachment-data", 0),
+         mkText(emlResolvableExtension(mimeType), "attachment-ext", 0)]
+        else [];
+      [mkNamedSection("attachment", filename, metaBlock :: concat(dataBlocks, parsedBlocks))]
     }
     else if emlIsResolvableMime(mimeType) then {
       -- Resolvable attachment (Office, PDF): preserve base64 for the second pass
@@ -1036,72 +1079,8 @@ pure func emlIsNotAttributionLine(line: string) -> bool {
 -- it. A golden-file diff would not have caught it either; the placeholder is
 -- perfectly well-formed output.
 
--- Find the first text block with a given style anywhere in a block tree.
-pure func emlTestFindStyle(blocks: [Block], style: string) -> string =
-  match blocks {
-    [] => "",
-    TextBlock(t) :: rest =>
-      if t.style == style then t.text else emlTestFindStyle(rest, style),
-    SectionBlock(s) :: rest => {
-      let inner = emlTestFindStyle(s.blocks, style);
-      if length(inner) > 0 then inner else emlTestFindStyle(rest, style)
-    },
-    _ :: rest => emlTestFindStyle(rest, style)
-  }
-
--- A one-part message around a base64 payload, with the headers passed in.
-pure func emlTestMessage(partHeaders: string, payload: string) -> string =
-  "From: sender@example.com\nSubject: Test\nContent-Type: multipart/mixed; boundary=\"B1\"\n\n--B1\nContent-Type: text/plain\n\nBody text.\n\n--B1\n${partHeaders}\nContent-Transfer-Encoding: base64\n\n${payload}\n\n--B1--\n"
-
--- The reported shape: iPhone Mail attaches a photo as `Content-Disposition:
--- inline`, which never reached the attachment branch at all, so the base64 was
--- discarded and `eparse attachments --extract` wrote nothing.
-export pure func testEmlInlineImageKeepsBytes() -> bool
-  tests [((), true)]
-{
-  let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAHAwqtQAAAABJRU5ErkJggg==";
-  let blocks = parseEml(emlTestMessage(
-    "Content-Type: image/png; name=\"image0.png\"\nContent-Disposition: inline; filename=\"image0.png\"", b64));
-  emlTestFindStyle(blocks, "attachment-data") == b64 &&
-  emlTestFindStyle(blocks, "attachment-ext") == "png" &&
-  emlTestFindStyle(blocks, "attachment-meta") == "image0.png (image/png)"
-}
-
--- The same image declared the conventional way must behave identically — the
--- bug report checked both and got the same empty parse from each, so a fix
--- that only handled `inline` would have been half a fix.
-export pure func testEmlAttachedImageKeepsBytes() -> bool
-  tests [((), true)]
-{
-  let b64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
-  let blocks = parseEml(emlTestMessage(
-    "Content-Type: image/gif; name=\"logo.gif\"\nContent-Disposition: attachment; filename=\"logo.gif\"", b64));
-  emlTestFindStyle(blocks, "attachment-data") == b64 &&
-  emlTestFindStyle(blocks, "attachment-ext") == "gif"
-}
-
--- HTML mail embeds images with a Content-ID and no filename anywhere. The
--- name has to come from somewhere, and the cid is what the body itself uses
--- to refer to the part.
-export pure func testEmlCidImageIsNamedFromContentId() -> bool
-  tests [((), true)]
-{
-  let b64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
-  let blocks = parseEml(emlTestMessage(
-    "Content-Type: image/jpeg\nContent-ID: <logo.9f@example.com>", b64));
-  emlTestFindStyle(blocks, "attachment-data") == b64 &&
-  emlTestFindStyle(blocks, "attachment-meta") == "logo.9f@example.com.jpg (image/jpeg)"
-}
-
--- Widening attachment detection must not swallow ordinary body text: a
--- text/plain part with no disposition and no name is the message, not a file.
-export pure func testEmlBodyTextIsNotAnAttachment() -> bool
-  tests [((), true)]
-{
-  let msg = "From: sender@example.com\nSubject: Test\nContent-Type: multipart/mixed; boundary=\"B1\"\n\n--B1\nContent-Type: text/plain\n\nJust a note.\n\n--B1--\n";
-  emlTestFindStyle(parseEml(msg), "attachment-data") == "" &&
-  emlTestFindStyle(parseEml(msg), "attachment-meta") == ""
-}
+-- The tests that parse whole messages live in eml_parser_tests (browser
+-- type-check budget); the two below exercise private helpers, so they stay.
 
 -- Extension mapping: the named exceptions, the subtype fallback that covers
 -- formats added after this was written, and the "+xml" trim.

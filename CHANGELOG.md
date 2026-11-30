@@ -11,6 +11,12 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+### Fixed: Maildir and extensionless messages parse as email; forwarded messages keep their bytes
+
+- A Maildir file (`1757340000.12345_1.host,U=42:2,S`) or an extensionless message was refused as format `unknown`, because content sniffing only knew binary magic numbers. `sniffFormat` now recognises an RFC 5322 header block when the extension routes nowhere, and the banner reports the sniffed format.
+- A forwarded message (`message/rfc822` attachment) now keeps its bytes as `attachment-data` (ext `eml`), so it can be extracted like any other attachment. The inline parse still descends into it. A nameless rfc822 part becomes `attachment.eml` instead of a placeholder.
+- This work was written on 2026-10-07 on `release/fidelity-email` but never reached `main`. v0.51.0 shipped that branch's DOCX/XLSX fidelity work by another route and left this part behind. `tests/test_eml_maildir_rfc822.sh` (16 checks) now runs in CI.
+
 ### Added: author comments and tracked changes from the CLI (#169)
 
 - **JSON block input**: a parse-output JSON file is accepted as input, so `docparse contract.json --convert contract.docx` writes real review markup. In DOCX, `change` blocks become `w:ins`/`w:del` and `comment` blocks become comments. In XLSX, comments become cell notes on the cell their `anchorText` names. In PPTX, they become slide comments. Parse output round-trips: comments and changes in `comments.docx`, `track_changes_move.docx`, `challenge_threaded_comments.xlsx` and `poi_comment.pptx` survive parse → JSON → same format → parse. Only a `.json` that loads as a block list takes this path; any other `.json` is parsed as text, as before.
