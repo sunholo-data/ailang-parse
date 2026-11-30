@@ -102,7 +102,7 @@ def run_docparse(image_path: Path, ai_model: str) -> dict | None:
     """Run DocParse on an image and return parsed JSON."""
     cmd = [
         "ailang", "run", "--entry", "main",
-        "--caps", "IO,FS,Env,AI",
+        "--caps", "IO,FS,Env,AI,Clock,Net,Process",
         "--ai", ai_model,
         "docparse/main.ail", str(image_path),
     ]

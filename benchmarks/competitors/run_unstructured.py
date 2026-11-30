@@ -86,9 +86,8 @@ def run_ailang(
     ext = filepath.suffix.lower()
     needs_ai = ext in PDF_EXTS or describe
 
-    caps = "IO,FS,Env"
-    if needs_ai:
-        caps += ",AI"
+    # main declares {IO, FS, AI, Env, Clock, Net, Process}; AILANG 1.0 refuses a partial grant.
+    caps = "IO,FS,Env,AI,Clock,Net,Process"
 
     cmd = ["ailang", "run", "--entry", "main", "--no-budgets", "--caps", caps]
     if needs_ai:

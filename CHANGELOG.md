@@ -11,6 +11,16 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+## [v0.62.0](https://github.com/sunholo-data/ailang-parse/compare/v0.61.0...v0.62.0) — 2026-11-30
+
+**Requires AILANG >= 0.61.0** (unchanged). Runs on AILANG 1.0.
+
+### Fixed: docparse starts on AILANG 1.0
+
+- AILANG 1.0 pre-flights an entrypoint's declared effect row against `--caps` and refuses a partial grant (`E_CAPS_MISSING`, v1.0.0-rc.1 decision D1). `docparse/main` declares `{IO, FS, AI, Env, Clock, Net, Process}`, but `assets/bin/docparse` granted `IO,FS,Env` (plus `AI,Clock` or `Process` per path) and the `[bin]` shims `IO,FS,Env` / `IO,FS,Env,Process`. On 1.0, every call failed at launch, including a plain `.eml` parse that uses none of the extra effects. 0.6x failed only when an ungranted effect was actually reached, which is why this went unnoticed.
+- All three `main.ail` invocations in the wrapper (`MAIN_CAPS`) and both `[bin]` shims now grant the full row. `--ai`, the process timeout and the batch path behave as before. Verified on AILANG v0.64.1 and v1.0.0-rc.1: single-file and batch `.eml` parse, `--eval` 68/68.
+- Least-privilege note: the deterministic path is now granted `AI`, `Net` and `Process` it does not use. Narrowing it again means a deterministic entry with a smaller declared row; `convert_local` (below) is the pattern.
+
 ### Added: `convert_local`, a confined offline conversion entry
 
 - **`docparse/services/convert_local.ail`**: `main(req: {input: string, outDir: string}) ! {IO, FS}` converts one document to Markdown at `<outDir>/<file name>.md` through `parseDocumentPure`, for every format that needs no AI, network or subprocess (DOCX, PPTX, XLSX, ODF, EPUB, HTML, Markdown, CSV, email, RTF, text). Its effect row is only `{IO, FS}`, and the argument comes as one record through `--args-json`, so no `Env` is needed to read argv. A host that grants filesystem access alone can run it, and can check that from the type first: AILANG World's base run policy (`security_mode = "restricted"`, caps `[IO, FS]`) is the first such host. PDF and the other AI formats are refused (exit 1) with `parseDocumentPure`'s reason. `outDir` must be relative, with no `..` and no leading `-`. A refused or failed conversion writes nothing. The pure helpers carry 18 inline tests, and `markdownPath`'s `ensures` is Z3-verified. Measured on AILANG v0.64.1 under World's exact policy and scrubbed environment: seven formats converted in 0.4–0.6 s each, warm.

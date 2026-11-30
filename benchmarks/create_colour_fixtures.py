@@ -220,7 +220,7 @@ def verify() -> int:
     outdir = REPO / "docparse" / "data"
     files = [OUT / f for f in FIXTURES]
     subprocess.run(
-        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env",
+        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
          "--max-recursion-depth", "50000", "--batch", "docparse/main.ail"]
         + [str(f) for f in files],
         cwd=REPO, check=True, capture_output=True,
