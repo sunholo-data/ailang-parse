@@ -161,7 +161,7 @@ def run_docparse(filepath: str, ai_model: str) -> dict | None:
         # (ailang_parse >= 0.21.0). Without it the run dies with
         # "effect 'Process' requires capability".
         "ailang", "run", "--entry", "main",
-        "--caps", "IO,FS,Env,AI,Process",
+        "--caps", "IO,FS,Env,AI,Clock,Net,Process",
         "--ai", ai_model,
         "docparse/main.ail", filepath,
     ]

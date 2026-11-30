@@ -31,7 +31,7 @@ OUTPUT_DIR = REPO_DIR / "docparse" / "data"
 def parse_file(filepath: Path) -> dict | None:
     """Run DocParse on a file and return the JSON output."""
     result = subprocess.run(
-        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,Process,Net,AI",
+        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
          "--max-recursion-depth", "50000",
          "docparse/main.ail", str(filepath)]
         # --deep resolves attachment bytes (Office + PDF); harmless for other formats

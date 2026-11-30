@@ -51,7 +51,7 @@ class DocParseAdapter(OfficeDocBenchAdapter):
         # main.ail writes beside the caller by default; pin it to OUTPUT_DIR.
         env = {**os.environ, "AILANG_NO_TRACE": "1", "DOCPARSE_OUTPUT_DIR": str(OUTPUT_DIR)}
         result = subprocess.run(
-            ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env",
+            ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
              "--max-recursion-depth", "50000",
              "docparse/main.ail", str(filepath)],
             capture_output=True, text=True, cwd=str(REPO_DIR),
@@ -82,7 +82,7 @@ class DocParseAdapter(OfficeDocBenchAdapter):
             env = {**os.environ, "AILANG_NO_TRACE": "1", "DOCPARSE_OUTPUT_DIR": tmpdir}
             cmd = [
                 "ailang", "run", "--batch", "--entry", "main",
-                "--caps", "IO,FS,Env", "--max-recursion-depth", "50000",
+                "--caps", "IO,FS,Env,AI,Clock,Net,Process", "--max-recursion-depth", "50000",
                 "docparse/main.ail",
             ] + [str(f) for f in filepaths]
 

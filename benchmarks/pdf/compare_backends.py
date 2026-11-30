@@ -87,7 +87,7 @@ def headings_from_markdown(md: str) -> tuple[str, list[str]]:
 def run_ailang_gemini(pdf: Path) -> tuple[str, list[str], float]:
     start = time.time()
     cmd = [
-        "ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI",
+        "ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
         "--ai", "gemini-3.5-flash-lite",
         "docparse/main.ail", str(pdf),
     ]
