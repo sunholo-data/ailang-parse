@@ -1,0 +1,93 @@
+module docparse/services/eml_rfc822_tests
+
+-- Inline tests for message/rfc822 attachments in eml_parser. They live in their
+-- own module so eml_parser stays under the browser's per-module type-check
+-- budget (tests/browser/module-budget.spec.ts, 100k steps); this module is not
+-- in the browser boot set.
+
+import std/string (contains, join)
+import std/list (flatMap, length as listLength)
+import std/bytes (fromBase64, toBase64, toString as bytesToString, fromString as stringToBytes)
+import std/option (Some, None)
+import docparse/types/document (Block, TextBlock, SectionBlock)
+import docparse/services/eml_parser (parseEml)
+
+-- The first text block with a given style anywhere in a block tree.
+pure func rfc822TestFindStyle(blocks: [Block], style: string) -> string =
+  match blocks {
+    [] => "",
+    TextBlock(t) :: rest =>
+      if t.style == style then t.text else rfc822TestFindStyle(rest, style),
+    SectionBlock(s) :: rest => {
+      let inner = rfc822TestFindStyle(s.blocks, style);
+      if inner != "" then inner else rfc822TestFindStyle(rest, style)
+    },
+    _ :: rest => rfc822TestFindStyle(rest, style)
+  }
+
+-- ============================================================
+-- Tests: message/rfc822 attachments keep their bytes
+-- ============================================================
+--
+-- A forwarded message got `attachment-meta` and its parsed content but no
+-- attachment-data, while a PDF beside it got all three — so the one
+-- attachment a reader most often wants back as a file could not be extracted.
+
+-- Every text block with a given style anywhere in a block tree, in order.
+pure func rfc822TestAllStyle(blocks: [Block], style: string) -> [string] =
+  flatMap(\b. match b {
+    TextBlock(t) => if t.style == style then [t.text] else [],
+    SectionBlock(s) => rfc822TestAllStyle(s.blocks, style),
+    _ => []
+  }, blocks)
+
+-- The forwarded message used by the tests below: invented people, example
+-- domains, and an attachment of its own so nested descent stays covered.
+pure func rfc822TestInnerMessage() -> string =
+  "From: Jordan Example <jordan@example.com>\nTo: Casey Sample <casey@example.org>\nSubject: Original notes\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"IN1\"\n\n--IN1\nContent-Type: text/plain\n\nThe original body.\n\n--IN1\nContent-Type: text/csv; name=\"figures.csv\"\nContent-Disposition: attachment; filename=\"figures.csv\"\n\na,b\n1,2\n\n--IN1--\n"
+
+pure func rfc822TestForward(partHeaders: string, payload: string) -> string =
+  "From: Riley Forwarder <riley@example.com>\nSubject: Fwd: Original notes\nContent-Type: multipart/mixed; boundary=\"OUT1\"\n\n--OUT1\nContent-Type: text/plain\n\nSee below.\n\n--OUT1\n${partHeaders}\n\n${payload}\n--OUT1--\n"
+
+-- base64-encoded rfc822 (what Gmail and Outlook send): the stored data is the
+-- payload itself, and the forwarded message is still parsed, nested
+-- attachment included.
+export pure func testEmlRfc822Base64KeepsBytes() -> bool
+  tests [((), true)]
+{
+  let b64 = toBase64(stringToBytes(rfc822TestInnerMessage()));
+  let blocks = parseEml(rfc822TestForward(
+    "Content-Type: message/rfc822\nContent-Disposition: attachment; filename=\"original.eml\"\nContent-Transfer-Encoding: base64", b64));
+  rfc822TestFindStyle(blocks, "attachment-data") == b64 &&
+  rfc822TestFindStyle(blocks, "attachment-ext") == "eml" &&
+  rfc822TestAllStyle(blocks, "attachment-meta") == ["original.eml (message/rfc822)", "figures.csv (text/csv)"] &&
+  contains(join("|", rfc822TestAllStyle(blocks, "Normal")), "The original body.")
+}
+
+-- 7bit rfc822 (the RFC 2046 form): the data decodes to exactly the
+-- encapsulated message — not the delimiter's line break after it.
+export pure func testEmlRfc822SevenBitKeepsBytes() -> bool
+  tests [((), true)]
+{
+  let inner = rfc822TestInnerMessage();
+  let blocks = parseEml(rfc822TestForward(
+    "Content-Type: message/rfc822\nContent-Disposition: attachment; filename=\"original.eml\"", inner));
+  let decoded = match fromBase64(rfc822TestFindStyle(blocks, "attachment-data")) {
+    Some(bytes) => bytesToString(bytes),
+    None => "<undecodable>"
+  };
+  decoded == inner &&
+  rfc822TestFindStyle(blocks, "attachment-ext") == "eml" &&
+  listLength(rfc822TestAllStyle(blocks, "attachment-meta")) == 2
+}
+
+-- A forwarded message with no disposition and no name used to become a
+-- `[attachment: message/rfc822, ...]` placeholder with its content dropped.
+export pure func testEmlRfc822InlineIsAnAttachment() -> bool
+  tests [((), true)]
+{
+  let blocks = parseEml(rfc822TestForward("Content-Type: message/rfc822", rfc822TestInnerMessage()));
+  rfc822TestFindStyle(blocks, "attachment-meta") == "attachment.eml (message/rfc822)" &&
+  rfc822TestFindStyle(blocks, "attachment-ext") == "eml" &&
+  contains(join("|", rfc822TestAllStyle(blocks, "Normal")), "The original body.")
+}

@@ -17,6 +17,15 @@ separately — see `sdks/` for per-SDK changelogs.
 - A forwarded message (`message/rfc822` attachment) now keeps its bytes as `attachment-data` (ext `eml`), so it can be extracted like any other attachment. The inline parse still descends into it. A nameless rfc822 part becomes `attachment.eml` instead of a placeholder.
 - This work was written on 2026-10-07 on `release/fidelity-email` but never reached `main`. v0.51.0 shipped that branch's DOCX/XLSX fidelity work by another route and left this part behind. `tests/test_eml_maildir_rfc822.sh` (16 checks) now runs in CI.
 
+### Added: author comments and tracked changes from the CLI (#169)
+
+- **JSON block input**: a parse-output JSON file is accepted as input, so `docparse contract.json --convert contract.docx` writes real review markup. In DOCX, `change` blocks become `w:ins`/`w:del` and `comment` blocks become comments. In XLSX, comments become cell notes on the cell their `anchorText` names. In PPTX, they become slide comments. Parse output round-trips: comments and changes in `comments.docx`, `track_changes_move.docx`, `challenge_threaded_comments.xlsx` and `poi_comment.pptx` survive parse → JSON → same format → parse. Only a `.json` that loads as a block list takes this path; any other `.json` is parsed as text, as before.
+- **CriticMarkup in Markdown**: `{++inserted++}`, `{--deleted--}` and `{>>comment<<}` in a paragraph parse to `Change` and `Comment` blocks, so `docparse review.md --convert review.docx` produces tracked changes and comments. Code fences are left alone.
+- **XLSX generator**: a sheet section's name becomes the sheet name, and its leading name heading is no longer written as an extra row. An XLSX → XLSX conversion used to rename every sheet `Sheet1…` and shift each table down one row. A cell holds one note: later comments on the same cell, such as a threaded reply, join it as `Author: text`.
+- **PPTX generator**: in a flat document (no slide sections), a comment becomes a slide comment on its slide instead of `[comment by …]` text.
+- Known limit: a tracked move is written as a delete/insert pair.
+- `benchmarks/check_authoring.py` (verify_generated L8) parses every authored file back. It fails on the pre-fix code (XLSX comments dropped, flat PPTX comments as text, plain `.json` refused).
+
 ### Changed: license is now FSL-1.1-ALv2
 
 - AILANG Parse moves from Apache 2.0 to the Functional Source License 1.1 with an Apache 2.0
