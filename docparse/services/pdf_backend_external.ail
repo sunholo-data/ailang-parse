@@ -37,7 +37,7 @@ import std/json (decode, getArray, getString, getInt, getBool, getNumber, getObj
 import std/option (Some, None, getOrElse)
 import std/list (map, any, length as listLength)
 import std/result (Result, Ok, Err)
-import std/string (length as strLength, join, contains)
+import std/string (length as strLength, join, contains, startsWith)
 import std/fs (fileExists)
 import std/package (assetPath)
 import pkg/sunholo/external_backend/runner (runJson, formatError, BackendError)
@@ -56,6 +56,9 @@ export type ExternalDocResult = {
 -- with no text of their own (only lines repeated on other pages, such as a
 -- stamp or page number) that are pictures of a page. `known` is false when no
 -- audit ran (docling, an adapter without it); nothing is concluded then.
+-- Invariant: `pages >= 0`. The two constructors keep it (pdfTextLayerUnknown
+-- and decodeTextLayer, which clamps the adapter's count), and the verdict
+-- functions below state it as `requires`.
 export type PdfTextLayer = {
   known: bool,
   pages: int,
@@ -292,7 +295,9 @@ pure func decodeMetadata(j: Json) -> DocMetadata = {
 -- Text-layer verdict (pure)
 -- =====================================================================
 
-export pure func pdfTextLayerUnknown() -> PdfTextLayer =
+export pure func pdfTextLayerUnknown() -> PdfTextLayer
+  ensures { result.pages >= 0 }
+=
   {known: false, pages: 0, textlessPages: [], distinctWords: 0,
    popplerPageWords: [], pdftotextPageWords: []}
 
@@ -331,16 +336,25 @@ export pure func pdfTextLayerSparseCore(pages: int, textless: int) -> bool
 =
   pages > 0 && pdfPagesWithText(pages, textless) * 10 <= pages
 
-export pure func pdfTextLayerSparse(t: PdfTextLayer) -> bool =
+export pure func pdfTextLayerSparse(t: PdfTextLayer) -> bool
+  requires { t.pages >= 0 }
+  ensures { result == false || (t.known && t.pages > 0) }
+=
   t.known && pdfTextLayerSparseCore(t.pages, listLength(t.textlessPages))
 
 -- Textless pages of a document that is NOT a scan as a whole: these succeed,
 -- with a warning naming the pages.
-export pure func pdfTextLayerPartialPages(t: PdfTextLayer) -> [int] =
+export pure func pdfTextLayerPartialPages(t: PdfTextLayer) -> [int]
+  requires { t.pages >= 0 }
+  ensures { t.known || listLength(result) == 0 }
+=
   if t.known && pdfTextLayerSparse(t) == false then t.textlessPages else []
 
 -- The machine-readable head of the sparse message. Stable: callers parse it.
-export pure func pdfTextLayerStats(t: PdfTextLayer) -> string =
+export pure func pdfTextLayerStats(t: PdfTextLayer) -> string
+  requires { t.pages >= 0 }
+  ensures { startsWith(result, "pages=") }
+=
   "pages=${show(t.pages)} pages_with_text=${show(pdfPagesWithText(t.pages, listLength(t.textlessPages)))} distinct_words=${show(t.distinctWords)}"
 
 -- How to read a scan, for a CLI user and an API caller alike.
@@ -350,14 +364,20 @@ pure func pdfOcrRemedy() -> string =
 -- The pdf_text_layer_sparse message: statistics first, then what happened and
 -- what to do. Never the file path: the hosted API returns it to callers as is.
 -- `tried` is "" or a sentence about OCR already attempted (the default ladder).
-export pure func pdfTextLayerSparseMessage(t: PdfTextLayer, tried: string) -> string = {
+export pure func pdfTextLayerSparseMessage(t: PdfTextLayer, tried: string) -> string
+  requires { t.pages >= 0 }
+  ensures { startsWith(result, "pages=") }
+{
   let withText = pdfPagesWithText(t.pages, listLength(t.textlessPages));
   "${pdfTextLayerStats(t)}: the PDF's text layer is nearly empty. ${show(withText)} of ${show(t.pages)} pages have text of their own beyond lines repeated across pages (a stamp, header or page number), ${show(t.distinctWords)} distinct words in all, so the pages are most likely scanned images with no OCR text and a text extractor would return them blank. ${tried}Parse it with ${pdfOcrRemedy()}"
 }
 
 -- The warning for a partly scanned document, or "" when there is nothing to
 -- say. Same shape: statistics first.
-export pure func pdfTextLayerPartialWarning(t: PdfTextLayer) -> string =
+export pure func pdfTextLayerPartialWarning(t: PdfTextLayer) -> string
+  requires { t.pages >= 0 }
+  ensures { result == "" || startsWith(result, "textless_pages=") }
+=
   match pdfTextLayerPartialPages(t) {
     [] => "",
     ps => "textless_pages=${pdfPageRanges(ps)} pages=${show(t.pages)}: ${show(listLength(ps))} of ${show(t.pages)} PDF pages are images with no text of their own (likely scanned), so their content is missing from this output. To read them, parse it with ${pdfOcrRemedy()}"
@@ -393,6 +413,7 @@ export pure func pdfTextLayerVerdictShape(src: string) -> string
     ("{\"blocks\":[],\"textLayer\":{\"pages\":8,\"textlessPages\":[],\"distinctWords\":50}}", "ok"),
     ("{\"blocks\":[],\"textLayer\":{\"pages\":1,\"textlessPages\":[1],\"distinctWords\":0}}", "sparse:pages=1 pages_with_text=0 distinct_words=0"),
     ("{\"blocks\":[],\"textLayer\":{\"pages\":0,\"textlessPages\":[],\"distinctWords\":0}}", "ok"),
+    ("{\"blocks\":[],\"textLayer\":{\"pages\":-3,\"textlessPages\":[],\"distinctWords\":0}}", "ok"),
     ("{\"blocks\":[]}", "unknown")
   ]
 {

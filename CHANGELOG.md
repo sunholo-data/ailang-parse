@@ -11,6 +11,11 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+### Fixed: PDF text-layer verdicts state their `pages >= 0` precondition
+
+- `pdfTextLayerSparse`, `pdfTextLayerPartialPages`, `pdfTextLayerStats`, `pdfTextLayerSparseMessage` and `pdfTextLayerPartialWarning` now carry `requires { t.pages >= 0 }`, the invariant both `PdfTextLayer` constructors already keep (`pdfTextLayerUnknown` builds 0; `decodeTextLayer` clamps the adapter's count). `ailang verify --strict` reported that a hand-built layer with `pages = -1` broke the callees' requires and produced "0 of -1 pages have text". No behavior change: the adapter emits `len(pages)` and the decoder clamps it; a new inline test pins the clamp.
+- Each also gains an `ensures` (a sparse verdict needs a known, non-empty audit; an unknown audit names no pages; the messages start with their stable `pages=` / `textless_pages=` heads), so all five are proved, not skipped. Verify: 8 → 14 verified, 4 → 0 violations.
+
 ### Fixed: Maildir and extensionless messages parse as email; forwarded messages keep their bytes
 
 - A Maildir file (`1757340000.12345_1.host,U=42:2,S`) or an extensionless message was refused as format `unknown`, because content sniffing only knew binary magic numbers. `sniffFormat` now recognises an RFC 5322 header block when the extension routes nowhere, and the banner reports the sniffed format.
