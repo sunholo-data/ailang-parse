@@ -40,7 +40,7 @@ class DocParseAdapter(ArxivBenchAdapter):
             result = subprocess.run(
                 [
                     "ailang", "run", "--entry", "main",
-                    "--caps", "IO,FS,Env",
+                    "--caps", "IO,FS,Env,AI,Clock,Net,Process",
                     "--max-recursion-depth", "50000",
                     "docparse/main.ail", str(filepath),
                 ],

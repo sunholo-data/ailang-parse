@@ -376,7 +376,7 @@ def run_batch(test_files: list[Path]) -> tuple[float, bool]:
     start = time.time()
     try:
         result = subprocess.run(
-            ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env",
+            ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
              "--max-recursion-depth", "50000", "--batch",
              "docparse/main.ail"] + [str(f) for f in test_files],
             capture_output=True, text=True, cwd=str(REPO_DIR),

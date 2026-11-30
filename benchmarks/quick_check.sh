@@ -34,7 +34,7 @@ for f in "${QUICK_FILES[@]}"; do
   OUTDIR="${TMPDIR_BASE}/${fname}"
   mkdir -p "$OUTDIR"
   START=$(python3 -c 'import time; print(int(time.time()*1000))')
-  if DOCPARSE_OUTPUT_DIR="$OUTDIR" ailang run --entry main --caps IO,FS,Env docparse/main.ail "$f" > /dev/null 2>&1; then
+  if DOCPARSE_OUTPUT_DIR="$OUTDIR" ailang run --entry main --caps IO,FS,Env,AI,Clock,Net,Process docparse/main.ail "$f" > /dev/null 2>&1; then
     END=$(python3 -c 'import time; print(int(time.time()*1000))')
     ELAPSED=$((END - START))
     echo "  PASS  ${fname}  (${ELAPSED}ms)"
@@ -51,9 +51,9 @@ echo ""
 echo "--- Conversion test ---"
 TMPHTML=$(mktemp /tmp/docparse_quick_XXXXXX.html)
 TMPOUT=$(mktemp -d /tmp/docparse_quick_XXXXXX)
-if DOCPARSE_OUTPUT_DIR="$TMPOUT" ailang run --entry main --caps IO,FS,Env docparse/main.ail data/test_files/sample.docx --convert "$TMPHTML" > /dev/null 2>&1; then
+if DOCPARSE_OUTPUT_DIR="$TMPOUT" ailang run --entry main --caps IO,FS,Env,AI,Clock,Net,Process docparse/main.ail data/test_files/sample.docx --convert "$TMPHTML" > /dev/null 2>&1; then
   # Re-parse the HTML
-  if DOCPARSE_OUTPUT_DIR="$TMPOUT" ailang run --entry main --caps IO,FS,Env docparse/main.ail "$TMPHTML" > /dev/null 2>&1; then
+  if DOCPARSE_OUTPUT_DIR="$TMPOUT" ailang run --entry main --caps IO,FS,Env,AI,Clock,Net,Process docparse/main.ail "$TMPHTML" > /dev/null 2>&1; then
     echo "  PASS  DOCX → HTML → re-parse"
     PASS=$((PASS + 1))
   else
@@ -80,7 +80,7 @@ if [ -n "$AI_MODEL" ]; then
     OUTDIR="${TMPDIR_BASE}_ai/${fname}"
     mkdir -p "$OUTDIR"
     START=$(python3 -c 'import time; print(int(time.time()*1000))')
-    if DOCPARSE_OUTPUT_DIR="$OUTDIR" ailang run --entry main --caps IO,FS,Env,AI --ai "$AI_MODEL" docparse/main.ail "$f" > /dev/null 2>&1; then
+    if DOCPARSE_OUTPUT_DIR="$OUTDIR" ailang run --entry main --caps IO,FS,Env,AI,Clock,Net,Process --ai "$AI_MODEL" docparse/main.ail "$f" > /dev/null 2>&1; then
       END=$(python3 -c 'import time; print(int(time.time()*1000))')
       ELAPSED=$((END - START))
       echo "  PASS  ${fname}  (${ELAPSED}ms)"

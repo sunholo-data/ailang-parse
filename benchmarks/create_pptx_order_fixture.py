@@ -259,7 +259,7 @@ def check_structure() -> int:
 def verify() -> int:
     outdir = REPO / "docparse" / "data"
     subprocess.run(
-        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env",
+        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
          "--max-recursion-depth", "50000", "docparse/main.ail", str(FIXTURE)],
         cwd=REPO, check=True, capture_output=True,
         env={**os.environ, "DOCPARSE_OUTPUT_DIR": str(outdir)})

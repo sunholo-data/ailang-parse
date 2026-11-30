@@ -126,7 +126,7 @@ echo "No files written"
 IMG=/tmp/docparse-images
 before=$(ls -1 "$IMG" 2>/dev/null | sort)
 RUNTMP="$(mktemp -d "${TMPDIR:-/tmp}/redact-run.XXXXXX")"
-out=$(cd "$ROOT" && TMPDIR="$RUNTMP" ailang run --quiet --entry main --caps IO,FS --max-recursion-depth 50000 \
+out=$(cd "$ROOT" && TMPDIR="$RUNTMP" ailang run --quiet --entry main --caps IO,FS,Declassify --max-recursion-depth 50000 \
       scripts/verify_redaction.ail 2>&1)
 after=$(ls -1 "$IMG" 2>/dev/null | sort)
 if printf '%s' "$out" | grep -q "redaction: all checks passed"; then ok "redactor behaviour (scripts/verify_redaction.ail)"; else bad "redactor behaviour" "$(printf '%s' "$out" | grep FAIL)"; fi

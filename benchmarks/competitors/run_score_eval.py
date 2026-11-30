@@ -139,7 +139,7 @@ def run_ailang_on_pdf(pdf_path: Path) -> dict:
     print(f"  Running AILANG on {pdf_path.name}...")
     start = time.perf_counter()
     result = subprocess.run(
-        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI",
+        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
          "--ai", "gemini-3.5-flash-lite", "docparse/main.ail", str(pdf_path)],
         capture_output=True, text=True, cwd=str(DEMO_ROOT),
         env={**os.environ, "GOOGLE_API_KEY": "",
