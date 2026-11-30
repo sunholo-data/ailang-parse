@@ -83,7 +83,7 @@ def main():
                     "--entry",
                     "main",
                     "--caps",
-                    "IO,FS,Env",
+                    "IO,FS,Env,AI,Clock,Net,Process",
                     "--max-recursion-depth",
                     "50000",
                     "docparse/main.ail",
