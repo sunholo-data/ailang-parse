@@ -1130,6 +1130,9 @@ def main():
     print()
     all_pass = verify_pptx_notes() and all_pass
     print()
+    from check_authoring import verify_authoring  # L8: comments/changes authored from the CLI
+    all_pass = verify_authoring() and all_pass
+    print()
     for path in files:
         print(f"── {path.name} ──")
 
