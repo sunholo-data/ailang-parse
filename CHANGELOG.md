@@ -11,6 +11,12 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+### Fixed: Maildir and extensionless messages parse as email; forwarded messages keep their bytes
+
+- A Maildir file (`1757340000.12345_1.host,U=42:2,S`) or an extensionless message was refused as format `unknown`, because content sniffing only knew binary magic numbers. `sniffFormat` now recognises an RFC 5322 header block when the extension routes nowhere, and the banner reports the sniffed format.
+- A forwarded message (`message/rfc822` attachment) now keeps its bytes as `attachment-data` (ext `eml`), so it can be extracted like any other attachment. The inline parse still descends into it. A nameless rfc822 part becomes `attachment.eml` instead of a placeholder.
+- This work was written on 2026-10-07 on `release/fidelity-email` but never reached `main`. v0.51.0 shipped that branch's DOCX/XLSX fidelity work by another route and left this part behind. `tests/test_eml_maildir_rfc822.sh` (16 checks) now runs in CI.
+
 ### Changed: license is now FSL-1.1-ALv2
 
 - AILANG Parse moves from Apache 2.0 to the Functional Source License 1.1 with an Apache 2.0
