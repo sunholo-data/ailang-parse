@@ -11,6 +11,28 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+### Changed: license is now FSL-1.1-ALv2
+
+- AILANG Parse moves from Apache 2.0 to the Functional Source License 1.1 with an Apache 2.0
+  future license (`LICENSE.md`). Any use is permitted except offering it to others as a
+  commercial product or service that competes with AILANG Parse or the DocParse API; each
+  version becomes Apache 2.0 two years after its release. Commercial licenses:
+  docparse@sunholo.com.
+- Unchanged: the client SDKs (`sdks/`) and OfficeDocBench (`benchmarks/officedocbench/`) stay
+  Apache 2.0, and every release up to and including v0.62.0 stays Apache 2.0.
+
+### Fixed: PPTX comment anchors picked the first text shape, not the slide's title
+
+- On decks with no title placeholder (python-pptx blank layout, HTML-to-PPTX exports, Google
+  Slides) the comment anchor was the first `a:t` in document order — usually a footer drawn
+  first — so every comment in the deck was labelled with the footer: a slide whose visible
+  title is `Recommendation` reported
+  `Slide 3: Nordvik Freight · board pack, November 2026 · fictional example`.
+- The anchor label now falls back in order: title/ctrTitle placeholder text, then the text
+  shape with the largest explicit run font size (ties and size-less shapes keep the topmost
+  text shape), then plain `Slide N`. Decks with a real title placeholder are unchanged
+  (`challenge_pptx_modern_comments.pptx` still reports `Slide 1: Q3 Revenue Forecast`).
+
 ## [v0.62.0](https://github.com/sunholo-data/ailang-parse/compare/v0.61.0...v0.62.0) — 2026-11-30
 
 **Requires AILANG >= 0.61.0** (unchanged). Runs on AILANG 1.0.
