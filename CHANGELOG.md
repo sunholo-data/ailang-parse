@@ -11,6 +11,61 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+## [v0.62.0](https://github.com/sunholo-data/ailang-parse/compare/v0.61.0...v0.62.0) — 2026-11-30
+
+**Requires AILANG >= 0.61.0** (unchanged). Runs on AILANG 1.0.
+
+### Fixed: docparse starts on AILANG 1.0
+
+- AILANG 1.0 pre-flights an entrypoint's declared effect row against `--caps` and refuses a partial grant (`E_CAPS_MISSING`, v1.0.0-rc.1 decision D1). `docparse/main` declares `{IO, FS, AI, Env, Clock, Net, Process}`, but `assets/bin/docparse` granted `IO,FS,Env` (plus `AI,Clock` or `Process` per path) and the `[bin]` shims `IO,FS,Env` / `IO,FS,Env,Process`. On 1.0, every call failed at launch, including a plain `.eml` parse that uses none of the extra effects. 0.6x failed only when an ungranted effect was actually reached, which is why this went unnoticed.
+- All three `main.ail` invocations in the wrapper (`MAIN_CAPS`) and both `[bin]` shims now grant the full row. `--ai`, the process timeout and the batch path behave as before. Verified on AILANG v0.64.1 and v1.0.0-rc.1: single-file and batch `.eml` parse, `--eval` 68/68.
+- Least-privilege note: the deterministic path is now granted `AI`, `Net` and `Process` it does not use. Narrowing it again means a deterministic entry with a smaller declared row; `convert_local` (below) is the pattern.
+
+### Added: `convert_local`, a confined offline conversion entry
+
+- **`docparse/services/convert_local.ail`**: `main(req: {input: string, outDir: string}) ! {IO, FS}` converts one document to Markdown at `<outDir>/<file name>.md` through `parseDocumentPure`, for every format that needs no AI, network or subprocess (DOCX, PPTX, XLSX, ODF, EPUB, HTML, Markdown, CSV, email, RTF, text). Its effect row is only `{IO, FS}`, and the argument comes as one record through `--args-json`, so no `Env` is needed to read argv. A host that grants filesystem access alone can run it, and can check that from the type first: AILANG World's base run policy (`security_mode = "restricted"`, caps `[IO, FS]`) is the first such host. PDF and the other AI formats are refused (exit 1) with `parseDocumentPure`'s reason. `outDir` must be relative, with no `..` and no leading `-`. A refused or failed conversion writes nothing. The pure helpers carry 18 inline tests, and `markdownPath`'s `ensures` is Z3-verified. Measured on AILANG v0.64.1 under World's exact policy and scrubbed environment: seven formats converted in 0.4–0.6 s each, warm.
+
+## [v0.61.0](https://github.com/sunholo-data/ailang-parse/compare/v0.60.0...v0.61.0) — 2026-11-27
+
+**Requires AILANG >= 0.61.0** (unchanged). The Floor Check job compiles against v0.61.0, and the package also builds on v0.64.x.
+
+### Fixed: the package compiles on AILANG v0.64
+
+- The published 0.60.0 does not build on AILANG v0.64, which removed the pre-1.0 `@deprecated` stdlib aliases: installing it fails with `IMP010: symbol 'readFileBytes' not exported by 'std/fs'`. This release uses the 1.0 names across 19 modules (c2ab4f0): `std/fs.readFileBytes` → `readFileBase64`, `std/list.nth_or`/`last_or` → `nthOr`/`lastOr`, `member(x, xs)` → `contains(xs, x)`, `std/bytes.slice` → `sliceLen`, `std/math.abs_Float` → `absFloat`. A duplicate `readDocxStyles` in `zip_extract.ail` (MOD007) is removed.
+
+### Added: `Result` forms of every file-writing generator
+
+- **`generate<Fmt>Result`** (`docx_generator.ail`, `xlsx_generator.ail`, `pptx_generator.ail`, `odt_generator.ail`, `odp_generator.ail`, `ods_generator.ail`): each generator returns `Result[string, string]` — `Ok` the success message, `Err` the bare reason (no `"Error generating …:"` prefix) — so a dependent package branches on the constructor instead of string-matching. Requested by specstore, which builds client-letterhead DOCX through `generateDocxWithReference`. A failure still writes no file.
+- The string forms are thin wrappers and return exactly what they did before; CLI output and exit codes are byte-identical. `main.ail`'s `emitGenerated` now matches `Err` rather than `startsWith(msg, "Error")`.
+- `AGENT.md` documents how a dependent imports the package: `pkg/sunholo/ailang_parse/services/...` names exactly one package. The bare `docparse/...` names in `[exports]` also resolve, but are matched by prefix and become ambiguous if two dependencies share a `module_prefix`. `scripts/verify_document_quality.ail` (CI) checks the `Result` API: a missing reference is `Err` with a bare reason and writes nothing, and the string forms keep their prefix.
+
+## [v0.60.0](https://github.com/sunholo-data/ailang-parse/compare/v0.59.0...v0.60.0) — 2026-11-25
+
+### Added: Composable PDF page router, `auto-free` dual-deterministic guard, `--pages`, and `--ai-resolution` (#177, #179)
+
+- **Composable page-level PDF router** (`docparse/services/pdf_router.ail`, exported): pure, Z3-verified per-page routing (`pdfWordRetentionPct`, `pdfPopplerWordLoss`, `pdfRoutePages`, `pdfPagesForEngine`, `pdfParsePageSpec`, `pdfFilterBlockPages`) with swappable policies (`hybrid`, `auto-free`, or explicit backend).
+- **Dual-deterministic `auto-free` PDF backend** (`orchestrator.ail`, `adapter.py`, `bin/docparse`): runs `poppler` by default and inspects live `popplerPageWords` vs `pdftotextPageWords` (zero extra subprocesses), automatically splicing `pdftotext-paged` on any page where `poppler` drops >5% of words ($0 AI cost). `hybrid` uses the same guard for free word-loss rescue while routing only `textlessPages` to AI OCR.
+- **Caller-specified `--pages` & `--ai-resolution`** (`bin/docparse`, `orchestrator.ail`): `--pages "1-5,12"` / `"3-"` / `"-3"` filters deterministic output and restricts `ai`/`hybrid` OCR calls strictly to the requested pages; `--ai-resolution low|medium|high` forwards per-page Gemini resolution.
+- **Forms PDF furniture guard** (`pdf_furniture.ail`): `pdfFurnitureSafeToStrip` (Z3-verified) prevents stripping legitimate repeated form pages (`forms.pdf` word retention 25.0% → 100.0%; 24-PDF mean retention 92.5% → 95.6%).
+- **Benchmarks & docs**: added `benchmarks/pdf/compare_deterministic_pdf.py` (24-PDF `pdftotext` vs `poppler` head-to-head) and a 5-surface feature availability matrix (CLI, Hosted API, MCP, SDKs, Browser WASM) on `docs/docs.html`.
+
+### Fixed: ODF metadata timestamps, ODP slide titles, speaker notes, and table spans (#178)
+
+- **ODF timestamps** (`odt_parser.ail`, `odp_parser.ail`, `ods_parser.ail`): read `meta:creation-date` → `created` and `dc:date` → `modified` per the ODF 1.2/1.3 specification.
+- **ODP structure** (`odp_parser.ail`): extract `<draw:frame presentation:class="title"|"subtitle">` as H1/H2 headings, `<presentation:notes>` as `SectionBlock(kind="notes")` (skipping `page-number`/`header`/`footer`/`date-time` placeholders), and `table:number-columns-spanned` / `table:number-rows-spanned`.
+- **OfficeDocBench v2.1**: composite score rises from **95.0% → 98.1%** across 87/87 files (ODT 96.0%, ODP 96.9%, ODS 99.9%, Metadata 98.9%, Structure v2 99.0%).
+
+## [v0.59.0](https://github.com/sunholo-data/ailang-parse/compare/v0.58.0...v0.59.0) — 2026-11-25
+
+**Requires AILANG >= 0.61.0** (was >= 0.58.0): uses `std/ai.callMediaResult` and typed `MediaPart` (`File`) for Gemini file slicing controls (`sunholo-data/ailang#2458`).
+
+### Added: Gemini file slicing (`std/ai.callMediaResult`), `pdfBackend="hybrid"`, and OfficeDocBench `gemini_native` adapter (#175)
+
+- **Typed `std/ai.callMediaResult` PDF extraction** (`direct_ai_parser.ail`): migrates `parsePdfOnePageResult` and `aiGetPageCountResult` off the legacy untyped JSON envelope onto `MediaPart` (`File`) with `page_options`, `content_layers: ["page_image"]`, and `DOCPARSE_AI_RESOLUTION` (`low` | `medium` | `high`) support.
+- **Opt-in `pdfBackend="hybrid"`** (`orchestrator.ail`, `bin/docparse`): runs deterministic `poppler` on pages with a text layer and slices only `textlessPages` through Gemini AI OCR, auto-escalating full scans (`pdf_text_layer_sparse`). Clean digital PDFs make 0 AI calls. Default stays 100% deterministic.
+- **Benchmarks**: added `benchmarks/pdf/hybrid_benchmark.py` and the OfficeDocBench `gemini_native` adapter (`gemini_native_adapter.py`, `gemini-4-neon:medium`).
+- **Contract verification**: tightened `csvParseLine` (`csv_parser.ail`) with `requires { length(delimiter) > 0 }` so Z3 verification passes cleanly on AILANG v0.61.1+.
+
 ## [v0.58.0](https://github.com/sunholo-data/ailang-parse/compare/v0.57.1...v0.58.0) — 2026-11-17
 
 **Requires AILANG >= 0.58.0** (was >= 0.50.0): the redaction pipeline's guarantee depends on IFC labels crossing module boundaries, which older toolchains do not enforce.

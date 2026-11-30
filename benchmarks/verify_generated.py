@@ -254,7 +254,7 @@ def verify_roundtrip(path: Path) -> list[str]:
     with tempfile.TemporaryDirectory() as tmpdir:
         try:
             result = subprocess.run(
-                ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env",
+                ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
                  "--max-recursion-depth", "50000",
                  "docparse/main.ail", str(path)],
                 capture_output=True, text=True, cwd=str(REPO_DIR),

@@ -74,7 +74,7 @@ def run_ailang(filepath: Path) -> tuple[list[NormalizedElement], float]:
     """Run AILANG DocParse and return normalized elements + time."""
     start = time.time()
     cmd = [
-        "ailang", "run", "--entry", "main", "--caps", "IO,FS,Env",
+        "ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
         "docparse/main.ail", str(filepath),
     ]
     # main.ail writes beside the caller by default; pin it to where AILANG_OUTPUT is read.

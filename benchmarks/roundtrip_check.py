@@ -55,7 +55,7 @@ def collect_files() -> list[Path]:
 
 def batch_parse(files: list[Path], timeout: int = 300) -> None:
     """Parse every file in one AILANG batch run (compile once)."""
-    cmd = ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env",
+    cmd = ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
            "--max-recursion-depth", "50000", "--batch",
            "docparse/main.ail", *[str(f) for f in files]]
     subprocess.run(cmd, cwd=str(REPO), stdout=subprocess.DEVNULL,

@@ -27,7 +27,7 @@ OUTPUT_DIR = REPO_DIR / "docparse" / "data"
 def parse_file(filepath: Path) -> dict | None:
     """Run DocParse on a file and return the JSON output."""
     result = subprocess.run(
-        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env",
+        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
          "--max-recursion-depth", "50000",
          "docparse/main.ail", str(filepath)],
         capture_output=True, text=True, cwd=str(REPO_DIR),
@@ -654,7 +654,7 @@ def check_mbox_parsing(output: dict) -> dict:
 def parse_file_deep(filepath: Path) -> dict | None:
     """Run DocParse on a file with --deep flag."""
     result = subprocess.run(
-        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env",
+        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
          "--max-recursion-depth", "50000",
          "docparse/main.ail", str(filepath), "--deep"],
         capture_output=True, text=True, cwd=str(REPO_DIR),
@@ -743,7 +743,7 @@ def check_eml_docx_attachment_deep(output: dict) -> dict:
 def parse_file_threaded(filepath: Path) -> dict | None:
     """Run DocParse on a file with --threaded flag."""
     result = subprocess.run(
-        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env",
+        ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env,AI,Clock,Net,Process",
          "--max-recursion-depth", "50000",
          "docparse/main.ail", str(filepath), "--threaded"],
         capture_output=True, text=True, cwd=str(REPO_DIR),

@@ -59,6 +59,10 @@ These are essential — `ailang prompt` is the complete language spec, `ailang d
 ./bin/docparse notes.md --convert slides.pptx
 ./bin/docparse report.docx --convert report.qmd
 
+# Confined offline conversion ({IO, FS} only, no Env/AI/Net; what AILANG World runs)
+ailang run --entry main --caps IO,FS \
+  --args-json '{"input":"data/test_files/sample.docx","outDir":"out"}' docparse/services/convert_local.ail
+
 # AI document generation
 ailang run --entry main --caps IO,FS,Env,AI --ai gemini-3.5-flash-lite \
   docparse/main.ail --generate report.docx --prompt "Q1 sales report with revenue table"
