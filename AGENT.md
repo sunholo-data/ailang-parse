@@ -167,15 +167,35 @@ docparse budget.json   --convert budget.xlsx    # comments anchored to cells
 docparse deck.json     --convert deck.pptx      # comments pinned to slides
 ```
 
+Only a `.json` that loads as a block list with at least one block is read
+this way. Any other `.json` (data, config, an API response) is parsed as text,
+as it always was.
+
 A `change` block becomes real `<w:ins>`/`<w:del>` revision markup in DOCX
-(`changeType` `"insert"`/`"delete"`, with `author` and W3CDTF `date`). A
-`comment` block becomes a real comment — a DOCX comment range plus
-`word/comments.xml`, an XLSX cell note (`xl/commentsN.xml` + legacy VML shape,
-anchored by `anchorText` starting with a cell reference like `"B5"` or
-`"B5: cell value"`), or a PowerPoint slide comment (`ppt/comments/commentN.xml`
-+ `ppt/commentAuthors.xml`, anchored by `anchorText` starting `"Slide N"` or
-`anchorBlockIndex`). Every other block type and field is optional and defaults
-the way the parse side writes them; unknown block types are skipped, not fatal.
+(`changeType` `"insert"`/`"delete"`, with `author` and W3CDTF `date`). A parsed
+move (`move-from`/`move-to`) is written as a delete/insert pair: text and author
+survive, the link between the two halves does not.
+
+A `comment` block becomes a real comment:
+
+- **DOCX**: a comment range plus `word/comments.xml`.
+- **XLSX**: a cell note (`xl/commentsN.xml` + legacy VML shape) on the cell its
+  `anchorText` names (`"B5"` or `"B5: cell value"`). It pins to the sheet it is
+  in, or follows: inside a `sheet` section, in a `comment` section after it (the
+  parse-output shape), or right after a table. A sheet section's name becomes
+  the sheet name, and its leading name heading is not written as a row, so the
+  table starts at A1 and refs land where they came from. A cell holds one note:
+  later comments on the same cell join it as `"Author: text"`. A comment with no
+  sheet or table to pin to stays a text row.
+- **PPTX**: a slide comment (`ppt/comments/commentN.xml` +
+  `ppt/commentAuthors.xml`) on the slide it belongs to: the slide section it
+  follows (parse-output shape), or in a flat document, the slide its block
+  lands on.
+
+Every other block type and field is optional and defaults the way the parse
+side writes them; unknown block types are skipped, not fatal.
+`benchmarks/check_authoring.py` (verify_generated L8) parses each authored file
+back and checks the comments and changes survive.
 
 **CriticMarkup in Markdown.** The parser reads the CriticMarkup convention
 (<https://criticmarkup.com>) inside paragraphs, so plain Markdown can carry

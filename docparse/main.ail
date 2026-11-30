@@ -9,7 +9,7 @@ import std/bytes (fromBase64)
 import std/result (Result, Ok, Err)
 import docparse/types/document (Block, TextBlock, TableCell, SectionBlock, ParsedDocument, ExtractionResult, DocMetadata, emptyMetadata, simpleCell, mergedCell, spanCell, cellText, countBlocks, filterHeadings, filterTables, filterImages, filterSections)
 import docparse/services/orchestrator (parseDocument, ParseOptions)
-import docparse/services/blocks_loader (loadBlocksDocument)
+import docparse/services/blocks_loader (loadBlocksDocument, isBlocksDocument)
 import docparse/services/format_router (detectFormat, getExtension, officeType, strategyDescription, needsAI)
 import docparse/services/docx_parser (parseDocx, parseDocxMetadata, parseDocxImages, parseDocxHeaders, parseDocxFooters, parseDocxFootnotes, parseDocxEndnotes, parseDocxComments, parseDocxWithComments)
 import docparse/services/pptx_parser (parsePptx, parsePptxMetadata, parsePptxImages)
@@ -248,7 +248,8 @@ func parseOne(filepath: string, opts: ParseOptions, outDir: string, doSummarize:
   -- Comment blocks ride in the schema like any other block, which is what
   -- makes track changes and comments authorable from the CLI:
   --   docparse contract.json --convert contract.docx
-  else if getExtension(filepath) == "json" then
+  -- Any other .json (no block list) keeps the plain text parse.
+  else if getExtension(filepath) == "json" && isBlocksDocument(filepath) then
     runBlocksInput(filepath, outDir, doSummarize, convertTarget, referenceDoc,
                    referenceSection, tableStyle, slideSize)
   else {

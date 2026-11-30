@@ -35,6 +35,15 @@ import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, List
 -- failing the whole file — a loader that rejects one exotic block would refuse
 -- to author the other fifty.
 
+-- Whether a .json input is a block list to author from. Anything else (a data
+-- file, config, an API response) is not ours to reinterpret and keeps the plain
+-- text parse every .json had before blocks input existed.
+export func isBlocksDocument(path: string) -> bool ! {FS} =
+  match loadBlocksDocument(path) {
+    Ok(doc) => listLength(doc.blocks) > 0,
+    Err(_) => false
+  }
+
 export func loadBlocksDocument(path: string) -> Result[ParsedDocument, string] ! {FS} =
   match decode(readFile(path)) {
     Err(e) => Err("invalid JSON in ${path}: ${e}"),

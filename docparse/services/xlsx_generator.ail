@@ -222,10 +222,23 @@ pure func xlsxCollectSheetsAcc(blocks: [Block], acc: [XlsxSheet], sheetIdx: int)
     [] => if listLength(acc) == 0 then [{name: "Sheet1", rows: [], pics: [], comments: []}] else acc,
     SectionBlock(s) :: rest =>
       if s.kind == "sheet"
-      then xlsxCollectSheetsAcc(rest,
-        xlsxAppendSheet(acc, {name: "Sheet${intToStr(sheetIdx)}", rows: xlsxBlocksToRows(s.blocks),
-                              pics: xlsxBlocksToPics(s.blocks), comments: xlsxCellComments(s.blocks)}),
-        sheetIdx + 1)
+      then {
+        -- The parser names the section after the sheet and repeats the name
+        -- as a leading heading. Keep the name and drop that heading, so the
+        -- table starts at A1 and cell-anchored comments ("B2: …") land on
+        -- the cell they came from.
+        let body = xlsxDropNameHeading(s.blocks, s.name);
+        let name = if length(s.name) > 0 then s.name else "Sheet${intToStr(sheetIdx)}";
+        xlsxCollectSheetsAcc(rest,
+          xlsxAppendSheet(acc, {name: name, rows: xlsxBlocksToRows(body),
+                                pics: xlsxBlocksToPics(body), comments: xlsxCellComments(body)}),
+          sheetIdx + 1)
+      }
+      -- The parser emits each cell comment as its own section, kind "comment",
+      -- straight after the sheet it belongs to. Pin its cell comments to that
+      -- sheet (the last one collected) so parse output round-trips.
+      else if s.kind == "comment" && listLength(acc) > 0
+      then xlsxCollectSheetsAcc(rest, xlsxAddCommentsToLast(acc, xlsxCellComments(s.blocks)), sheetIdx)
       else xlsxCollectSheetsAcc(rest, acc, sheetIdx),
     TableBlock(t) :: rest =>
       -- Cell comments that immediately follow a bare table belong to the
@@ -312,6 +325,23 @@ pure func xlsxRowsToStrings(rows: [[TableCell]]) -> [[string]] =
   match rows {
     [] => [],
     row :: rest => xlsxCellsToStrings(row) :: xlsxRowsToStrings(rest)
+  }
+
+-- A sheet section's leading heading that only repeats the section's name.
+pure func xlsxDropNameHeading(blocks: [Block], name: string) -> [Block] =
+  match blocks {
+    HeadingBlock(h) :: rest => if length(name) > 0 && h.text == name then rest else blocks,
+    _ => blocks
+  }
+
+-- Append cell comments to the most recently collected sheet.
+pure func xlsxAddCommentsToLast(sheets: [XlsxSheet], cs: [XlsxCellComment]) -> [XlsxSheet] =
+  match sheets {
+    [] => [],
+    s :: rest => match rest {
+      [] => [{name: s.name, rows: s.rows, pics: s.pics, comments: concat(s.comments, cs)}],
+      _ => s :: xlsxAddCommentsToLast(rest, cs)
+    }
   }
 
 pure func xlsxAppendSheet(sheets: [XlsxSheet], sheet: XlsxSheet) -> [XlsxSheet] =
@@ -535,10 +565,25 @@ pure func xlsxCommentEntries(sheets: [XlsxSheet], idx: int) -> [{name: string, c
       if listLength(s.comments) == 0
       then xlsxCommentEntries(rest, idx + 1)
       else xlsxAppendList(
-        [{name: "xl/comments${intToStr(idx)}.xml", content: xlsxCommentsXml(s.comments)},
-         {name: "xl/drawings/commentsDrawing${intToStr(idx)}.vml", content: xlsxCommentsVml(s.comments)},
+        [{name: "xl/comments${intToStr(idx)}.xml", content: xlsxCommentsXml(xlsxOnePerCell(s.comments, []))},
+         {name: "xl/drawings/commentsDrawing${intToStr(idx)}.vml", content: xlsxCommentsVml(xlsxOnePerCell(s.comments, []))},
          {name: "xl/worksheets/_rels/sheet${intToStr(idx)}.xml.rels", content: xlsxSheetCommentRels(s, idx)}],
         xlsxCommentEntries(rest, idx + 1))
+  }
+
+-- A legacy cell note holds one comment per cell; Excel repairs a part that
+-- has two for the same ref. Later comments on a cell (a threaded reply, say)
+-- join the first one's text as "Author: text", the way Excel shows a thread
+-- converted to a note.
+pure func xlsxOnePerCell(comments: [XlsxCellComment], acc: [XlsxCellComment]) -> [XlsxCellComment] =
+  match comments {
+    [] => acc,
+    c :: rest =>
+      if any(\a. a.ref == c.ref, acc)
+      then xlsxOnePerCell(rest, map(\a. if a.ref == c.ref
+        then {ref: a.ref, author: a.author, text: "${a.text}\n\n${if length(c.author) > 0 then "${c.author}: " else ""}${c.text}"}
+        else a, acc))
+      else xlsxOnePerCell(rest, concat(acc, [c]))
   }
 
 -- A sheet that carries both pictures and comments needs the drawing
