@@ -1,11 +1,12 @@
 module docparse/services/docx_table
 
-import std/string (length, intToStr)
-import std/list (map, foldl, length as listLength)
+import std/string (length, intToStr, split, contains)
+import std/list (map, foldl, reverse, length as listLength)
+import std/map (Map)
 import docparse/types/document (InlineRun, TableCell)
 import docparse/services/xml_helpers (xmlEscape, docxRun, docxParagraph)
 import docparse/services/docx_layout (docxColumnWidths, docxSpanWidth)
-import docparse/services/docx_runs (docxHeaderAlignPr, docxAlignPr, docxRunsToXml)
+import docparse/services/docx_runs (docxHeaderAlignPr, docxAlignPr, docxRunsToXml, docxRunsToXmlWithNotes, docxTextRunWithNotes)
 
 -- DOCX tables (<w:tbl> with an explicit grid) and list paragraphs. Split out
 -- of docx_generator (see its header) to keep each module inside the browser
@@ -141,6 +142,13 @@ export pure func docxListToXml(items: [string], itemRuns: [[InlineRun]],
                         itemLevels: [int], numId: int) -> string =
   docxListItemsToXml(items, itemRuns, itemLevels, numId)
 
+-- The body form, with footnote references in item text resolved to real
+-- w:footnoteReference runs and multi-paragraph items ("\n\n" separated)
+-- rendered as an unnumbered continuation paragraph inside the same item.
+export pure func docxListToXmlWithNotes(items: [string], itemRuns: [[InlineRun]],
+                        itemLevels: [int], numId: int, fnIds: Map[string, int]) -> string =
+  docxListItemsWithNotes(items, itemRuns, itemLevels, numId, fnIds)
+
 -- itemRuns is parallel to items but may be empty entirely (nothing formatted).
 -- Both lists are walked together so a short or absent itemRuns simply falls
 -- back to plain text per item rather than mis-pairing formatting with the
@@ -160,6 +168,110 @@ pure func docxListItemsToXml(items: [string], itemRuns: [[InlineRun]], itemLevel
           let body = if listLength(r) > 0 then docxRunsToXml(r) else docxRun(item) in
           "${docxParagraph("${pPr}${body}")}${docxListItemsToXml(rest, rrest, docxTailLevels(itemLevels), numId)}"
       }
+  }
+
+pure func docxListItemsWithNotes(items: [string], itemRuns: [[InlineRun]], itemLevels: [int],
+                                 numId: int, fnIds: Map[string, int]) -> string =
+  match items {
+    [] => "",
+    item :: rest => {
+      let lvl = docxHeadLevel(itemLevels);
+      let runs = match itemRuns { r :: _ => r, [] => [] };
+      "${docxItemParas(item, runs, lvl, numId, fnIds)}${docxListItemsWithNotes(rest, docxTailRuns(itemRuns), docxTailLevels(itemLevels), numId, fnIds)}"
+    }
+  }
+
+pure func docxTailRuns(runs: [[InlineRun]]) -> [[InlineRun]] =
+  match runs { [] => [], _ :: t => t }
+
+-- One list item: its first paragraph numbered, any further paragraphs
+-- (item text split on "\n\n") as unnumbered, list-indented paragraphs inside
+-- the same item — so the item keeps its number and the list's numbering
+-- continues after it.
+pure func docxItemParas(item: string, runs: [InlineRun], lvl: int, numId: int,
+                        fnIds: Map[string, int]) -> string = {
+  let paras = split(item, "\n\n");
+  let runParas = docxRunsByPara(runs);
+  docxItemParaGo(paras, runParas, lvl, numId, fnIds)
+}
+
+pure func docxItemParaGo(paras: [string], runParas: [[InlineRun]], lvl: int, numId: int,
+                         fnIds: Map[string, int]) -> string =
+  match paras {
+    [] => "",
+    first :: cont => {
+      let body = docxParaBody(first, runParas, fnIds);
+      "${docxParagraph("${docxNumPr(lvl, numId)}${body}")}${docxContParas(cont, docxTailRunParas(runParas), lvl, fnIds)}"
+    }
+  }
+
+-- Continuation paragraphs of one item: ListParagraph style, indented to the
+-- level's text column, with NO numPr — a paragraph without one does not
+-- advance the numbering, so the next item keeps counting.
+pure func docxContParas(paras: [string], runParas: [[InlineRun]], lvl: int,
+                        fnIds: Map[string, int]) -> string =
+  match paras {
+    [] => "",
+    p :: rest => {
+      let ind = intToStr(720 * (lvl + 1));
+      let pPr = "<w:pPr><w:pStyle w:val=\"ListParagraph\"/><w:ind w:left=\"${ind}\"/></w:pPr>";
+      "${docxParagraph("${pPr}${docxParaBody(p, runParas, fnIds)}")}${docxContParas(rest, docxTailRunParas(runParas), lvl, fnIds)}"
+    }
+  }
+
+pure func docxTailRunParas(runs: [[InlineRun]]) -> [[InlineRun]] =
+  match runs { [] => [], _ :: t => t }
+
+-- One paragraph's XML content: its runs when the item was tokenized, else the
+-- plain text with footnote references resolved.
+pure func docxParaBody(text: string, runParas: [[InlineRun]], fnIds: Map[string, int]) -> string =
+  match runParas {
+    r :: _ => if listLength(r) > 0 then docxRunsToXmlWithNotes(r, fnIds) else docxTextRunWithNotes(text, fnIds),
+    [] => docxTextRunWithNotes(text, fnIds)
+  }
+
+pure func docxNumPr(lvl: int, numId: int) -> string =
+  "<w:pPr><w:pStyle w:val=\"ListParagraph\"/><w:numPr><w:ilvl w:val=\"${intToStr(lvl)}\"/><w:numId w:val=\"${intToStr(numId)}\"/></w:numPr></w:pPr>"
+
+-- Split a run list into per-paragraph run lists at "\n\n" boundaries: runs
+-- carry the whole item's text, so a run may straddle a paragraph break.
+export pure func docxRunsByPara(runs: [InlineRun]) -> [[InlineRun]] =
+  match runs {
+    [] => [],
+    _ => docxRunsByParaGo(runs, [], [])
+  }
+
+-- cur: current paragraph's runs, reversed; paras: completed paragraphs,
+-- most recent first.
+pure func docxRunsByParaGo(runs: [InlineRun], cur: [InlineRun], paras: [[InlineRun]]) -> [[InlineRun]] =
+  match runs {
+    [] => reverse(reverse(cur) :: paras),
+    r :: rest =>
+      if not contains(r.text, "\n\n")
+      then docxRunsByParaGo(rest, r :: cur, paras)
+      else docxRunsByParaSplit(r, rest, cur, paras)
+  }
+
+pure func docxRunsByParaSplit(r: InlineRun, rest: [InlineRun], cur: [InlineRun], paras: [[InlineRun]]) -> [[InlineRun]] =
+  docxParaParts(split(r.text, "\n\n"), r, rest, cur, paras)
+
+-- First fragment completes the current paragraph; later fragments open the
+-- next one (which following runs continue to build).
+pure func docxParaParts(parts: [string], r: InlineRun, rest: [InlineRun],
+                        cur: [InlineRun], paras: [[InlineRun]]) -> [[InlineRun]] =
+  match parts {
+    [] => docxRunsByParaGo(rest, cur, paras),
+    first :: more => {
+      let cur2 = if length(first) == 0 then cur else { r | text: first } :: cur;
+      docxParaRest(more, r, rest, [], reverse(cur2) :: paras)
+    }
+  }
+
+pure func docxParaRest(parts: [string], r: InlineRun, rest: [InlineRun],
+                       cur: [InlineRun], paras: [[InlineRun]]) -> [[InlineRun]] =
+  match parts {
+    [] => docxRunsByParaGo(rest, cur, paras),
+    p :: more => docxParaRest(more, r, rest, { r | text: p } :: cur, paras)
   }
 
 -- itemLevels is parallel to items but may be absent entirely (a flat list), so

@@ -346,10 +346,29 @@ pure func renderListMd(items: [string], itemRuns: [[InlineRun]], ordered: bool,
         (l, _, _, _) :: below => if l == lvl then entry :: below else entry :: open,
         [] => [entry]
       };
-      let body = match itemRuns { [] => item, r :: _ => inlineMd(item, r) };
+      -- A list item can hold more than one paragraph (the reader joins them
+      -- with "\n\n" inside the item string). Each further paragraph renders
+      -- as a blank line plus the paragraph indented to the item's content
+      -- column — valid CommonMark that reads back into the same item.
+      let paras = split(item, "\n\n");
+      let first = match paras { p :: _ => p, [] => item };
+      let cont = match paras {
+        _ :: t => mdListContMd(t, indent + length(marker)),
+        [] => ""
+      };
+      let body = if length(cont) > 0 then first
+        else (match itemRuns { [] => item, r :: _ => inlineMd(item, r) });
       let restRuns = match itemRuns { [] => [], _ :: t => t };
-      "${repeat(" ", indent)}${marker}${mdOneLine(body)}\n${renderListMd(rest, restRuns, ordered, next, restLevels)}"
+      "${repeat(" ", indent)}${marker}${mdOneLine(body)}${cont}\n${renderListMd(rest, restRuns, ordered, next, restLevels)}"
     }
+  }
+
+-- Continuation paragraphs of one list item: blank line, then the paragraph
+-- indented to the content column.
+pure func mdListContMd(paras: [string], col: int) -> string =
+  match paras {
+    [] => "",
+    p :: rest => "\n\n${repeat(" ", col)}${mdOneLine(p)}${mdListContMd(rest, col)}"
   }
 
 -- Close every open level deeper than `lvl`.

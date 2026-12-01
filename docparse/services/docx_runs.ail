@@ -1,7 +1,9 @@
 module docparse/services/docx_runs
 
-import std/string (length, intToStr, split, startsWith, contains, substring)
-import std/list (foldl, length as listLength)
+import std/string (length, intToStr, split, startsWith, contains, substring, find)
+import std/list (foldl, reverse, length as listLength)
+import std/map (Map, lookup as mapLookup, empty as emptyMap)
+import std/option (Some, None, getOrElse)
 import docparse/types/document (InlineRun, plainRun, dropLinkEchoRuns)
 import docparse/services/colour (normaliseHex)
 import docparse/services/xml_helpers (xmlEscape, xmlAttrEscape, docxRun, docxParagraph)
@@ -64,6 +66,96 @@ export pure func docxHorizontalRule() -> string =
 
 export pure func docxRunsToXml(runs: [InlineRun]) -> string =
   foldl(\acc r. "${acc}${docxRunMaybeLinked(r)}", "", dropLinkEchoRuns(runs))
+
+-- === Footnote references in body text ====================================
+
+-- A markdown footnote reference ("[^1]") becomes a real Word footnote:
+-- <w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="N"/></w:r>
+-- with the note itself written to word/footnotes.xml by the packaging half.
+-- fnIds maps the markdown label ("1") to the footnote's w:id; a reference to
+-- a label with no definition stays literal text. The Word number is assigned
+-- by reference position, so the map only has to be stable.
+--
+-- Runs carrying an href are left unscanned: a hyperlink's label is not split
+-- around a reference. Headers, footers and table cells — rendered by the
+-- counter-free path — degrade to literal "[^1]" text as well.
+
+-- One segment of scanned text: literal characters, or a resolved reference.
+export type DocxFnSeg = FnText(string) | FnRef(int)
+
+-- Scan s for "[^label]" with a label that resolves in fnIds.
+export pure func docxFnSegs(s: string, fnIds: Map[string, int]) -> [DocxFnSeg] =
+  docxFnSegsGo(s, fnIds, [])
+
+pure func docxFnSegsGo(s: string, fnIds: Map[string, int], acc: [DocxFnSeg]) -> [DocxFnSeg] {
+  let i = find(s, "[^");
+  if i < 0
+  then reverse(docxFnPrepText(s, acc))
+  else {
+    let after = substring(s, i + 1, length(s));
+    let close = find(after, "]");
+    let label = if close > 1 then substring(after, 1, close) else "";
+    let id = match mapLookup(fnIds, label) {
+      Some(n) => Some(n),
+      None => None
+    };
+    match id {
+      Some(n) => docxFnSegsGo(substring(after, close + 1, length(after)), fnIds,
+                              FnRef(n) :: docxFnPrepText(substring(s, 0, i), acc)),
+      -- Not a resolvable reference: the "[" is literal, scanning resumes
+      -- just past it so the same "[^" cannot be found again.
+      None => docxFnSegsGo(substring(s, i + 1, length(s)), fnIds, FnText("[") :: acc)
+    }
+  }
+}
+
+pure func docxFnPrepText(s: string, acc: [DocxFnSeg]) -> [DocxFnSeg] =
+  if length(s) == 0 then acc else FnText(s) :: acc
+
+pure func docxFnHasRef(segs: [DocxFnSeg]) -> bool =
+  match segs {
+    [] => false,
+    FnRef(_) :: _ => true,
+    FnText(_) :: rest => docxFnHasRef(rest)
+  }
+
+-- Word's footnote reference run: superscript, jumping to the note.
+export pure func docxFnRefRun(id: int) -> string =
+  "<w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><w:footnoteReference w:id=\"${intToStr(id)}\"/></w:r>"
+
+-- One run, split around its resolved footnote references.
+pure func docxFnRun(r: InlineRun, segs: [DocxFnSeg]) -> string =
+  match segs {
+    [] => "",
+    FnText(t) :: rest => "${docxFormattedRun({ r | text: t })}${docxFnRun(r, rest)}",
+    FnRef(id) :: rest => "${docxFnRefRun(id)}${docxFnRun(r, rest)}"
+  }
+
+-- Plain text body content with references resolved.
+export pure func docxTextRunWithNotes(text: string, fnIds: Map[string, int]) -> string =
+  match docxFnSegs(text, fnIds) {
+    segs => if docxFnHasRef(segs)
+      then docxFnTextRun(segs)
+      else docxRun(text)
+  }
+
+pure func docxFnTextRun(segs: [DocxFnSeg]) -> string =
+  match segs {
+    [] => "",
+    FnText(t) :: rest => "${docxRun(t)}${docxFnTextRun(rest)}",
+    FnRef(id) :: rest => "${docxFnRefRun(id)}${docxFnTextRun(rest)}"
+  }
+
+-- Run list with references resolved (the body-paragraph form of docxRunsToXml).
+export pure func docxRunsToXmlWithNotes(runs: [InlineRun], fnIds: Map[string, int]) -> string =
+  foldl(\acc r. "${acc}${docxRunMaybeLinkedNotes(r, fnIds)}", "", dropLinkEchoRuns(runs))
+
+pure func docxRunMaybeLinkedNotes(r: InlineRun, fnIds: Map[string, int]) -> string =
+  if length(r.href) > 0
+  then "<w:fldSimple w:instr=\" HYPERLINK &quot;${xmlAttrEscape(r.href)}&quot; \">${docxLinkedRun(r)}</w:fldSimple>"
+  else if docxFnHasRef(docxFnSegs(r.text, fnIds))
+  then docxFnRun(r, docxFnSegs(r.text, fnIds))
+  else docxFormattedRun(r)
 
 -- A run carrying an href becomes a real clickable link.
 --

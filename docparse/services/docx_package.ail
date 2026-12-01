@@ -26,8 +26,14 @@ export type DocxOptParts = {
   footers: [DocxHdrFtr],
   hasNumbering: bool,
   -- ordered lists in the body: one restarting <w:num> each (docxNumberingDefs)
-  orderedLists: int
+  orderedLists: int,
+  -- markdown footnote definitions -> word/footnotes.xml entries, ids already
+  -- offset past any reference doc's own notes
+  footnotes: [DocxFootnote]
 }
+
+-- One footnote definition, as it is written to word/footnotes.xml.
+export type DocxFootnote = { id: int, text: string }
 
 -- Our media parts get a distinct basename under a reference doc: the template
 -- brings its own word/media/image1.png — a letterhead logo, usually — and
@@ -78,13 +84,17 @@ pure func docxCtOverrides(parts: DocxOptParts, ref: DocxRefDoc, needNum: bool) -
     then docxCtOverrideIfMissing(tpl, "/word/numbering.xml", "${wordNs}.numbering+xml")
     else "";
   -- Not guarded on the template: the override for its comments part was just
-  -- stripped, because the template's comments went with its body.
+  -- stripped, because the template's comments went with its body. Same for
+  -- the footnotes part.
   let cmtOv = if listLength(parts.comments) > 0
     then docxOverride("/word/comments.xml", "${wordNs}.comments+xml")
     else "";
+  let fnOv = if listLength(parts.footnotes) > 0
+    then docxOverride("/word/footnotes.xml", "${wordNs}.footnotes+xml")
+    else "";
   let hdrOv = docxHdrFtrOverrides(parts.headers, "${wordNs}.header+xml");
   let ftrOv = docxHdrFtrOverrides(parts.footers, "${wordNs}.footer+xml");
-  "${docOv}${stylesOv}${coreOv}${numOv}${cmtOv}${hdrOv}${ftrOv}"
+  "${docOv}${stylesOv}${coreOv}${numOv}${fnOv}${cmtOv}${hdrOv}${ftrOv}"
 }
 
 pure func docxCtOverrideIfMissing(tpl: string, partName: string, contentType: string) -> string =
@@ -236,13 +246,18 @@ pure func docxRelsBody(parts: DocxOptParts, ref: DocxRefDoc, needNum: bool) -> s
   let numRel = if needNum && not contains(tpl, "Target=\"numbering.xml\"")
     then docxRel("rIdNumbering", "${ofcNs}/numbering", "numbering.xml")
     else "";
+  -- Not guarded on the template: its footnotes relationship was stripped with
+  -- the dropped part (docxTplDroppedParts), and we write our own.
+  let fnRel = if listLength(parts.footnotes) > 0
+    then docxRel("rIdFootnotes", "${ofcNs}/footnotes", "footnotes.xml")
+    else "";
   let cmtRel = if listLength(parts.comments) > 0
     then docxRel("rIdComments", "${ofcNs}/comments", "comments.xml")
     else "";
   let hdrRels = docxHdrFtrRels(parts.headers, "${ofcNs}/header");
   let ftrRels = docxHdrFtrRels(parts.footers, "${ofcNs}/footer");
   let linkRels = docxLinkRels(parts.links, "${ofcNs}/hyperlink");
-  "${stylesRel}${numRel}${cmtRel}${hdrRels}${ftrRels}${linkRels}${docxImageRelsEntries(parts.images, docxMediaPrefix(ref))}"
+  "${stylesRel}${numRel}${fnRel}${cmtRel}${hdrRels}${ftrRels}${linkRels}${docxImageRelsEntries(parts.images, docxMediaPrefix(ref))}"
 }
 
 pure func docxDropRelsFor(rels: string, dropped: [{name: string, part: string, target: string}]) -> string =
@@ -451,6 +466,38 @@ pure func docxCommentEntries(comments: [DocxComment]) -> string =
     [] => "",
     c :: rest =>
       "<w:comment w:id=\"${intToStr(c.id)}\" w:author=\"${xmlAttrEscape(c.author)}\"${docxDateAttr(c.date)}>${docxParagraph(docxRun(c.text))}</w:comment>${docxCommentEntries(rest)}"
+  }
+
+-- ============================================================
+-- word/footnotes.xml — real Word footnotes
+-- ============================================================
+--
+-- Markdown footnote definitions become w:footnote elements. Word numbers
+-- them by the position of their w:footnoteReference in document.xml, so the
+-- ids here only have to be unique and consistent with the references.
+--
+-- Under a reference doc the template's part is kept and our notes appended
+-- after it (the numbering-part treatment), with ids starting above every
+-- w:id the template part already uses — the separator furniture the template
+-- carries is preserved. Without a template the part is generated outright and
+-- always starts with Word's separator notes, without which some readers
+-- render a stray line where a note separator belongs.
+export pure func docxFootnotesPart(notes: [DocxFootnote], ref: DocxRefDoc) -> string =
+  if docxCanMerge(ref.footnotesXml, "</w:footnotes>")
+  then docxTplInsertBefore(ref.footnotesXml, "</w:footnotes>", docxFnNoteEntries(notes))
+  else "${xmlDecl()}<w:footnotes xmlns:w=\"${docxNs()}\">${docxFnSeparators()}${docxFnNoteEntries(notes)}</w:footnotes>"
+
+-- Word's standard separator notes (ids -1 and 0) for a generated part.
+pure func docxFnSeparators() -> string =
+  "<w:footnote w:type=\"separator\" w:id=\"-1\"><w:p><w:pPr><w:spacing w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/></w:pPr><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type=\"continuationSeparator\" w:id=\"0\"><w:p><w:pPr><w:spacing w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>"
+
+-- One note: a paragraph starting with the in-note reference mark, then the
+-- definition text.
+pure func docxFnNoteEntries(notes: [DocxFootnote]) -> string =
+  match notes {
+    [] => "",
+    n :: rest =>
+      "<w:footnote w:id=\"${intToStr(n.id)}\"><w:p><w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><w:footnoteRef/></w:r>${docxRun(n.text)}</w:p></w:footnote>${docxFnNoteEntries(rest)}"
   }
 
 -- ============================================================
