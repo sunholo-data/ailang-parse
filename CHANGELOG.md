@@ -11,6 +11,10 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+## [v0.63.0](https://github.com/sunholo-data/ailang-parse/compare/v0.62.0...v0.63.0) — 2026-12-01
+
+**Requires AILANG >= 0.61.0** (unchanged). First release under FSL-1.1-ALv2; v0.62.0 and earlier stay Apache-2.0. Release kind `breaking`: five exported `pdfTextLayer*` functions gained `requires { t.pages >= 0 }` (below), a tightened contract the registry classifies as a contract change. Callers that build a `PdfTextLayer` through its constructors are unaffected.
+
 ### Fixed: PDF text-layer verdicts state their `pages >= 0` precondition
 
 - `pdfTextLayerSparse`, `pdfTextLayerPartialPages`, `pdfTextLayerStats`, `pdfTextLayerSparseMessage` and `pdfTextLayerPartialWarning` now carry `requires { t.pages >= 0 }`, the invariant both `PdfTextLayer` constructors already keep (`pdfTextLayerUnknown` builds 0; `decodeTextLayer` clamps the adapter's count). `ailang verify --strict` reported that a hand-built layer with `pages = -1` broke the callees' requires and produced "0 of -1 pages have text". No behavior change: the adapter emits `len(pages)` and the decoder clamps it; a new inline test pins the clamp.
