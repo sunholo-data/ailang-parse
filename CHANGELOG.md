@@ -11,6 +11,21 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+### Fixed: DOCX table columns no longer break words mid-word
+
+- Table column widths were allocated by content weight with a floor of 8
+  characters, so a short-label column beside sentence columns got about a
+  sixth of their width — narrow enough that its own labels broke mid-word
+  ("Appr/oach", "Batc/h", "On/dem/and" in a 3-column reference-doc table).
+- Every column now gets a word-fit minimum first (`216 + 120 × longestWord`
+  twips: word width at 11pt body text plus Word's default cell margins), and
+  the content-weight share is distributed over what is left. When the
+  minimums overflow the table (many columns, one very long word) they scale
+  to fit, so the grid still sums to the selected width exactly.
+- Spanned cells share their longest word over the columns they cover;
+  horizontal continuation cells contribute nothing. Same allocation as
+  before for tables whose longest words already fit their weight share.
+
 ## [v0.63.0](https://github.com/sunholo-data/ailang-parse/compare/v0.62.0...v0.63.0) — 2026-12-01
 
 **Requires AILANG >= 0.61.0** (unchanged). First release under FSL-1.1-ALv2; v0.62.0 and earlier stay Apache-2.0. Release kind `breaking`: five exported `pdfTextLayer*` functions gained `requires { t.pages >= 0 }` (below), a tightened contract the registry classifies as a contract change. Callers that build a `PdfTextLayer` through its constructors are unaffected.
