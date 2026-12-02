@@ -44,7 +44,12 @@ export type DocxRefDoc = {
   sectPr: string,
   numIdBase: int,
   absNumIdBase: int,
-  tableStyleId: string
+  tableStyleId: string,
+  -- The template's own word/footnotes.xml, "" when it has none. The part is
+  -- dropped from the carried bytes and rebuilt with the template's content
+  -- plus this document's notes — the comments-part treatment: the template
+  -- supplies furniture, not note content.
+  footnotesXml: string
 }
 
 -- No reference doc. numIdBase 1 / absNumIdBase 0 reproduce the ids the
@@ -60,7 +65,8 @@ export pure func docxTplNone() -> DocxRefDoc = {
   sectPr: "",
   numIdBase: 1,
   absNumIdBase: 0,
-  tableStyleId: ""
+  tableStyleId: "",
+  footnotesXml: ""
 }
 
 -- Template parts carrying the template's own comment threads. The template
@@ -69,11 +75,15 @@ export pure func docxTplNone() -> DocxRefDoc = {
 -- together: any one left behind is a dangling reference, and a dangling
 -- reference is what makes Word refuse the package outright rather than
 -- degrading.
+-- word/footnotes.xml joins them: the template's notes were anchored in its
+-- (discarded) body, and this document's own notes are written to a rebuilt
+-- part that keeps the template's separator furniture.
 export pure func docxTplDroppedParts() -> [{name: string, part: string, target: string}] = [
   {name: "word/comments.xml",         part: "/word/comments.xml",         target: "comments.xml"},
   {name: "word/commentsExtended.xml", part: "/word/commentsExtended.xml", target: "commentsExtended.xml"},
   {name: "word/commentsIds.xml",      part: "/word/commentsIds.xml",      target: "commentsIds.xml"},
-  {name: "word/people.xml",           part: "/word/people.xml",           target: "people.xml"}
+  {name: "word/people.xml",           part: "/word/people.xml",           target: "people.xml"},
+  {name: "word/footnotes.xml",        part: "/word/footnotes.xml",        target: "footnotes.xml"}
 ]
 
 -- ============================================================
@@ -120,7 +130,8 @@ func docxTplBuild(path: string, names: [string], section: int, tableOverride: st
       sectPr: sect,
       numIdBase: docxTplMaxAttrInt(numbering, "w:numId=\"") + 1,
       absNumIdBase: docxTplMaxAttrInt(numbering, "w:abstractNumId=\"") + 1,
-      tableStyleId: docxTplResolveTableStyle(styles, tableOverride)
+      tableStyleId: docxTplResolveTableStyle(styles, tableOverride),
+      footnotesXml: docxTplReadIf(path, names, "word/footnotes.xml")
     })
   }
 }

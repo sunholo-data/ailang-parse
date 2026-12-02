@@ -161,6 +161,27 @@ pure func mdExtractCode(rest: string, at: int, acc: string, atoms: [InlineRun]) 
 
 pure func mdExtractLink(rest: string, at: int, acc: string, atoms: [InlineRun]) -> MdAtoms {
   let after = substring(rest, at + 1, length(rest));
+  -- A footnote reference "[^1]" lifts as an atom like a link or code span:
+  -- leaving it in the skeleton would let the "]" of the reference pair with
+  -- the "(" of a real link further right, mis-pairing both.
+  if startsWith(after, "^") then mdExtractFnRef(rest, at, after, acc, atoms)
+  else mdExtractLinkBody(rest, at, after, acc, atoms)
+}
+
+pure func mdExtractFnRef(rest: string, at: int, after: string, acc: string, atoms: [InlineRun]) -> MdAtoms {
+  let close = find(after, "]");
+  if close < 2
+  then mdExtractLoop(after, "${acc}${substring(rest, 0, at)}[", atoms)
+  else {
+    let whole = substring(rest, at, at + close + 2);
+    let head = "${acc}${substring(rest, 0, at)}${mdAtomChar()}";
+    let run = { text: whole, bold: false, italic: false, underline: false,
+                strike: false, code: false, href: "", vertAlign: "", color: "" };
+    mdExtractLoop(substring(after, close + 1, length(after)), head, run :: atoms)
+  }
+}
+
+pure func mdExtractLinkBody(rest: string, at: int, after: string, acc: string, atoms: [InlineRun]) -> MdAtoms {
   let close = find(after, "](");
   let urlPart = if close < 0 then "" else substring(after, close + 2, length(after));
   let urlEnd = if close < 0 then -1 else mdMatchParen(urlPart, 0, 0);

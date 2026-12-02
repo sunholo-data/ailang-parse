@@ -1,7 +1,7 @@
 module docparse/services/markdown_writer
 
 import std/string (length, replaceMany, startsWith, substring, repeat, join, split, contains)
-import std/list (map, length as listLength)
+import std/list (map, foldl, reverse, length as listLength)
 import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, TableCell, InlineRun, ParsedDocument, DocMetadata, cellText, mkText, mkNamedSection, dropLinkEchoRuns)
 
 -- Markdown writer — renders a ParsedDocument to markdown for LLM consumption.
@@ -42,8 +42,31 @@ pure func renderMetadataHeader(meta: DocMetadata, format: string, filename: stri
   "${titleLine}${metaLines}"
 }
 
-pure func renderBlocksMd(blocks: [Block]) -> string =
-  join("", map(renderBlockMd, blocks))
+-- Two lists in a row would read back as ONE list: CommonMark joins items
+-- separated only by a blank line into a loose list. A list that directly
+-- follows another therefore takes the alternate markers ("* " and "1) "), and
+-- a change of marker is what ends a list in CommonMark and markdown_parser.
+pure func renderBlocksMd(blocks: [Block]) -> string {
+  let st = foldl(mdRenderStep, {parts: [], prevList: false, alt: false}, blocks);
+  join("", reverse(st.parts))
+}
+
+type MdRenderSt = { parts: [string], prevList: bool, alt: bool }
+
+-- prevList: the last block that rendered anything was a list; alt: that list
+-- used the alternate markers. Blocks that render to "" do not separate lists.
+pure func mdRenderStep(st: MdRenderSt, b: Block) -> MdRenderSt =
+  match b {
+    ListBlock(l) => {
+      let useAlt = st.prevList && not st.alt;
+      { parts: "${renderListMdM(l.items, l.itemRuns, l.ordered, [], l.itemLevels, useAlt)}\n" :: st.parts,
+        prevList: true, alt: useAlt }
+    },
+    _ => {
+      let out = renderBlockMd(b);
+      if length(out) == 0 then st else { parts: out :: st.parts, prevList: false, alt: false }
+    }
+  }
 
 export pure func renderBlockMd(block: Block) -> string =
   match block {
@@ -331,6 +354,11 @@ pure func renderRowsMd(rows: [[TableCell]]) -> string =
 -- markdown_parser's mdIndentsToLevels reads back as the same jump.
 pure func renderListMd(items: [string], itemRuns: [[InlineRun]], ordered: bool,
                        stack: [(int, int, int, int)], levels: [int]) -> string =
+  renderListMdM(items, itemRuns, ordered, stack, levels, false)
+
+-- alt: use the alternate markers, "* " and "1) " (see renderBlocksMd).
+pure func renderListMdM(items: [string], itemRuns: [[InlineRun]], ordered: bool,
+                        stack: [(int, int, int, int)], levels: [int], alt: bool) -> string =
   match items {
     [] => "",
     item :: rest => {
@@ -340,16 +368,36 @@ pure func renderListMd(items: [string], itemRuns: [[InlineRun]], ordered: bool,
       let place = mdListPlace(open, lvl);
       let count = match place { (c, _) => c };
       let indent = match place { (_, i) => i };
-      let marker = if ordered then "${show(count)}. " else "- ";
+      let marker = if ordered then (if alt then "${show(count)}) " else "${show(count)}. ")
+                   else (if alt then "* " else "- ");
       let entry = (lvl, count, indent, indent + length(marker));
       let next = match open {
         (l, _, _, _) :: below => if l == lvl then entry :: below else entry :: open,
         [] => [entry]
       };
-      let body = match itemRuns { [] => item, r :: _ => inlineMd(item, r) };
+      -- A list item can hold more than one paragraph (the reader joins them
+      -- with "\n\n" inside the item string). Each further paragraph renders
+      -- as a blank line plus the paragraph indented to the item's content
+      -- column — valid CommonMark that reads back into the same item.
+      let paras = split(item, "\n\n");
+      let first = match paras { p :: _ => p, [] => item };
+      let cont = match paras {
+        _ :: t => mdListContMd(t, indent + length(marker)),
+        [] => ""
+      };
+      let body = if length(cont) > 0 then first
+        else (match itemRuns { [] => item, r :: _ => inlineMd(item, r) });
       let restRuns = match itemRuns { [] => [], _ :: t => t };
-      "${repeat(" ", indent)}${marker}${mdOneLine(body)}\n${renderListMd(rest, restRuns, ordered, next, restLevels)}"
+      "${repeat(" ", indent)}${marker}${mdOneLine(body)}${cont}\n${renderListMdM(rest, restRuns, ordered, next, restLevels, alt)}"
     }
+  }
+
+-- Continuation paragraphs of one list item: blank line, then the paragraph
+-- indented to the content column.
+pure func mdListContMd(paras: [string], col: int) -> string =
+  match paras {
+    [] => "",
+    p :: rest => "\n\n${repeat(" ", col)}${mdOneLine(p)}${mdListContMd(rest, col)}"
   }
 
 -- Close every open level deeper than `lvl`.

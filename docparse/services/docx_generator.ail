@@ -1,19 +1,21 @@
 module docparse/services/docx_generator
 
-import std/string (length, intToStr, contains)
-import std/list (foldl, length as listLength)
+import std/string (length, intToStr, contains, startsWith, find, charAt, substring, trim)
+import std/list (foldl, reverse, length as listLength)
+import std/map (Map, fromList as mapFromList)
+import std/option (Option, Some, None)
 import docparse/services/docx_layout (docxUsableWidth)
 import std/zip (createArchive, createArchiveWithBytes)
 import std/bytes (fromString, toBase64)
 import std/result (Result, Ok, Err)
-import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, ParsedDocument)
+import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, ParsedDocument, InlineRun)
 import docparse/services/xml_helpers (xmlDecl, docxRun, docxParagraph, docxStyledParagraph)
-import docparse/services/docx_template (DocxRefDoc, docxTplNone, docxTplLoad)
-import docparse/services/docx_runs (docxBlockquote, docxIsCodeStyle, docxCodeBlock, docxHorizontalRule, docxRunsToXml, docxInlineImageSized, docxChangeToXml, docxHyperlinkPara, docxCommentAnchorPara, docxRevisionPara)
+import docparse/services/docx_template (DocxRefDoc, docxTplNone, docxTplLoad, docxTplMaxAttrInt)
+import docparse/services/docx_runs (docxBlockquote, docxIsCodeStyle, docxCodeBlock, docxHorizontalRule, docxRunsToXml, docxRunsToXmlWithNotes, docxTextRunWithNotes, docxInlineImageSized, docxChangeToXml, docxHyperlinkPara, docxCommentAnchorPara, docxRevisionPara)
 import docparse/services/image_size (imageExtentEmu)
 import docparse/services/image_embed (embedIsBinaryPayload, embedExt)
-import docparse/services/docx_table (docxTableToXml, docxListToXml)
-import docparse/services/docx_package (DocxOptParts, DocxImage, DocxLink, DocxComment, DocxHdrFtr, docxMediaPrefix, docxNeedsNumbering, docxContentTypesPart, docxStylesPart, docxDocumentRelsPart, docxImageEntries, docxAppendByteEntries, docxRootRelsPart, docxCoreProps, docxNumberingPart, docxCommentsPart, docxHdrFtrPartName, docxHdrFtrRelId)
+import docparse/services/docx_table (docxTableToXml, docxListToXml, docxListToXmlWithNotes)
+import docparse/services/docx_package (DocxOptParts, DocxImage, DocxLink, DocxComment, DocxFootnote, docxMediaPrefix, docxNeedsNumbering, docxContentTypesPart, docxStylesPart, docxDocumentRelsPart, docxImageEntries, docxAppendByteEntries, docxRootRelsPart, docxCoreProps, docxNumberingPart, docxCommentsPart, docxFootnotesPart, docxWritesFootnotes, docxHdrFtrPartName, docxHdrFtrRelId)
 
 -- DOCX Generator — converts Block ADT to a valid .docx file.
 --
@@ -81,20 +83,109 @@ pure func docxPlan(doc: ParsedDocument, ref: DocxRefDoc) -> {documentXml: string
   let headers = if ref.active then [] else docxHdrFtrParts(sections.headers, "header", 1);
   let footers = if ref.active then [] else docxHdrFtrParts(sections.footers, "footer", 1);
   let sectPr = if ref.active then ref.sectPr else docxSectPr(headers, footers);
-  let bodyResult = docxBlocksToXml(body, {img: 1, link: 1, rev: 1, cmt: 1, olist: 0, numBase: ref.numIdBase, tblStyle: ref.tableStyleId, tableWidth: docxUsableWidth(sectPr)});
+  -- Footnote definitions ("[^1]: …" paragraphs and the markdown parser's
+  -- "footnotes" section) are lifted out of the body and become
+  -- word/footnotes.xml; every "[^1]" reference left in the remaining text
+  -- resolves through the label -> id map.
+  let fnScan = docxFnScan(body);
+  let idBase = docxFnIdBase(ref);
   -- orderedLists is read off the walk itself, so numbering.xml defines exactly
   -- the instances the list paragraphs were given.
+  let bodyResult = docxBlocksToXml(fnScan.body, {img: 1, link: 1, rev: 1, cmt: 1, olist: 0, numBase: ref.numIdBase, tblStyle: ref.tableStyleId, tableWidth: docxUsableWidth(sectPr), fnIds: docxFnIdMap(fnScan.defs, idBase)});
   let parts = {
-    images: docxCollectImages(body, 1),
-    links: docxCollectLinks(body, 1),
-    comments: docxCollectComments(body, 1),
+    images: docxCollectImages(fnScan.body, 1),
+    links: docxCollectLinks(fnScan.body, 1),
+    comments: docxCollectComments(fnScan.body, 1),
     headers: headers,
     footers: footers,
-    hasNumbering: docxHasList(body),
-    orderedLists: bodyResult.idx.olist
+    hasNumbering: docxHasList(fnScan.body),
+    orderedLists: bodyResult.idx.olist,
+    footnotes: docxFnNotes(fnScan.defs, idBase)
   };
   { documentXml: docxBuildDocument("${bodyResult.xml}${sectPr}"), parts: parts }
 }
+
+-- === Markdown footnote definitions -> word/footnotes.xml =================
+
+type DocxFnScan = { defs: [(string, string)], body: [Block] }
+
+-- Lift every footnote definition out of the top-level blocks: standalone
+-- "[^label]: text" paragraphs and the markdown parser's "footnotes" section.
+-- Unrecognised blocks stay in the body in order.
+pure func docxFnScan(blocks: [Block]) -> DocxFnScan =
+  docxFnScanGo(blocks, [], [])
+
+pure func docxFnScanGo(blocks: [Block], defs: [(string, string)], body: [Block]) -> DocxFnScan =
+  match blocks {
+    [] => { defs: reverse(defs), body: reverse(body) },
+    b :: rest =>
+      match b {
+        SectionBlock(s) =>
+          if s.kind == "footnotes"
+          then docxFnScanGo(rest, docxFnDefsOf(s.blocks, defs), body)
+          else docxFnScanGo(rest, defs, b :: body),
+        _ =>
+          match docxFnParseDef(docxFnDefText(b)) {
+            Some(d) => docxFnScanGo(rest, d :: defs, body),
+            None => docxFnScanGo(rest, defs, b :: body)
+          }
+      }
+  }
+
+pure func docxFnDefsOf(blocks: [Block], acc: [(string, string)]) -> [(string, string)] =
+  match blocks {
+    [] => acc,
+    b :: rest =>
+      match docxFnParseDef(docxFnDefText(b)) {
+        Some(d) => docxFnDefsOf(rest, d :: acc),
+        None => docxFnDefsOf(rest, acc)
+      }
+  }
+
+pure func docxFnDefText(b: Block) -> string =
+  match b {
+    TextBlock(t) => t.text,
+    _ => ""
+  }
+
+-- "[^1]: The note." -> Some(("1", "The note."))
+pure func docxFnParseDef(text: string) -> Option[(string, string)] =
+  if not startsWith(text, "[^") then None
+  else {
+    let close = find(text, "]");
+    if close < 2 then None
+    else if close + 1 >= length(text) then None
+    else if charAt(text, close + 1) != ":" then None
+    else {
+      let label = substring(text, 2, close);
+      let note = trim(substring(text, close + 2, length(text)));
+      if length(note) == 0 then None else Some((label, note))
+    }
+  }
+
+-- Where our note ids start: past every w:id in a reference doc's own
+-- footnotes part, else 1.
+pure func docxFnIdBase(ref: DocxRefDoc) -> int =
+  if length(ref.footnotesXml) > 0
+  then docxTplMaxAttrInt(ref.footnotesXml, "w:id=\"") + 1
+  else 1
+
+-- label -> footnote id, in definition order.
+pure func docxFnIdMap(defs: [(string, string)], base: int) -> Map[string, int] =
+  mapFromList(docxFnIdEntries(defs, base))
+
+pure func docxFnIdEntries(defs: [(string, string)], next: int) -> [(string, int)] =
+  match defs {
+    [] => [],
+    (label, _) :: rest => (label, next) :: docxFnIdEntries(rest, next + 1)
+  }
+
+-- The note parts to write, ids offset past any template notes.
+pure func docxFnNotes(defs: [(string, string)], base: int) -> [DocxFootnote] =
+  match defs {
+    [] => [],
+    (_, text) :: rest => { id: base, text: text } :: docxFnNotes(rest, base + 1)
+  }
 
 -- Two forms of every generator. The Result form is the API: Ok carries the
 -- success message, Err the bare reason ("reference doc ... is not a .docx"),
@@ -205,7 +296,10 @@ pure func docxTextParts(doc: ParsedDocument, documentXml: string, parts: DocxOpt
   let withComments = if listLength(parts.comments) > 0
     then docxAppendTextParts(withNum, [{name: "word/comments.xml", content: docxCommentsPart(parts.comments)}])
     else withNum;
-  docxAppendTextParts(withComments,
+  let withFootnotes = if docxWritesFootnotes(parts, ref)
+    then docxAppendTextParts(withComments, [{name: "word/footnotes.xml", content: docxFootnotesPart(parts.footnotes, ref)}])
+    else withComments;
+  docxAppendTextParts(withFootnotes,
     docxAppendTextParts(docxHdrFtrTextParts(parts.headers), docxHdrFtrTextParts(parts.footers)))
 }
 
@@ -332,7 +426,9 @@ pure func docxBlockToXml(block: Block) -> string =
 -- keep the hardcoded borders they have always had.
 -- olist counts the ordered lists already emitted: ordered list k takes numId
 -- numBase + 2 + k, its own restarting instance (docxNumberingDefs).
-type DocxIdx = { img: int, link: int, rev: int, cmt: int, olist: int, numBase: int, tblStyle: string, tableWidth: int }
+-- fnIds maps markdown footnote labels to their footnote part ids, so a
+-- paragraph's "[^1]" becomes a real w:footnoteReference.
+type DocxIdx = { img: int, link: int, rev: int, cmt: int, olist: int, numBase: int, tblStyle: string, tableWidth: int, fnIds: Map[string, int] }
 
 type DocxBlockResult = { xml: string, idx: DocxIdx }
 
@@ -389,21 +485,45 @@ pure func docxBlockToXmlIndexed(block: Block, idx: DocxIdx) -> DocxBlockResult =
       let labelXml = if length(label) > 0 then docxStyledParagraph("Heading3", label) else "" in
       {xml: "${labelXml}${r.xml}", idx: r.idx},
 
-    -- Handled here rather than falling through to docxBlockToXml so the list
-    -- paragraphs pick up this document's numId base and tables bind to the
-    -- template's table style. The fallthrough renders header and footer
+    -- Handled here rather than falling through to docxBlockToXml so body
+    -- paragraphs resolve their "[^1]" footnote references (headers and
+    -- footers, rendered by the counter-free path, degrade to literal text),
+    -- and the list paragraphs pick up this document's numId base and footnote
+    -- map. The fallthrough renders header and footer
     -- bodies, which have no counters to thread.
+    TextBlock(t) => {xml: docxBodyTextToXml(t, idx.fnIds), idx: idx},
+
+    HeadingBlock(h) =>
+      {xml: docxBodyHeadingToXml(h, idx.fnIds), idx: idx},
+
     ListBlock(l) =>
       if l.ordered
-      then {xml: docxListToXml(l.items, l.itemRuns, l.itemLevels, idx.numBase + 2 + idx.olist),
+      then {xml: docxListToXmlWithNotes(l.items, l.itemRuns, l.itemLevels, idx.numBase + 2 + idx.olist, idx.fnIds),
             idx: {idx | olist: idx.olist + 1}}
-      else {xml: docxListToXml(l.items, l.itemRuns, l.itemLevels, idx.numBase), idx: idx},
+      else {xml: docxListToXmlWithNotes(l.items, l.itemRuns, l.itemLevels, idx.numBase, idx.fnIds), idx: idx},
 
     TableBlock(t) =>
       {xml: docxTableToXml(t.headers, t.rows, idx.tblStyle, idx.tableWidth), idx: idx},
 
     _ => {xml: docxBlockToXml(block), idx: idx}
   }
+
+-- A body paragraph: the docxBlockToXml rendering with footnote references
+-- resolved. Quote, hr and code styles keep the counter-free rendering.
+pure func docxBodyTextToXml(t: {text: string, style: string, level: int, runs: [InlineRun]}, fnIds: Map[string, int]) -> string =
+  if t.style == "hr" then docxHorizontalRule()
+  else if t.style == "quote" then docxBlockquote(t.runs, t.text)
+  else if docxIsCodeStyle(t.style) then docxCodeBlock(t.text)
+  else if listLength(t.runs) > 0
+  then docxParagraph(docxRunsToXmlWithNotes(t.runs, fnIds))
+  else if length(t.text) > 0
+  then docxParagraph(docxTextRunWithNotes(t.text, fnIds))
+  else ""
+
+pure func docxBodyHeadingToXml(h: {text: string, level: int, runs: [InlineRun]}, fnIds: Map[string, int]) -> string =
+  if listLength(h.runs) > 0
+  then docxParagraph("<w:pPr><w:pStyle w:val=\"Heading${intToStr(h.level)}\"/></w:pPr>${docxRunsToXmlWithNotes(h.runs, fnIds)}")
+  else docxStyledParagraph("Heading${intToStr(h.level)}", h.text)
 
 
 -- Section label helper (extracted for reuse)

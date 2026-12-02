@@ -3,7 +3,7 @@ module docparse/services/markdown_parser
 import std/string (split, trim, length, startsWith, endsWith, substring, find, charAt, join)
 import std/list (map, foldl, reverse, length as listLength)
 import std/option (Some, None)
-import docparse/types/document (DocMetadata, emptyMetadata, mkText, Block, TextBlock, ChangeBlock, CommentBlock)
+import docparse/types/document (DocMetadata, emptyMetadata, mkText, mkNamedSection, Block, TextBlock, ChangeBlock, CommentBlock)
 import docparse/services/markdown_inline (mdTextBlock, mdHeadingBlock, mdListBlock, mdIsImageOnly, mdImageBlock)
 import docparse/services/markdown_quote (mdQuoteBlocks)
 import docparse/services/markdown_table (mdTableBlock, mdIsTableSeparator, mdCellAlign, mdSplitCells, mdParseTableRow)
@@ -23,6 +23,11 @@ import docparse/services/markdown_table (mdTableBlock, mdIsTableSeparator, mdCel
 --     markdown_writer.renderCommentMd / renderChangeMd emit, so the
 --     docx -> md -> docx waypoint is lossless instead of silently demoting
 --     both to inert quote text.
+--   - Footnotes, in the CommonMark [^label] syntax: `text[^1]` keeps its
+--     reference in the paragraph text (the DOCX generator turns it into a
+--     real w:footnoteReference) and a `[^1]: definition` line is collected
+--     into a "footnotes" section block instead of becoming a paragraph that
+--     reads as literal bracket punctuation.
 --   - Inline formatting (bold, italic, code, strike, links) and image-only
 --     paragraphs, via markdown_inline
 --
@@ -45,9 +50,29 @@ export pure func parseMarkdown(content: string) -> [Block]
   let split0 = mdSplitFrontMatter(content);
   let lines = split(split0.body, "\n");
   let result = foldl(mdProcessLine, emptyParseState(), lines);
-  -- Flush any remaining accumulated state
-  reverse(flushState(result))
+  -- Close any footnote definition still open on the last line, flush the
+  -- remaining accumulated state, and append the collected footnote
+  -- definitions as one "footnotes" section (definitions render as body text
+  -- nowhere: the DOCX generator moves them into word/footnotes.xml).
+  let closed = mdCloseFn(result);
+  let blocks = reverse(flushState(closed));
+  mdAppendFootnotes(blocks, closed)
 }
+
+-- Footnote definitions, in document order, as one section at the end of the
+-- block list. Empty when the document has none, so ordinary output is
+-- byte-identical to the pre-footnote shape.
+pure func mdAppendFootnotes(blocks: [Block], s: MdParseState) -> [Block] =
+  if mdIsEmptyPairList(s.fnDefs) then blocks
+  else blocks ++ [mkNamedSection("footnotes", "", map(mdFootnoteBlock, reverse(s.fnDefs)))]
+
+pure func mdFootnoteBlock(d: (string, string)) -> Block =
+  match d {
+    (label, text) => mkText("[^${label}]: ${text}", "normal", 0)
+  }
+
+pure func mdIsEmptyPairList(xs: [(string, string)]) -> bool =
+  match xs { [] => true, _ => false }
 
 -- YAML front matter is how a Markdown author states a document's title and
 -- author, and it is the only way an AI writing Markdown can set them: without
@@ -110,6 +135,7 @@ type MdParseState = {
   blocks: [Block],       -- accumulated blocks (in reverse order)
   listItems: [string],   -- accumulated list items (reversed)
   listOrdered: bool,     -- is current list ordered?
+  listTopMarker: string, -- marker of the open list's outermost items: - * u . )
   tableRows: [[string]], -- accumulated table rows (reversed)
   textLines: [string],   -- accumulated paragraph lines (reversed)
   codeLines: [string],   -- accumulated fenced-code lines (reversed)
@@ -118,7 +144,11 @@ type MdParseState = {
   tableAligns: [string], -- per-column alignment from the separator row
   itemIndents: [(int, int)], -- per list item: (indent, content column), reversed
   inCode: bool,          -- inside a ``` fence
-  codeLang: string       -- info string of the open fence, "" when absent
+  codeLang: string,      -- info string of the open fence, "" when absent
+  listBlank: bool,       -- a blank line was just consumed with the list open
+  fnDefs: [(string, string)], -- closed footnote definitions, reversed
+  fnOpen: string,        -- label of the footnote definition being read, "" when none
+  fnText: string         -- text of the footnote definition being read
 }
 
 -- Contract: empty state has no accumulated content
@@ -133,6 +163,7 @@ pure func emptyParseState() -> MdParseState
   blocks: [],
   listItems: [],
   listOrdered: false,
+  listTopMarker: "",
   tableRows: [],
   textLines: [],
   codeLines: [],
@@ -141,44 +172,59 @@ pure func emptyParseState() -> MdParseState
   tableAligns: [],
   itemIndents: [],
   inCode: false,
-  codeLang: ""
+  codeLang: "",
+  listBlank: false,
+  fnDefs: [],
+  fnOpen: "",
+  fnText: ""
 }
 
 -- Process a single line, updating parse state
 pure func mdProcessLine(state: MdParseState, line: string) -> MdParseState {
   let trimmedLine = trim(line);
+  -- An open footnote definition continues on an indented plain-text line;
+  -- every other line closes it first (mdCloseFn is idempotent).
+  let st = if mdFnContinues(state, line) then state else mdCloseFn(state);
 
   -- Inside a fence, nothing is markup: the line is code, verbatim and
   -- untrimmed. Running the inline scanner over it would eat the backticks out
   -- of a shell command and the asterisks out of a C pointer.
-  if state.inCode then mdFenceLine(state, line, trimmedLine)
+  if st.inCode then mdFenceLine(st, line, trimmedLine)
 
   -- Opening fence
-  else if startsWith(trimmedLine, "```") then mdOpenFence(state, trimmedLine)
+  else if startsWith(trimmedLine, "```") then mdOpenFence(st, trimmedLine)
 
-  -- Blank line: flush current paragraph/list. Inside an indented code block a
-  -- blank line is content (CommonMark keeps interior blanks), not a terminator
-  -- — the block ends only on a dedented non-blank line.
-  else if length(trimmedLine) == 0 then mdBlankLine(state)
+  -- Blank line: flush current paragraph. A list stays open across the blank:
+  -- what follows is either another item of the same (loose) list, an indented
+  -- continuation paragraph of the last item, or a line that genuinely ends
+  -- the list — which the following handlers flush. Inside an indented code
+  -- block a blank line is content (CommonMark keeps interior blanks), not a
+  -- terminator — the block ends only on a dedented non-blank line.
+  else if length(trimmedLine) == 0 then mdBlankLine(st)
 
   -- Heading: # through ######
-  else if startsWith(trimmedLine, "######") then mdHeadingState(state, trimmedLine, 6)
-  else if startsWith(trimmedLine, "#####") then mdHeadingState(state, trimmedLine, 5)
-  else if startsWith(trimmedLine, "####") then mdHeadingState(state, trimmedLine, 4)
-  else if startsWith(trimmedLine, "###") then mdHeadingState(state, trimmedLine, 3)
-  else if startsWith(trimmedLine, "##") then mdHeadingState(state, trimmedLine, 2)
-  else if startsWith(trimmedLine, "#") then mdHeadingState(state, trimmedLine, 1)
+  else if startsWith(trimmedLine, "######") then mdHeadingState(st, trimmedLine, 6)
+  else if startsWith(trimmedLine, "#####") then mdHeadingState(st, trimmedLine, 5)
+  else if startsWith(trimmedLine, "####") then mdHeadingState(st, trimmedLine, 4)
+  else if startsWith(trimmedLine, "###") then mdHeadingState(st, trimmedLine, 3)
+  else if startsWith(trimmedLine, "##") then mdHeadingState(st, trimmedLine, 2)
+  else if startsWith(trimmedLine, "#") then mdHeadingState(st, trimmedLine, 1)
 
   -- Thematic break: --- / *** / ___ on a line of its own. Only when no
   -- paragraph is open, so a setext underline keeps its current reading rather
   -- than silently changing meaning.
-  else if mdIsEmptyList(state.textLines) && mdIsThematicBreak(trimmedLine) then
-    mdThematicBreakState(state)
+  else if mdIsEmptyList(st.textLines) && mdIsThematicBreak(trimmedLine) then
+    mdThematicBreakState(st)
+
+  -- Footnote definition: "[^label]: text". Consumed into state rather than
+  -- read as a paragraph, so the definitions stop arriving in the body as one
+  -- literal-bracket blob.
+  else if mdIsFootnoteDef(trimmedLine) then mdFnDefLine(st, trimmedLine)
 
   -- Unordered list item: - or *. Depth comes from the RAW line's indentation,
   -- which is why it is measured before trimming.
   else if startsWith(trimmedLine, "- ") || startsWith(trimmedLine, "* ") then
-    mdListItemState(state, trim(substring(trimmedLine, 2, length(trimmedLine))), false, line)
+    mdListItemState(st, trim(substring(trimmedLine, 2, length(trimmedLine))), false, substring(trimmedLine, 0, 1), line)
 
   -- Unicode bullet glyphs as unordered list markers. GFM only knows - * +,
   -- but content that CAME from Word carries literal bullet characters — a
@@ -191,19 +237,19 @@ pure func mdProcessLine(state: MdParseState, line: string) -> MdParseState {
   -- are live punctuation in prose (ranges, ellipses) and would false-fire.
 
   else if mdIsUnicodeBullet(trimmedLine) then
-    mdListItemState(state, trim(substring(trimmedLine, 1, length(trimmedLine))), false, line)
+    mdListItemState(st, trim(substring(trimmedLine, 1, length(trimmedLine))), false, "u", line)
 
-  -- Ordered list item: starts with digit followed by ". "
+  -- Ordered list item: digits followed by ". " or ") "
   else if mdIsOrderedListItem(trimmedLine) then
-    mdListItemState(state, mdExtractOrderedItem(trimmedLine), true, line)
+    mdListItemState(st, mdExtractOrderedItem(trimmedLine), true, mdOrderedDelim(trimmedLine), line)
 
   -- Table row: starts and ends with |
-  else if startsWith(trimmedLine, "|") then mdTableLine(state, trimmedLine)
+  else if startsWith(trimmedLine, "|") then mdTableLine(st, trimmedLine)
 
   -- Blockquote: "> quoted". Consecutive lines join into one quoted
   -- paragraph. Without this the ">" survived as a literal character in the
   -- text and every generator rendered it as punctuation.
-  else if startsWith(trimmedLine, ">") then mdQuoteLine(state, trimmedLine)
+  else if startsWith(trimmedLine, ">") then mdQuoteLine(st, trimmedLine)
 
   -- Indented code block: four or more columns of indentation with nothing
   -- else open. CommonMark treats it exactly like a fenced block, and every
@@ -219,17 +265,24 @@ pure func mdProcessLine(state: MdParseState, line: string) -> MdParseState {
   -- open (an indented line inside either is a lazy continuation). An open
   -- blockquote is treated the same way; an open table is flushed first so the
   -- table block is emitted BEFORE the code block, not after it.
-  else if mdIsEmptyList(state.listItems) && mdIsEmptyList(state.textLines) &&
-          mdIsEmptyList(state.quoteLines) &&
+  else if mdIsEmptyList(st.listItems) && mdIsEmptyList(st.textLines) &&
+          mdIsEmptyList(st.quoteLines) &&
           mdCodeIndentCount(line, 0, 0) >= 4 then
-    mdIndentCodeLine(state, line)
+    mdIndentCodeLine(st, line)
 
-  -- Regular text line: a wrapped continuation of the open list item's
-  -- paragraph (CommonMark lazy continuation) joins onto that item, so a
-  -- hard-wrapped source line doesn't split one item into a list block plus an
-  -- orphaned sibling text block. Otherwise accumulate for a plain paragraph.
-  else if not mdIsEmptyList(state.listItems) then mdContinueItem(state, trimmedLine)
-  else mdTextLine(state, trimmedLine)
+  -- Regular text line. With a list open it is either a wrapped continuation
+  -- of the open item's paragraph (CommonMark lazy continuation, joined onto
+  -- that item) — or, after a blank line, either an indented second paragraph
+  -- of the item (a list must NOT end just because its item holds two
+  -- paragraphs: the numbering continues) or a dedented line that really does
+  -- end the list. With an open footnote definition an indented line extends
+  -- the definition instead.
+  else if mdFnHasOpen(st) then mdFnContinue(st, trimmedLine)
+  else if not mdIsEmptyList(st.listItems) then
+    if st.listBlank && mdCountIndent(line, 0, 0) < mdItemContentCol(st.itemIndents)
+    then mdTextLine(st, trimmedLine)
+    else mdContinueItem(st, trimmedLine, line)
+  else mdTextLine(st, trimmedLine)
 }
 
 -- === Line handlers =======================================================
@@ -242,17 +295,19 @@ pure func mdProcessLine(state: MdParseState, line: string) -> MdParseState {
 -- unify function results.
 
 pure func mdFenceLine(state: MdParseState, line: string, trimmedLine: string) -> MdParseState =
-  if startsWith(trimmedLine, "```") then mdFlushCode(state)
+  if startsWith(trimmedLine, "```") then mdFlushCode(mdCloseFn(state))
   else { state | codeLines: line :: state.codeLines }
 
 pure func mdOpenFence(state: MdParseState, trimmedLine: string) -> MdParseState {
-  let s = flushToState(state);
+  let s = flushToState(mdCloseFn(state));
   { s | inCode: true, codeLang: trim(substring(trimmedLine, 3, length(trimmedLine))), codeLines: [] }
 }
 
 pure func mdBlankLine(state: MdParseState) -> MdParseState =
   if not mdIsEmptyList(state.indentCode)
   then { state | indentCode: "" :: state.indentCode }
+  else if not mdIsEmptyList(state.listItems)
+  then { flushQuote(mdCloseFn(state)) | listBlank: true }
   else flushToState(state)
 
 pure func mdThematicBreakState(state: MdParseState) -> MdParseState {
@@ -264,12 +319,27 @@ pure func mdThematicBreakState(state: MdParseState) -> MdParseState {
 -- when the list closes (mdIndentsToLevels), from the RAW line's indentation
 -- and where the item's text starts, which is why the untrimmed line is passed
 -- in. The marker width is what the trimmed line has beyond the item text.
-pure func mdListItemState(state: MdParseState, item: string, ordered: bool, line: string) -> MdParseState {
-  let s = flushText(flushTable(flushIndentCode(state)));
+-- A blank line before the item does NOT split the list: consecutive items
+-- separated by blanks form one loose list, whose numbering continues.
+pure func mdListItemState(state: MdParseState, item: string, ordered: bool, marker: string, line: string) -> MdParseState {
+  let s0 = flushText(flushTable(flushIndentCode(mdCloseFn(state))));
   let n = mdCountIndent(line, 0, 0);
+  -- A different marker at the list's outermost indent starts a NEW list
+  -- (CommonMark: changing the bullet character, the ordered delimiter, or
+  -- bullet <-> number ends the list). Since a blank line no longer closes the
+  -- list, without this "1. first" / "- top" / "1. step" collapsed into one
+  -- ordered list, and markdown_writer could not keep two adjacent lists apart
+  -- (it alternates - and *, . and ), between them).
+  -- Compared with the OUTERMOST items' marker: listOrdered follows the last
+  -- item, nested ones included, so "1. a" / "   - b" / "2. c" is one list.
+  let s = if listLength(s0.listItems) > 0 && marker != s0.listTopMarker
+             && n <= mdListBaseIndent(s0.itemIndents)
+          then flushList(s0) else s0;
+  let top = if listLength(s.listItems) == 0 || n <= mdListBaseIndent(s.itemIndents)
+            then marker else s.listTopMarker;
   let w = length(trim(line)) - length(item);
-  { s | listItems: item :: s.listItems, listOrdered: ordered,
-        itemIndents: (n, n + w) :: s.itemIndents }
+  { s | listItems: item :: s.listItems, listOrdered: ordered, listTopMarker: top,
+        itemIndents: (n, n + w) :: s.itemIndents, listBlank: false }
 }
 
 -- The separator row (| --- | :-: |) is where alignment is declared. It used
@@ -278,24 +348,99 @@ pure func mdTableLine(state: MdParseState, trimmedLine: string) -> MdParseState 
   if mdIsTableSeparator(trimmedLine)
   then { state | tableAligns: map(mdCellAlign, mdSplitCells(trimmedLine)) }
   else {
-    let s = flushText(flushList(flushIndentCode(state)));
+    let s = flushText(flushList(flushIndentCode(mdCloseFn(state))));
     { s | tableRows: mdParseTableRow(trimmedLine) :: s.tableRows }
   }
 
 pure func mdQuoteLine(state: MdParseState, trimmedLine: string) -> MdParseState {
-  let s = flushList(flushTable(flushText(flushIndentCode(state))));
+  let s = flushList(flushTable(flushText(flushIndentCode(mdCloseFn(state)))));
   let body = trim(substring(trimmedLine, 1, length(trimmedLine)));
   { s | quoteLines: body :: s.quoteLines }
 }
 
 pure func mdIndentCodeLine(state: MdParseState, line: string) -> MdParseState {
-  let s = flushTable(state);
+  let s = flushTable(mdCloseFn(state));
   { s | indentCode: mdStripCodeIndent(line) :: s.indentCode }
 }
 
-pure func mdContinueItem(state: MdParseState, trimmedLine: string) -> MdParseState =
+-- A text line while a footnote definition is open: the definition continues
+-- onto it (CommonMark reads indented lines after a definition as part of it).
+pure func mdFnContinue(state: MdParseState, trimmedLine: string) -> MdParseState =
+  { state | fnText: "${state.fnText} ${trimmedLine}" }
+
+-- Close the open footnote definition, if any. Idempotent.
+pure func mdCloseFn(state: MdParseState) -> MdParseState =
+  if mdFnHasOpen(state)
+  then { state | fnDefs: (state.fnOpen, state.fnText) :: state.fnDefs, fnOpen: "", fnText: "" }
+  else state
+
+pure func mdFnHasOpen(state: MdParseState) -> bool = length(state.fnOpen) > 0
+
+-- Does this line continue an open footnote definition? Only an indented
+-- line outside a fence; everything else closes it (see mdProcessLine).
+pure func mdFnContinues(state: MdParseState, line: string) -> bool =
+  not state.inCode && mdFnHasOpen(state) && mdCountIndent(line, 0, 0) >= 1
+
+-- "[^1]: note" -> ("1", "note"); anything else is not a definition.
+pure func mdFnSplit(line: string) -> Option[(string, string)] =
+  if not startsWith(line, "[^") then None
+  else {
+    let close = find(line, "]");
+    if close < 2 then None
+    else if close + 1 >= length(line) then None
+    else if charAt(line, close + 1) != ":" then None
+    else {
+      let label = substring(line, 2, close);
+      let text = trim(substring(line, close + 2, length(line)));
+      if length(text) == 0 then None else Some((label, text))
+    }
+  }
+
+pure func mdIsFootnoteDef(line: string) -> bool =
+  match mdFnSplit(line) {
+    Some(_) => true,
+    None => false
+  }
+
+-- Start a new footnote definition (closing any one still open).
+pure func mdFnDefLine(state: MdParseState, trimmedLine: string) -> MdParseState =
+  match mdFnSplit(trimmedLine) {
+    Some((label, text)) => { let s = mdCloseFn(state) in { s | fnOpen: label, fnText: text } },
+    None => state
+  }
+
+-- Indent of the open list's outermost items: the smallest item indent.
+pure func mdListBaseIndent(indents: [(int, int)]) -> int =
+  match indents {
+    [] => 0,
+    (n, _) :: rest =>
+      if listLength(rest) == 0 then n
+      else {
+        let m = mdListBaseIndent(rest);
+        if n < m then n else m
+      }
+  }
+
+-- The content column of the most recent list item: raw lines at or past it
+-- continue that item as a second paragraph.
+pure func mdItemContentCol(indents: [(int, int)]) -> int =
+  match indents {
+    [] => 0,
+    (_, c) :: _ => c
+  }
+
+-- A text line with the list open: a wrapped continuation joins the item text
+-- with a space; after a blank line, an indented line opens a SECOND PARAGRAPH
+-- inside the same item (kept as "\n\n" within the item string, which the
+-- generators render as an unnumbered continuation paragraph), so a list item
+-- can hold two paragraphs without the list ending and its numbering
+-- restarting.
+pure func mdContinueItem(state: MdParseState, trimmedLine: string, line: string) -> MdParseState =
   match state.listItems {
-    item :: rest => { state | listItems: "${item} ${trimmedLine}" :: rest },
+    item :: rest =>
+      if state.listBlank && mdCountIndent(line, 0, 0) >= mdItemContentCol(state.itemIndents)
+      then { state | listItems: "${item}\n\n${trimmedLine}" :: rest, listBlank: false }
+      else { state | listItems: "${item} ${trimmedLine}" :: rest },
     [] => state
   }
 
@@ -408,9 +553,10 @@ pure func flushState(state: MdParseState) -> [Block] {
 
 -- Flush accumulated text, list, and table into state
 pure func flushToState(state: MdParseState) -> MdParseState {
-  let s = if state.inCode && not mdIsEmptyList(state.codeLines)
-    then mdFlushCode(state)   -- unterminated fence: keep the code, don't drop it
-    else state;
+  let s0 = mdCloseFn(state);
+  let s = if s0.inCode && not mdIsEmptyList(s0.codeLines)
+    then mdFlushCode(s0)   -- unterminated fence: keep the code, don't drop it
+    else s0;
   flushQuote(flushText(flushList(flushTable(flushIndentCode(s)))))
 }
 
@@ -549,7 +695,7 @@ pure func flushList(state: MdParseState) -> MdParseState
     let items = reverse(state.listItems);
     let levels = mdIndentsToLevels(reverse(state.itemIndents));
     { state | blocks: mdListBlock(items, state.listOrdered, levels) :: state.blocks,
-              listItems: [], listOrdered: false, itemIndents: [] }
+              listItems: [], listOrdered: false, listTopMarker: "", itemIndents: [] }
   }
 }
 
@@ -687,12 +833,23 @@ pure func mdIsEmptyList(xs: [string]) -> bool = match xs { [] => true, _ => fals
 pure func mdIsEmptyRowList(xs: [[string]]) -> bool = match xs { [] => true, _ => false }
 
 -- Check if a line is an ordered list item (starts with "N. ")
-pure func mdIsOrderedListItem(line: string) -> bool {
+pure func mdIsOrderedListItem(line: string) -> bool = mdOrderedDelimPos(line) > 0
+
+-- Position of an ordered item's delimiter, "1. " or "1) " (CommonMark allows
+-- both), or -1 when the line is neither.
+pure func mdOrderedDelimPos(line: string) -> int {
   let dotPos = find(line, ". ");
-  if dotPos > 0 then
-    let prefix = substring(line, 0, dotPos) in
-    mdAllDigits(trim(prefix))
-  else false
+  if dotPos > 0 && mdAllDigits(trim(substring(line, 0, dotPos))) then dotPos
+  else {
+    let parenPos = find(line, ") ");
+    if parenPos > 0 && mdAllDigits(trim(substring(line, 0, parenPos))) then parenPos else -1
+  }
+}
+
+-- The delimiter character, "." or ")", of an ordered item line.
+pure func mdOrderedDelim(line: string) -> string {
+  let p = mdOrderedDelimPos(line);
+  if p > 0 then substring(line, p, p + 1) else "."
 }
 
 -- Check if all characters in a string are digits
@@ -722,8 +879,8 @@ pure func mdIsDigit(c: string) -> bool
 pure func mdExtractOrderedItem(line: string) -> string
   ensures { length(result) <= length(line) }
 {
-  let dotPos = find(line, ". ");
-  if dotPos >= 0 then trim(substring(line, dotPos + 2, length(line)))
+  let p = mdOrderedDelimPos(line);
+  if p >= 0 then trim(substring(line, p + 2, length(line)))
   else line
 }
 
