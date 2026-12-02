@@ -35,7 +35,7 @@ DOCS = Path(__file__).resolve().parents[1]
 SITE_DATA = DOCS / "js/site-data.js"
 API = "https://docparse.ailang.sunholo.com"
 # Not in the API: how each plan is supported.
-SUPPORT = {"free": "Community", "pro": "Email", "business": "Dedicated"}
+SUPPORT = {"free": "Community", "pro": "Email", "business": "Priority email"}
 # Explanatory strings in the API response; the site writes its own wording.
 DROP = re.compile(r"_note$|_endpoint$")
 
