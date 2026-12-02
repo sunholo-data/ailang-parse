@@ -71,7 +71,7 @@ var DP_DATA = {
         "history_replay": true,
         "gcs_upload": true,
         "max_direct_upload_mb": 32,
-        "support": "Dedicated"
+        "support": "Priority email"
       }
       /* /api:tiers */
     }
