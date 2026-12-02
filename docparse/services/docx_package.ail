@@ -45,6 +45,14 @@ export pure func docxMediaPrefix(ref: DocxRefDoc) -> string =
 -- numbering.xml is written whenever the content needs it OR the template
 -- already had one: dropping the template's numbering would strip the list
 -- formatting the reference doc exists to supply.
+-- word/footnotes.xml is written when this document has notes OR the reference
+-- doc had the part. The template's copy is always dropped from the carried
+-- bytes (docxTplDroppedParts) to be rebuilt with our notes appended, so with no
+-- notes of our own it must still be written back, or the template loses its
+-- footnotes part and the separator notes its settings.xml points at.
+export pure func docxWritesFootnotes(parts: DocxOptParts, ref: DocxRefDoc) -> bool =
+  listLength(parts.footnotes) > 0 || length(ref.footnotesXml) > 0
+
 export pure func docxNeedsNumbering(parts: DocxOptParts, ref: DocxRefDoc) -> bool =
   parts.hasNumbering || length(ref.numberingXml) > 0
 
@@ -89,7 +97,7 @@ pure func docxCtOverrides(parts: DocxOptParts, ref: DocxRefDoc, needNum: bool) -
   let cmtOv = if listLength(parts.comments) > 0
     then docxOverride("/word/comments.xml", "${wordNs}.comments+xml")
     else "";
-  let fnOv = if listLength(parts.footnotes) > 0
+  let fnOv = if docxWritesFootnotes(parts, ref)
     then docxOverride("/word/footnotes.xml", "${wordNs}.footnotes+xml")
     else "";
   let hdrOv = docxHdrFtrOverrides(parts.headers, "${wordNs}.header+xml");
@@ -248,7 +256,7 @@ pure func docxRelsBody(parts: DocxOptParts, ref: DocxRefDoc, needNum: bool) -> s
     else "";
   -- Not guarded on the template: its footnotes relationship was stripped with
   -- the dropped part (docxTplDroppedParts), and we write our own.
-  let fnRel = if listLength(parts.footnotes) > 0
+  let fnRel = if docxWritesFootnotes(parts, ref)
     then docxRel("rIdFootnotes", "${ofcNs}/footnotes", "footnotes.xml")
     else "";
   let cmtRel = if listLength(parts.comments) > 0
