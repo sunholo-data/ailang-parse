@@ -2,8 +2,8 @@ module docparse/main
 
 import std/fs (readFile, writeFile, writeFileBytes, fileExists, removeFile, mkdirAll)
 import std/json (encode)
-import std/string (length, intToStr, floatToStr, toLower, split, contains, stringToInt, startsWith, endsWith, substring, join)
-import std/list (last, concat, any, map, flatMap as listFlatMap, filter, length as listLength, take, foldl)
+import std/string (length, intToStr, floatToStr, toLower, split, contains, stringToInt, startsWith, endsWith, substring, join, find)
+import std/list (last, concat, any, map, flatMap as listFlatMap, filter, length as listLength, take, foldl, reverse)
 import std/option (Some, None)
 import std/bytes (fromBase64)
 import std/result (Result, Ok, Err)
@@ -36,7 +36,7 @@ import docparse/services/console_report (printSummary, printBlocks)
 import docparse/services/markdown_writer (renderMarkdown)
 import docparse/services/eval (evalMain, evalNormalizeJson, evalJaccard, evalComputeScore)
 import docparse/services/html_generator (generateHtml, generateHtmlWithReference)
-import docparse/services/docx_generator (generateDocxWithReferenceResult)
+import docparse/services/docx_generator (generateDocxWithOptionsResult)
 import docparse/services/pptx_generator (generatePptxWithReferenceResult)
 import docparse/services/xlsx_generator (generateXlsxResult)
 import docparse/services/odt_generator (generateOdtWithReferenceResult)
@@ -125,6 +125,22 @@ export func main() -> () ! {IO @limit=50000, FS @limit=5000, AI @limit=200, Env,
   let referenceDoc = getReferenceDoc(args);
   let referenceSection = getReferenceSection(args);
   let tableStyle = getTableStyle(args);
+  -- Letterhead adjustments: --header-sub OLD=NEW (repeatable), --page-fields,
+  -- --heading-map. All three are DOCX-only; the first two also need a
+  -- --reference-doc, because the headers and footers they rewrite ARE the
+  -- template's (reference mode drops the source document's own ones).
+  let headerSubs = getHeaderSubs(args);
+  let pageFields = hasFlag(args, "--page-fields");
+  let headingSpec = getHeadingMapSpec(args);
+  let headingParsed = parseHeadingMap(headingSpec);
+  if headerSubsMalformed(args) then {
+    println("Error: --header-sub requires OLD=NEW (e.g. --header-sub \"STATEMENT OF WORK=JANUARY FOCUS\")");
+    exit(1)
+  } else ();
+  if length(headingParsed.err) > 0 then {
+    println("Error: --heading-map ${headingParsed.err}");
+    exit(1)
+  } else ();
   if referenceSection < 0 then {
     println("Error: --reference-section requires a positive section number (1 = first section)");
     exit(1)
@@ -146,15 +162,36 @@ export func main() -> () ! {IO @limit=50000, FS @limit=5000, AI @limit=200, Env,
     println("Error: --table-style applies to .docx output only (target is .${refExt})");
     exit(1)
   } else ();
+  if length(refExt) > 0 && refExt != "docx" && (listLength(headerSubs) > 0 || pageFields || length(headingSpec) > 0) then {
+    println("Error: --header-sub, --page-fields and --heading-map apply to .docx output only (target is .${refExt})");
+    exit(1)
+  } else ();
+  if (listLength(headerSubs) > 0 || pageFields) && length(referenceDoc) == 0 then {
+    println("Error: --header-sub and --page-fields require --reference-doc (a template supplies the headers and footers)");
+    exit(1)
+  } else ();
   let slideSize = getSlideSize(args);
   if length(slideSize) > 0 && slideSize != "16:9" && slideSize != "4:3" then {
     println("Error: --slide-size accepts 16:9 or 4:3 (got: ${slideSize})");
     exit(1)
   } else ();
 
+  -- The whole conversion option bundle, threaded as one value through the
+  -- parse chain instead of one more positional parameter per new flag.
+  let copts: ConvOpts = {
+    referenceDoc: referenceDoc,
+    referenceSection: referenceSection,
+    tableStyle: tableStyle,
+    slideSize: slideSize,
+    headerSubs: headerSubs,
+    pageFields: pageFields,
+    headingMap: headingParsed.hmap,
+    titleFirst: headingParsed.titleFirst
+  };
+
   -- AI Document Generation mode: --generate output.docx --prompt "..."
   if length(generateTarget) > 0 && length(promptText) > 0 then {
-    generateDocument(generateTarget, promptText, referenceDoc, referenceSection, tableStyle, slideSize)
+    generateDocument(generateTarget, promptText, copts)
   }
   else if length(generateTarget) > 0 then {
     println("Error: --generate requires --prompt \"description\"");
@@ -198,7 +235,7 @@ export func main() -> () ! {IO @limit=50000, FS @limit=5000, AI @limit=200, Env,
     -- `ailang run --batch` main sees one file per run, so bin/docparse works
     -- the root out from the whole list and passes it as DOCPARSE_INPUT_ROOT.
     let inputRoot = getEnvOr("DOCPARSE_INPUT_ROOT", if mainHasDuplicateNames(files) then mainCommonRoot(files) else "");
-    let failed = parseFiles(files, opts, outDir, inputRoot, doSummarize, convertTarget, referenceDoc, referenceSection, tableStyle, slideSize);
+    let failed = parseFiles(files, opts, outDir, inputRoot, doSummarize, convertTarget, copts);
     if failed > 0 then exit(1) else ()
   }
 }
@@ -210,9 +247,8 @@ export func main() -> () ! {IO @limit=50000, FS @limit=5000, AI @limit=200, Env,
 -- drop every file after the first failure (the same ailang#607 shape the
 -- empty-extraction note in runParse documents).
 func parseFiles(files: [string], opts: ParseOptions, outDir: string, inputRoot: string, doSummarize: bool,
-                convertTarget: string, referenceDoc: string, referenceSection: int,
-                tableStyle: string, slideSize: string) -> int ! {IO, FS, AI, Env, Net, Process, Clock} {
-  let failures = parseLoop(files, opts, outDir, inputRoot, doSummarize, convertTarget, referenceDoc, referenceSection, tableStyle, slideSize);
+                convertTarget: string, copts: ConvOpts) -> int ! {IO, FS, AI, Env, Net, Process, Clock} {
+  let failures = parseLoop(files, opts, outDir, inputRoot, doSummarize, convertTarget, copts);
   if listLength(files) > 1 then {
     println("");
     println("Batch complete: ${show(listLength(files) - failures)}/${show(listLength(files))} parsed${if failures > 0 then ", ${show(failures)} failed" else ""}.")
@@ -221,13 +257,12 @@ func parseFiles(files: [string], opts: ParseOptions, outDir: string, inputRoot: 
 }
 
 func parseLoop(files: [string], opts: ParseOptions, outDir: string, inputRoot: string, doSummarize: bool,
-               convertTarget: string, referenceDoc: string, referenceSection: int,
-               tableStyle: string, slideSize: string) -> int ! {IO, FS, AI, Env, Net, Process, Clock} {
+               convertTarget: string, copts: ConvOpts) -> int ! {IO, FS, AI, Env, Net, Process, Clock} {
   match files {
     [] => 0,
     f :: rest => {
-      let ok = parseOne(f, opts, mainOutDirFor(outDir, f, inputRoot), doSummarize, convertTarget, referenceDoc, referenceSection, tableStyle, slideSize);
-      parseLoop(rest, opts, outDir, inputRoot, doSummarize, convertTarget, referenceDoc, referenceSection, tableStyle, slideSize) + (if ok then 0 else 1)
+      let ok = parseOne(f, opts, mainOutDirFor(outDir, f, inputRoot), doSummarize, convertTarget, copts);
+      parseLoop(rest, opts, outDir, inputRoot, doSummarize, convertTarget, copts) + (if ok then 0 else 1)
     }
   }
 }
@@ -236,8 +271,7 @@ func parseLoop(files: [string], opts: ParseOptions, outDir: string, inputRoot: s
 -- Returns false on hard failure (missing file, parse error) so the batch can
 -- continue with the remaining files and main can still exit non-zero.
 func parseOne(filepath: string, opts: ParseOptions, outDir: string, doSummarize: bool,
-              convertTarget: string, referenceDoc: string, referenceSection: int,
-              tableStyle: string, slideSize: string) -> bool ! {IO, FS, AI, Env, Net, Process, Clock} {
+              convertTarget: string, copts: ConvOpts) -> bool ! {IO, FS, AI, Env, Net, Process, Clock} {
   if not fileExists(filepath) then {
     println("Error: File not found: ${filepath}");
     false
@@ -250,8 +284,7 @@ func parseOne(filepath: string, opts: ParseOptions, outDir: string, doSummarize:
   --   docparse contract.json --convert contract.docx
   -- Any other .json (no block list) keeps the plain text parse.
   else if getExtension(filepath) == "json" && isBlocksDocument(filepath) then
-    runBlocksInput(filepath, outDir, doSummarize, convertTarget, referenceDoc,
-                   referenceSection, tableStyle, slideSize)
+    runBlocksInput(filepath, outDir, doSummarize, convertTarget, copts)
   else {
     let rawExt = getExtension(filepath);
     -- The banner reports what the orchestrator will actually dispatch on. An
@@ -280,7 +313,7 @@ func parseOne(filepath: string, opts: ParseOptions, outDir: string, doSummarize:
     else if opts.useAI then println("AI:       enabled (image descriptions)")
     else println("AI:       disabled (pass 'describe' or 'summarize' arg to enable)");
     println("");
-    runParse(filepath, opts, outDir, doSummarize, convertTarget, referenceDoc, referenceSection, tableStyle, slideSize)
+    runParse(filepath, opts, outDir, doSummarize, convertTarget, copts)
   }
 }
 
@@ -335,7 +368,7 @@ pure func slideConvertOptions(filepath: string, convertTarget: string, opts: Par
 }
 
 func runParse(filepath: string, opts: ParseOptions, outDir: string, doSummarize: bool, convertTarget: string,
-              referenceDoc: string, referenceSection: int, tableStyle: string, slideSize: string)
+              copts: ConvOpts)
   -> bool ! {IO, FS, AI, Env, Net, Process, Clock} {
   match parseDocument(filepath, slideConvertOptions(filepath, convertTarget, opts)) {
     -- Hard failure: print, write NOTHING. The error text must never become the
@@ -371,7 +404,7 @@ func runParse(filepath: string, opts: ParseOptions, outDir: string, doSummarize:
       if countBlocks(doc.blocks) == 0
         then println("⚠ Warning: extraction produced no content blocks.")
         else ();
-      writeOutputs(doc, result, outDir, doSummarize, filepath, convertTarget, referenceDoc, referenceSection, tableStyle, slideSize);
+      writeOutputs(doc, result, outDir, doSummarize, filepath, convertTarget, copts);
       true
     }
   }
@@ -382,7 +415,7 @@ func runParse(filepath: string, opts: ParseOptions, outDir: string, doSummarize:
 -- every output format and every --reference-doc option behaves identically.
 -- Returns false on a malformed input so batch mode continues with the rest.
 func runBlocksInput(filepath: string, outDir: string, doSummarize: bool, convertTarget: string,
-                    referenceDoc: string, referenceSection: int, tableStyle: string, slideSize: string)
+                    copts: ConvOpts)
   -> bool ! {IO, FS, AI, Env, Net, Process, Clock} {
   match loadBlocksDocument(filepath) {
     Err(e) => {
@@ -401,8 +434,7 @@ func runBlocksInput(filepath: string, outDir: string, doSummarize: bool, convert
       println("--- Content Blocks ---");
       printBlocks(doc.blocks);
       println("");
-      writeOutputs(doc, result, outDir, doSummarize, filepath, convertTarget,
-                   referenceDoc, referenceSection, tableStyle, slideSize);
+      writeOutputs(doc, result, outDir, doSummarize, filepath, convertTarget, copts);
       true
     }
   }
@@ -426,7 +458,8 @@ pure func getOutputDir(args: [string]) -> string =
 pure func isValueFlag(flag: string) -> bool =
   any(\f. f == flag, ["--output-dir", "--convert", "--generate", "--prompt",
                       "--reference-doc", "--reference-section", "--slide-size",
-                      "--table-style", "--pdf-backend", "--pages", "--ai-resolution", "--ai"])
+                      "--table-style", "--pdf-backend", "--pages", "--ai-resolution", "--ai",
+                      "--header-sub", "--heading-map"])
 
 -- Positional inputs: everything that is neither a flag nor a flag's value.
 -- "describe"/"summarize" are bare-word flags that predate --flags, and the
@@ -498,6 +531,126 @@ pure func getReferenceSection(args: [string]) -> int =
     _ :: rest => getReferenceSection(rest)
   }
 
+-- ============================================================
+-- Letterhead and heading-map options (--header-sub, --page-fields,
+-- --heading-map)
+-- ============================================================
+
+-- The conversion option bundle: what used to be one positional parameter per
+-- flag plus the DOCX letterhead adjustments, threaded as ONE value through the
+-- parse chain (parseFiles -> writeOutputs / generateDocument). headerSubs,
+-- pageFields, headingMap and titleFirst reach only the DOCX generator.
+type ConvOpts = {
+  referenceDoc: string,
+  referenceSection: int,
+  tableStyle: string,
+  slideSize: string,
+  headerSubs: [(string, string)],
+  pageFields: bool,
+  headingMap: [(int, string)],
+  titleFirst: bool
+}
+
+-- The DOCX generator's option record for a ConvOpts: the fields it knows.
+pure func convDocxOpts(copts: ConvOpts) -> DocxGenOpts =
+  { headerSubs: copts.headerSubs, pageFields: copts.pageFields,
+    headingMap: copts.headingMap, titleFirst: copts.titleFirst }
+
+-- Extract every --header-sub OLD=NEW, in argument order (the last one that
+-- names the same OLD wins in the generator's replace pass).
+pure func getHeaderSubs(args: [string]) -> [(string, string)] =
+  match args {
+    [] => [],
+    "--header-sub" :: rest => match rest {
+      [] => [],
+      v :: more => headerSubOf(v) :: getHeaderSubs(more)
+    },
+    _ :: rest => getHeaderSubs(rest)
+  }
+
+-- "OLD=NEW" -> (OLD, NEW). A value without "=" or with an empty OLD is not a
+-- substitution; main reports it rather than guessing a split point.
+pure func headerSubOf(v: string) -> (string, string) {
+  let eq = find(v, "=");
+  if eq <= 0
+  then ("", "")
+  else (substring(v, 0, eq), substring(v, eq + 1, length(v)))
+}
+
+-- std/string.find with a one-character needle is what headerSubOf needs.
+pure func stringFindChar(s: string, c: string) -> int = find(s, c)
+
+-- True when some --header-sub value is not OLD=NEW with a non-empty OLD.
+pure func headerSubsMalformed(args: [string]) -> bool =
+  match args {
+    [] => false,
+    "--header-sub" :: rest => match rest {
+      [] => true,
+      v :: more =>
+        if malformedHeaderSub(v) then true else headerSubsMalformed(more)
+    },
+    _ :: rest => headerSubsMalformed(rest)
+  }
+
+pure func malformedHeaderSub(v: string) -> bool {
+  let eq = find(v, "=");
+  eq <= 0 || eq + 1 > length(v) || length(substring(v, eq + 1, length(v))) == 0
+}
+
+-- Extract the LAST --heading-map value: an explicit level->style list
+-- ("1=Title,2=Heading1") or the title-first shorthand ("title-first").
+pure func getHeadingMapSpec(args: [string]) -> string =
+  match args {
+    [] => "",
+    "--heading-map" :: rest => match rest {
+      [] => "",
+      v :: more => {
+        let later = getHeadingMapSpec(more);
+        if length(later) > 0 then later else v
+      }
+    },
+    _ :: rest => getHeadingMapSpec(rest)
+  }
+
+-- Parsed --heading-map value: err is non-empty when the value is unusable.
+type HeadingMapParsed = { err: string, hmap: [(int, string)], titleFirst: bool }
+
+pure func parseHeadingMap(spec: string) -> HeadingMapParsed =
+  if length(spec) == 0 then {err: "", hmap: [], titleFirst: false}
+  else if spec == "title-first" then {err: "", hmap: [], titleFirst: true}
+  else parseHeadingPairs(split(spec, ","), [])
+
+pure func parseHeadingPairs(parts: [string], acc: [(int, string)]) -> HeadingMapParsed =
+  match parts {
+    [] => {err: "", hmap: reverse(acc), titleFirst: false},
+    p :: rest =>
+      match parseHeadingPair(p) {
+        Some(pair) => parseHeadingPairs(rest, pair :: acc),
+        None => {err: "needs LEVEL=STYLE pairs like 1=Title,2=Heading1, or title-first (got \"${p}\")", hmap: [], titleFirst: false}
+      }
+  }
+
+-- "1=Title" -> Some((1, "Title")). Level 1..6, style non-empty and free of
+-- XML-hostile characters (it becomes a w:val attribute).
+pure func parseHeadingPair(p: string) -> Option[(int, string)] {
+  let eq = stringFindChar(p, "=");
+  if eq <= 0 then None
+  else {
+    let lvl = stringToInt(substring(p, 0, eq));
+    let style = substring(p, eq + 1, length(p));
+    match lvl {
+      Some(n) =>
+        if n >= 1 && n <= 6 && length(style) > 0 && not styleHasXmlSpecials(style)
+        then Some((n, style))
+        else None,
+      None => None
+    }
+  }
+}
+
+pure func styleHasXmlSpecials(s: string) -> bool =
+  contains(s, "\"") || contains(s, "<") || contains(s, ">") || contains(s, "&")
+
 -- Print a generator's result and STOP if it failed.
 --
 -- Every generator has a Result form: Ok is the success message, Err the
@@ -557,7 +710,7 @@ pure func getPromptText(args: [string]) -> string =
   }
 
 -- AI Document Generation: prompt -> AI -> [Block] -> format generator -> file
-func generateDocument(outputPath: string, prompt: string, referenceDoc: string, referenceSection: int, tableStyle: string, slideSize: string) -> () ! {IO, FS, AI, Env} {
+func generateDocument(outputPath: string, prompt: string, copts: ConvOpts) -> () ! {IO, FS, AI, Env} {
   let ext = getExtension(outputPath);
   println("--- AI Document Generation ---");
   println("Output:   ${outputPath}");
@@ -588,7 +741,7 @@ func generateDocument(outputPath: string, prompt: string, referenceDoc: string, 
 
   -- Step 4: Generate the output file
   if ext == "html" || ext == "htm" then {
-    match generateHtmlWithReference(doc, referenceDoc) {
+    match generateHtmlWithReference(doc, copts.referenceDoc) {
       Err(e) => {
         println("Error generating HTML: ${e}");
         exit(1)
@@ -600,16 +753,16 @@ func generateDocument(outputPath: string, prompt: string, referenceDoc: string, 
     }
   }
   else if ext == "docx" then {
-    emitGenerated("DOCX", generateDocxWithReferenceResult(doc, outputPath, referenceDoc, referenceSection, tableStyle))
+    emitGenerated("DOCX", generateDocxWithOptionsResult(doc, outputPath, copts.referenceDoc, copts.referenceSection, copts.tableStyle, convDocxOpts(copts)))
   }
   else if ext == "pptx" then {
-    emitGenerated("PPTX", generatePptxWithReferenceResult(doc, outputPath, slideSize, referenceDoc))
+    emitGenerated("PPTX", generatePptxWithReferenceResult(doc, outputPath, copts.slideSize, copts.referenceDoc))
   }
   else if ext == "xlsx" then {
     emitGenerated("XLSX", generateXlsxResult(doc, outputPath))
   }
   else if ext == "odt" then {
-    emitGenerated("ODT", generateOdtWithReferenceResult(doc, outputPath, referenceDoc))
+    emitGenerated("ODT", generateOdtWithReferenceResult(doc, outputPath, copts.referenceDoc))
   }
   else if ext == "odp" then {
     emitGenerated("ODP", generateOdpResult(doc, outputPath))
@@ -642,7 +795,7 @@ func generateDocument(outputPath: string, prompt: string, referenceDoc: string, 
 -- shim, or bin/docparse from PATH) should leave its output where the user is.
 -- convertTarget: if non-empty, generate output in target format (e.g., "out.html", "out.docx")
 func writeOutputs(doc: ParsedDocument, result: ExtractionResult, outDir: string, doSummarize: bool, filepath: string,
-                  convertTarget: string, referenceDoc: string, referenceSection: int, tableStyle: string, slideSize: string) -> () ! {IO, FS, AI, Env} {
+                  convertTarget: string, copts: ConvOpts) -> () ! {IO, FS, AI, Env} {
   let basename = mainBasename(filepath);
 
   -- Write the JSON and Markdown sidecars, unless main resolved no output
@@ -676,7 +829,7 @@ func writeOutputs(doc: ParsedDocument, result: ExtractionResult, outDir: string,
       then {furnished | blocks: pdfPagesAsSlides(furnished.blocks)}
       else furnished;
     if convertExt == "html" || convertExt == "htm" then {
-      match generateHtmlWithReference(cdoc, referenceDoc) {
+      match generateHtmlWithReference(cdoc, copts.referenceDoc) {
         Err(e) => {
           println("Error generating HTML: ${e}");
           exit(1)
@@ -688,16 +841,16 @@ func writeOutputs(doc: ParsedDocument, result: ExtractionResult, outDir: string,
       }
     }
     else if convertExt == "docx" then {
-      emitGenerated("DOCX", generateDocxWithReferenceResult(cdoc, convertTarget, referenceDoc, referenceSection, tableStyle))
+      emitGenerated("DOCX", generateDocxWithOptionsResult(cdoc, convertTarget, copts.referenceDoc, copts.referenceSection, copts.tableStyle, convDocxOpts(copts)))
     }
     else if convertExt == "pptx" then {
-      emitGenerated("PPTX", generatePptxWithReferenceResult(cdoc, convertTarget, slideSize, referenceDoc))
+      emitGenerated("PPTX", generatePptxWithReferenceResult(cdoc, convertTarget, copts.slideSize, copts.referenceDoc))
     }
     else if convertExt == "xlsx" then {
       emitGenerated("XLSX", generateXlsxResult(cdoc, convertTarget))
     }
     else if convertExt == "odt" then {
-      emitGenerated("ODT", generateOdtWithReferenceResult(cdoc, convertTarget, referenceDoc))
+      emitGenerated("ODT", generateOdtWithReferenceResult(cdoc, convertTarget, copts.referenceDoc))
     }
     else if convertExt == "odp" then {
       emitGenerated("ODP", generateOdpResult(cdoc, convertTarget))

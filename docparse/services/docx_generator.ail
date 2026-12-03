@@ -10,7 +10,7 @@ import std/bytes (fromString, toBase64)
 import std/result (Result, Ok, Err)
 import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, ParsedDocument, InlineRun)
 import docparse/services/xml_helpers (xmlDecl, docxRun, docxParagraph, docxStyledParagraph)
-import docparse/services/docx_template (DocxRefDoc, docxTplNone, docxTplLoad, docxTplMaxAttrInt)
+import docparse/services/docx_template (DocxRefDoc, docxTplNone, docxTplLoad, docxTplMaxAttrInt, docxTplAdjustHeadersFooters)
 import docparse/services/docx_runs (docxBlockquote, docxIsCodeStyle, docxCodeBlock, docxHorizontalRule, docxRunsToXml, docxRunsToXmlWithNotes, docxTextRunWithNotes, docxInlineImageSized, docxChangeToXml, docxHyperlinkPara, docxCommentAnchorPara, docxRevisionPara)
 import docparse/services/image_size (imageExtentEmu)
 import docparse/services/image_embed (embedIsBinaryPayload, embedExt)
@@ -60,17 +60,38 @@ import docparse/services/docx_package (DocxOptParts, DocxImage, DocxLink, DocxCo
 -- createArchiveWithBytes. docxImageEntriesFor returns those separately.
 export pure func docxPartsFor(doc: ParsedDocument) -> [{name: string, content: string}] {
   let ref = docxTplNone();
-  let plan = docxPlan(doc, ref);
+  let plan = docxPlan(doc, ref, docxGenOptsNone());
   docxTextParts(doc, plan.documentXml, plan.parts, ref)
 }
 
 -- The binary half, base64-encoded, for callers assembling the archive
 -- themselves. Empty when the document has no images.
 export pure func docxImageEntriesFor(doc: ParsedDocument) -> [{name: string, data: string}] =
-  docxImageEntries(docxPlan(doc, docxTplNone()).parts.images, docxMediaPrefix(docxTplNone()))
+  docxImageEntries(docxPlan(doc, docxTplNone(), docxGenOptsNone()).parts.images, docxMediaPrefix(docxTplNone()))
+
+-- Letterhead and heading options beyond the legacy positional arguments. Zero
+-- everywhere it is the behaviour every pre-options caller saw:
+--   headerSubs   literal OLD=NEW substitutions in the reference doc's header
+--                and footer run text (--header-sub, repeatable)
+--   pageFields   turn the reference doc's literal "N(M)"/"(M)" page marker
+--                into live PAGE/NUMPAGES fields (--page-fields)
+--   headingMap   markdown heading level -> Word style id, explicit pairs
+--                (--heading-map "1=Title,2=Heading1")
+--   titleFirst   --heading-map title-first: the FIRST level-1 heading becomes
+--                Title and every other level shifts up one (clamped at
+--                Heading1). Headings an explicit pair names keep that style.
+export type DocxGenOpts = {
+  headerSubs: [(string, string)],
+  pageFields: bool,
+  headingMap: [(int, string)],
+  titleFirst: bool
+}
+
+export pure func docxGenOptsNone() -> DocxGenOpts =
+  { headerSubs: [], pageFields: false, headingMap: [], titleFirst: false }
 
 -- Shared setup for both the file and parts paths.
-pure func docxPlan(doc: ParsedDocument, ref: DocxRefDoc) -> {documentXml: string, parts: DocxOptParts} {
+pure func docxPlan(doc: ParsedDocument, ref: DocxRefDoc, opts: DocxGenOpts) -> {documentXml: string, parts: DocxOptParts} {
   -- Headers and footers become real parts, so they leave the body block list.
   let sections = docxSplitSections(doc.blocks);
   let body = sections.body;
@@ -91,7 +112,7 @@ pure func docxPlan(doc: ParsedDocument, ref: DocxRefDoc) -> {documentXml: string
   let idBase = docxFnIdBase(ref);
   -- orderedLists is read off the walk itself, so numbering.xml defines exactly
   -- the instances the list paragraphs were given.
-  let bodyResult = docxBlocksToXml(fnScan.body, {img: 1, link: 1, rev: 1, cmt: 1, olist: 0, numBase: ref.numIdBase, tblStyle: ref.tableStyleId, tableWidth: docxUsableWidth(sectPr), fnIds: docxFnIdMap(fnScan.defs, idBase)});
+  let bodyResult = docxBlocksToXml(fnScan.body, {img: 1, link: 1, rev: 1, cmt: 1, olist: 0, numBase: ref.numIdBase, tblStyle: ref.tableStyleId, tableWidth: docxUsableWidth(sectPr), fnIds: docxFnIdMap(fnScan.defs, idBase), hmap: opts.headingMap, titlePending: opts.titleFirst});
   let parts = {
     images: docxCollectImages(fnScan.body, 1),
     links: docxCollectLinks(fnScan.body, 1),
@@ -204,14 +225,26 @@ export func generateDocxResult(doc: ParsedDocument, outputPath: string) -> Resul
 -- back to the built-in styling would produce a plausible file missing exactly
 -- the letterhead it was asked for — the one failure mode nobody checks for,
 -- because the file opens.
+--
+-- The options form is the full API: --header-sub/--page-fields rewrite the
+-- template's header and footer parts after load, and the heading map rebinds
+-- body headings to other styles. The legacy positional form delegates with no
+-- options, byte-identical to every pre-options caller.
 export func generateDocxWithReferenceResult(doc: ParsedDocument, outputPath: string,
                                             referencePath: string, section: int,
                                             tableStyle: string) -> Result[string, string] ! {FS} =
+  generateDocxWithOptionsResult(doc, outputPath, referencePath, section, tableStyle, docxGenOptsNone())
+
+export func generateDocxWithOptionsResult(doc: ParsedDocument, outputPath: string,
+                                          referencePath: string, section: int,
+                                          tableStyle: string, opts: DocxGenOpts) -> Result[string, string] ! {FS} =
   if length(referencePath) == 0
-  then docxWriteArchive(doc, outputPath, docxTplNone())
+  then docxWriteArchive(doc, outputPath, docxTplNone(), opts)
   else match docxTplLoad(referencePath, section, tableStyle) {
     Err(e) => Err(e),
-    Ok(ref) => docxWriteArchive(doc, outputPath, ref)
+    Ok(ref) => docxWriteArchive(doc, outputPath,
+                                docxTplAdjustHeadersFooters(ref, {subs: opts.headerSubs, pageFields: opts.pageFields}),
+                                opts)
   }
 
 export func generateDocx(doc: ParsedDocument, outputPath: string) -> string ! {FS}
@@ -231,8 +264,8 @@ pure func docxResultMessage(r: Result[string, string]) -> string =
     Err(e) => "Error generating DOCX: ${e}"
   }
 
-func docxWriteArchive(doc: ParsedDocument, outputPath: string, ref: DocxRefDoc) -> Result[string, string] ! {FS} {
-  let plan = docxPlan(doc, ref);
+func docxWriteArchive(doc: ParsedDocument, outputPath: string, ref: DocxRefDoc, opts: DocxGenOpts) -> Result[string, string] ! {FS} {
+  let plan = docxPlan(doc, ref, opts);
   let parts = plan.parts;
   let images = parts.images;
 
@@ -428,7 +461,12 @@ pure func docxBlockToXml(block: Block) -> string =
 -- numBase + 2 + k, its own restarting instance (docxNumberingDefs).
 -- fnIds maps markdown footnote labels to their footnote part ids, so a
 -- paragraph's "[^1]" becomes a real w:footnoteReference.
-type DocxIdx = { img: int, link: int, rev: int, cmt: int, olist: int, numBase: int, tblStyle: string, tableWidth: int, fnIds: Map[string, int] }
+--
+-- hmap/titlePending carry the heading map: hmap is the explicit level -> style
+-- list, titlePending means the FIRST level-1 heading has not happened yet and
+-- becomes Title (the --heading-map title-first form). Section recursion passes
+-- both through, so a first H1 inside a slide or sheet section is the first one.
+type DocxIdx = { img: int, link: int, rev: int, cmt: int, olist: int, numBase: int, tblStyle: string, tableWidth: int, fnIds: Map[string, int], hmap: [(int, string)], titlePending: bool }
 
 type DocxBlockResult = { xml: string, idx: DocxIdx }
 
@@ -494,7 +532,10 @@ pure func docxBlockToXmlIndexed(block: Block, idx: DocxIdx) -> DocxBlockResult =
     TextBlock(t) => {xml: docxBodyTextToXml(t, idx.fnIds), idx: idx},
 
     HeadingBlock(h) =>
-      {xml: docxBodyHeadingToXml(h, idx.fnIds), idx: idx},
+      {
+        xml: docxBodyHeadingToXml(h, docxHeadingStyle(h.level, idx.hmap, idx.titlePending), idx.fnIds),
+        idx: {idx | titlePending: idx.titlePending && h.level != 1}
+      },
 
     ListBlock(l) =>
       if l.ordered
@@ -520,10 +561,47 @@ pure func docxBodyTextToXml(t: {text: string, style: string, level: int, runs: [
   then docxParagraph(docxTextRunWithNotes(t.text, fnIds))
   else ""
 
-pure func docxBodyHeadingToXml(h: {text: string, level: int, runs: [InlineRun]}, fnIds: Map[string, int]) -> string =
+pure func docxBodyHeadingToXml(h: {text: string, level: int, runs: [InlineRun]}, style: string, fnIds: Map[string, int]) -> string =
   if listLength(h.runs) > 0
-  then docxParagraph("<w:pPr><w:pStyle w:val=\"Heading${intToStr(h.level)}\"/></w:pPr>${docxRunsToXmlWithNotes(h.runs, fnIds)}")
-  else docxStyledParagraph("Heading${intToStr(h.level)}", h.text)
+  then docxParagraph("<w:pPr><w:pStyle w:val=\"${style}\"/></w:pPr>${docxRunsToXmlWithNotes(h.runs, fnIds)}")
+  else docxStyledParagraph(style, h.text)
+
+-- The pStyle a body heading binds to. Explicit --heading-map pairs win; the
+-- title-first form applies to headings the map does not name: the first
+-- level-1 heading becomes Title and every other level shifts up one (clamped
+-- at Heading1). Unmapped headings without title-first keep HeadingN.
+pure func docxHeadingStyle(level: int, hmap: [(int, string)], titlePending: bool) -> string =
+  match docxHmapLookup(hmap, level) {
+    Some(s) => s,
+    None =>
+      if titlePending
+      then if level == 1
+        then "Title"
+        else "Heading${intToStr(if level > 1 then level - 1 else 1)}"
+      else "Heading${intToStr(level)}"
+  }
+
+pure func docxHmapLookup(hmap: [(int, string)], level: int) -> Option[string] =
+  match hmap {
+    [] => None,
+    (l, s) :: rest => if l == level then Some(s) else docxHmapLookup(rest, level)
+  }
+
+-- Single-argument seams for the inline-test grammar: title-first's shift, and
+-- an explicit pair beating both the shift and an earlier same-level default.
+pure func docxHeadingStyleL2(titlePending: bool) -> string
+  tests [
+    (false, "Heading2"),
+    (true, "Heading1")
+  ]
+{ docxHeadingStyle(2, [], titlePending) }
+
+pure func docxHeadingStyleH1(mapped: bool) -> string
+  tests [
+    (false, "Title"),
+    (true, "Title")
+  ]
+{ docxHeadingStyle(1, if mapped then [(2, "Heading1")] else [], true) }
 
 
 -- Section label helper (extracted for reuse)

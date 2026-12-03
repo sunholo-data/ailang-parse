@@ -243,6 +243,24 @@ Options:
                     --reference-doc (styleId or style name). Default: the
                     style named "Table", else the first table style the
                     template defines. Requires --reference-doc.
+  --header-sub OLD=NEW
+                    Replace literal header/footer text in --reference-doc,
+                    e.g. --header-sub "STATEMENT OF WORK=JANUARY FOCUS".
+                    Repeatable: substitutions apply in order. DOCX output
+                    only; requires --reference-doc.
+  --page-fields     Turn the reference doc's literal "N(M)"/"(M)" page marker
+                    (the house style's printed "6(6)") into live PAGE and
+                    NUMPAGES fields, so the page count follows the generated
+                    document instead of the template. Word recalculates the
+                    fields when the document opens. DOCX output only;
+                    requires --reference-doc.
+  --heading-map SPEC
+                    Rebind body headings to other Word styles. SPEC is
+                    either LEVEL=STYLE pairs — --heading-map "1=Title,2=Heading1"
+                    (levels 1..6, unmapped levels keep HeadingN) — or
+                    title-first: the FIRST level-1 heading becomes Title and
+                    every other level shifts up one (H2 -> Heading1, clamped
+                    at Heading1). DOCX output only.
   --slide-size S    Aspect ratio for generated .pptx: 16:9 (default) or 4:3.
                     PPTX output only.
   --describe        Enable AI image descriptions
@@ -514,6 +532,9 @@ REFERENCE_DOC=""
 REFERENCE_SECTION=""
 TABLE_STYLE=""
 SLIDE_SIZE=""
+HEADER_SUBS=()
+PAGE_FIELDS=false
+HEADING_MAP=""
 
 # Install the local PDF backends (docling, liteparse) into the uv project that
 # pdf_backend_external resolves at runtime — $PROJECT_DIR, see backendProject().
@@ -687,6 +708,39 @@ while [ $# -gt 0 ]; do
       TABLE_STYLE="$2"
       shift 2
       ;;
+    --header-sub)
+      if [ $# -lt 2 ]; then
+        echo "Error: --header-sub requires OLD=NEW (e.g. --header-sub \"STATEMENT OF WORK=JANUARY FOCUS\")" >&2
+        exit 2
+      fi
+      case "$2" in
+        *=?*) HEADER_SUBS+=("$2") ;;
+        *)
+          echo "Error: --header-sub requires OLD=NEW (got: $2)" >&2
+          exit 2
+          ;;
+      esac
+      shift 2
+      ;;
+    --page-fields)
+      PAGE_FIELDS=true
+      shift
+      ;;
+    --heading-map)
+      if [ $# -lt 2 ]; then
+        echo "Error: --heading-map requires a spec (e.g. --heading-map \"1=Title,2=Heading1\" or --heading-map title-first)" >&2
+        exit 2
+      fi
+      if [ "$2" = "title-first" ]; then
+        HEADING_MAP="$2"
+      elif [[ "$2" =~ ^[1-6]=\"?[A-Za-z0-9 _-]+\"?(,[1-6]=\"?[A-Za-z0-9 _-]+\"?)*$ ]]; then
+        HEADING_MAP="$2"
+      else
+        echo "Error: --heading-map requires LEVEL=STYLE pairs like 1=Title,2=Heading1, or title-first (got: $2)" >&2
+        exit 2
+      fi
+      shift 2
+      ;;
     --pdf-backend)
       PDF_BACKEND="$2"
       case "$PDF_BACKEND" in
@@ -761,6 +815,15 @@ if [ -n "$REFERENCE_DOC" ]; then
   fi
 fi
 
+# --- Letterhead adjustments need a template: the headers and footers they
+# rewrite ARE the reference doc's, and without one there is nothing to touch.
+if [ ${#HEADER_SUBS[@]} -gt 0 ] || $PAGE_FIELDS; then
+  if [ -z "$REFERENCE_DOC" ]; then
+    echo "Error: --header-sub and --page-fields require --reference-doc (a template supplies the headers and footers)" >&2
+    exit 2
+  fi
+fi
+
 # --- AI generation mode: no input document, needs AI + a prompt ---
 if [ -n "$GENERATE_TARGET" ]; then
   if [ -z "$PROMPT_TEXT" ]; then
@@ -771,12 +834,19 @@ if [ -n "$GENERATE_TARGET" ]; then
     GENERATE_TARGET="$(pwd)/$GENERATE_TARGET"
   fi
   cd "$PROJECT_DIR"
+  HEADER_SUB_ARGS=()
+  for sub in "${HEADER_SUBS[@]}"; do
+    HEADER_SUB_ARGS+=(--header-sub "$sub")
+  done
   exec env GOOGLE_API_KEY="${GOOGLE_API_KEY:-}" ailang run --entry main \
     --caps "$MAIN_CAPS" --max-recursion-depth 50000 --ai "$AI_MODEL" \
     "$MAIN_AIL" --generate "$GENERATE_TARGET" --prompt "$PROMPT_TEXT" \
     ${REFERENCE_DOC:+--reference-doc "$REFERENCE_DOC"} \
     ${REFERENCE_SECTION:+--reference-section "$REFERENCE_SECTION"} \
-    ${TABLE_STYLE:+--table-style "$TABLE_STYLE"}
+    ${TABLE_STYLE:+--table-style "$TABLE_STYLE"} \
+    ${HEADER_SUB_ARGS[@]+"${HEADER_SUB_ARGS[@]}"} \
+    ${PAGE_FIELDS:+--page-fields} \
+    ${HEADING_MAP:+--heading-map "$HEADING_MAP"}
 fi
 
 if [ -n "$PROMPT_TEXT" ]; then
@@ -1004,6 +1074,15 @@ if [ -n "$SLIDE_SIZE" ]; then
 fi
 if [ -n "$TABLE_STYLE" ]; then
   AILANG_ARGS+=(--table-style "$TABLE_STYLE")
+fi
+for sub in "${HEADER_SUBS[@]}"; do
+  AILANG_ARGS+=(--header-sub "$sub")
+done
+if $PAGE_FIELDS; then
+  AILANG_ARGS+=(--page-fields)
+fi
+if [ -n "$HEADING_MAP" ]; then
+  AILANG_ARGS+=(--heading-map "$HEADING_MAP")
 fi
 
 # --- Resolve output dir to absolute path before cd ---

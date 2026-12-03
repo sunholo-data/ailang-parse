@@ -50,6 +50,24 @@ Two authoring notes, learned the hard way:
 - Use `«placeholder»` rather than Markdown square brackets, which can be
   swallowed by link parsing.
 
+Reusing one house letterhead across many documents? Three options keep the
+generated document's own details out of the template:
+
+```bash
+docparse draft.md --convert proposal.docx \
+  --reference-doc references/sunholo-reference.docx \
+  --header-sub "STATEMENT OF WORK=JANUARY FOCUS" \
+  --page-fields \
+  --heading-map title-first
+```
+
+`--header-sub OLD=NEW` (repeatable) retitles the template's header/footer run
+text; `--page-fields` turns its literal "6(6)"/"(6)" page marker into live
+PAGE/NUMPAGES fields; `--heading-map title-first` makes the first `#` a Title
+and shifts the rest up one (or give explicit pairs, e.g.
+`--heading-map "1=Title,2=Heading1"`). All three apply to DOCX output only;
+the first two also need `--reference-doc`.
+
 See [Styling from a reference doc](../document-generation.html#reference-doc)
 for what the merge carries over and what it regenerates.
 
