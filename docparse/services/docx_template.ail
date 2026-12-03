@@ -1,10 +1,12 @@
 module docparse/services/docx_template
 
-import std/string (length, find, substring, contains, split, stringToInt, endsWith, intToStr)
+import std/string (length, find, substring, contains, split, stringToInt, endsWith, intToStr, charAt, replaceMany, startsWith)
 import std/option (getOrElse, Option, Some, None)
 import std/list (length as listLength, reverse, nthOr)
 import std/zip (listEntries, readEntry, readEntryBytes)
 import std/result (Result, Ok, Err)
+import std/bytes (fromString, toString, toBase64, fromBase64)
+import docparse/services/xml_helpers (xmlEscape)
 
 -- Reference-doc support for DOCX generation — the Quarto/Pandoc `reference-doc`
 -- feature. A reference doc supplies the LOOK (styles.xml, numbering.xml, theme,
@@ -545,3 +547,368 @@ pure func docxTplLeadingInt(s: string) -> int {
   let q = find(s, "\"");
   if q <= 0 then 0 else getOrElse(stringToInt(substring(s, 0, q)), 0)
 }
+
+-- ============================================================
+-- Header/footer adjustment (--header-sub, --page-fields)
+-- ============================================================
+--
+-- --reference-doc carries a letterhead's headers and footers VERBATIM, which
+-- suits one document type but not a house letterhead reused across many
+-- documents: the letterhead's title and its printed page count belong to the
+-- document being generated, not to the template. Two adjustments cover that:
+--
+--   subs        --header-sub OLD=NEW (repeatable): literal replacement inside
+--               run text. The template's "STATEMENT OF WORK" becomes this
+--               document's title.
+--   pageFields  --page-fields: a literal "N(M)" / "(M)" page marker left
+--               behind by the house style ("6(6)", "(6)") becomes live
+--               PAGE / NUMPAGES fields, so a two-page document no longer
+--               reports the template's page count.
+--
+-- Both rewrite only the carried word/header*.xml and word/footer*.xml parts.
+-- They run BEFORE the archive is written, so every caller of the generator —
+-- CLI, library or batch — gets the same part.
+
+-- Adjustments applied to the reference doc's header and footer parts.
+-- `subs` are literal OLD=NEW run-text substitutions, applied in list order.
+-- `pageFields` turns the letterhead's literal page marker into fields.
+export type DocxTplAdjust = {
+  subs: [(string, string)],
+  pageFields: bool
+}
+
+-- The default: no adjustments, byte-identical to today's output.
+export pure func docxTplAdjustNone() -> DocxTplAdjust = { subs: [], pageFields: false }
+
+pure func docxTplAdjustEmpty(adj: DocxTplAdjust) -> bool =
+  adj.pageFields == false && docxTplSubsEmpty(adj.subs)
+
+pure func docxTplSubsEmpty(subs: [(string, string)]) -> bool =
+  match subs {
+    [] => true,
+    _ :: rest => docxTplSubsEmpty(rest)
+  }
+
+-- Apply the adjustments to a loaded reference doc's header/footer parts.
+-- Every other carried part — and the whole doc when nothing is asked for —
+-- is untouched. Entry order is preserved. An entry whose bytes do not decode
+-- as text (never: the parts are XML) is left as is rather than corrupted.
+export pure func docxTplAdjustHeadersFooters(ref: DocxRefDoc, adj: DocxTplAdjust) -> DocxRefDoc =
+  if docxTplAdjustEmpty(adj) then ref
+  else {ref | entries: docxTplAdjustEntryList(ref.entries, adj)}
+
+pure func docxTplAdjustEntryList(entries: [{name: string, data: string}], adj: DocxTplAdjust) -> [{name: string, data: string}] =
+  match entries {
+    [] => [],
+    e :: rest =>
+      if docxTplIsHdrFtrPart(e.name)
+      then {name: e.name, data: docxTplAdjustEntryData(e.data, adj)} :: docxTplAdjustEntryList(rest, adj)
+      else e :: docxTplAdjustEntryList(rest, adj)
+  }
+
+-- The parts the adjustments may touch: the template's own headers and
+-- footers. Content-type overrides, rels and document.xml are regenerated or
+-- merged elsewhere and are never run text.
+pure func docxTplIsHdrFtrPart(name: string) -> bool =
+  (startsWith(name, "word/header") || startsWith(name, "word/footer")) && endsWith(name, ".xml")
+
+-- decode -> adjust -> re-encode
+pure func docxTplAdjustEntryData(data: string, adj: DocxTplAdjust) -> string =
+  match fromBase64(data) {
+    Some(b) => toBase64(fromString(docxTplAdjustHeaderXml(toString(b), adj))),
+    None => data
+  }
+
+-- Substitutions first (one may legitimately produce the page marker), then
+-- the marker injection.
+pure func docxTplAdjustHeaderXml(xml: string, adj: DocxTplAdjust) -> string =
+  if adj.pageFields
+  then docxTplInjectPageFields(docxTplApplySubs(xml, adj.subs))
+  else docxTplApplySubs(xml, adj.subs)
+
+-- --- run-text substitution (--header-sub) --------------------------------
+
+-- Replace OLD with NEW inside <w:t> spans ONLY. A pattern that also matched
+-- attribute values, rsids or field instructions would corrupt the part
+-- silently, and the letterhead title lives in run text and nowhere else.
+-- NEW is XML-escaped on the way in; OLD is matched verbatim against the part's
+-- own text, so a template that stores "&amp;" is matched by "&amp;", not "&".
+-- A title split across two runs (Word does this after edits) is not matched:
+-- substitute the run you can see, or retype it in the template.
+export pure func docxTplApplySubs(xml: string, subs: [(string, string)]) -> string =
+  match subs {
+    [] => xml,
+    _ => docxTplSubFrom(xml, 0, subs, "")
+  }
+
+-- The next "<w:t" that opens a text element. <w:tab>, <w:tbl> and <w:tc> all
+-- start with "<w:t" too and must not match.
+pure func docxTplFindWT(s: string, from: int) -> int =
+  if from >= length(s) then -1
+  else {
+    let i = find(substring(s, from, length(s)), "<w:t");
+    if i < 0 then -1
+    else if docxTplIsWTOpen(s, from + i) then from + i
+    else docxTplFindWT(s, from + i + 1)
+  }
+
+pure func docxTplIsWTOpen(s: string, i: int) -> bool =
+  if i + 4 >= length(s) then false
+  else {
+    let c = substring(s, i + 4, i + 5);
+    c == ">" || c == " " || c == "/"
+  }
+
+pure func docxTplSubFrom(xml: string, from: int, subs: [(string, string)], acc: string) -> string {
+  if from >= length(xml) then acc
+  else {
+    let i = docxTplFindWT(xml, from);
+    if i < 0 then "${acc}${substring(xml, from, length(xml))}"
+    else docxTplSubSpan(xml, from, i, subs, acc)
+  }
+}
+
+-- The <w:t span at i: copy up to the open tag, substitute the text, continue
+-- after the close. A malformed span (no '>' or no close) ends the walk with
+-- the input as it stands — rewriting half a span would corrupt the XML.
+pure func docxTplSubSpan(xml: string, from: int, i: int, subs: [(string, string)], acc: string) -> string {
+  let tail = substring(xml, i, length(xml));
+  let gt = find(tail, ">");
+  if gt < 0 then "${acc}${substring(xml, from, length(xml))}"
+  else if gt > 0 && substring(tail, gt - 1, gt) == "/"
+  then docxTplSubFrom(xml, i + gt + 1, subs, "${acc}${substring(xml, from, i + gt + 1)}")
+  else {
+    let close = find(substring(tail, gt + 1, length(tail)), "</w:t>");
+    if close < 0 then "${acc}${substring(xml, from, length(xml))}"
+    else docxTplSubSpanClosed(xml, from, i, gt, close, subs, acc)
+  }
+}
+
+pure func docxTplSubSpanClosed(xml: string, from: int, i: int, gt: int, close: int,
+                               subs: [(string, string)], acc: string) -> string {
+  let textStart = i + gt + 1;
+  let closeAbs = textStart + close;
+  let text = substring(xml, textStart, closeAbs);
+  let newText = replaceMany(text, docxTplEscapeSubs(subs));
+  docxTplSubFrom(xml, closeAbs + length("</w:t>"), subs,
+    "${acc}${substring(xml, from, textStart)}${newText}</w:t>")
+}
+
+pure func docxTplEscapeSubs(subs: [(string, string)]) -> [(string, string)] =
+  match subs {
+    [] => [],
+    (old, new) :: rest => (old, xmlEscape(new)) :: docxTplEscapeSubs(rest)
+  }
+
+-- --- page-marker injection (--page-fields) -------------------------------
+
+-- One literal page marker found in a run: the text before it, which kind of
+-- marker ("N(M)" = PAGE and NUMPAGES; "(M)" = NUMPAGES in the house style's
+-- parentheses) and the text after it. All three survive as run text; only the
+-- digits become fields.
+type DocxTplPageMark = { pre: string, kind: int, post: string }
+
+-- Replace every run whose text is or contains a literal "N(M)" / "(M)" page
+-- marker with live PAGE / NUMPAGES fields, reusing the run's own properties
+-- so the digits keep their letterhead formatting. Fields are written
+-- w:dirty="true", so Word recalculates them when the document is opened — the
+-- two-page document stops reporting the template's count without a manual F9.
+-- A run holding anything besides rPr and one <w:t> (a drawing, a tab, several
+-- text spans) is left alone: half-replacing it would drop content.
+export pure func docxTplInjectPageFields(xml: string) -> string =
+  docxTplPfFrom(xml, 0, "")
+
+pure func docxTplPfFrom(xml: string, from: int, acc: string) -> string {
+  if from >= length(xml) then acc
+  else {
+    let i = docxTplFindRun(xml, from);
+    if i < 0 then "${acc}${substring(xml, from, length(xml))}"
+    else docxTplPfRun(xml, from, i, acc)
+  }
+}
+
+-- The next "<w:r" that opens a run. <w:rPr>, <w:rFonts> and <w:rStyle> start
+-- with "<w:r" too and must not match.
+pure func docxTplFindRun(s: string, from: int) -> int =
+  if from >= length(s) then -1
+  else {
+    let i = find(substring(s, from, length(s)), "<w:r");
+    if i < 0 then -1
+    else if docxTplIsRunOpen(s, from + i) then from + i
+    else docxTplFindRun(s, from + i + 1)
+  }
+
+pure func docxTplIsRunOpen(s: string, i: int) -> bool =
+  if i + 4 >= length(s) then false
+  else {
+    let c = substring(s, i + 4, i + 5);
+    c == ">" || c == " "
+  }
+
+pure func docxTplPfRun(xml: string, from: int, i: int, acc: string) -> string {
+  let tail = substring(xml, i, length(xml));
+  let gt = find(tail, ">");
+  if gt < 0 then "${acc}${substring(xml, from, length(xml))}"
+  else {
+    let close = find(substring(tail, gt + 1, length(tail)), "</w:r>");
+    if close < 0 then "${acc}${substring(xml, from, length(xml))}"
+    else {
+      let openEnd = i + gt + 1;
+      let closeAbs = openEnd + close;
+      let replacement = docxTplPfRunXml(substring(xml, i, closeAbs + length("</w:r>")));
+      docxTplPfFrom(xml, closeAbs + length("</w:r>"),
+        if length(replacement) == 0
+        then "${acc}${substring(xml, from, closeAbs + length("</w:r>"))}"
+        else "${acc}${substring(xml, from, i)}${replacement}")
+    }
+  }
+}
+
+-- Rebuild one run, or "" to keep it as it is.
+pure func docxTplPfRunXml(runXml: string) -> string {
+  let gt = find(runXml, ">");
+  let close = docxTplLastIndexOf(runXml, "</w:r>");
+  if gt < 0 || close < 0 || gt >= close then ""
+  else docxTplPfBody(substring(runXml, 4, gt), substring(runXml, gt + 1, close))
+}
+
+-- Split the run body into its optional <w:rPr> and a single <w:t> span, match
+-- the page marker in the span text, and rebuild the run as fields. Anything
+-- else in the body — a second w:t, a tab, a drawing — returns "" (keep).
+pure func docxTplPfBody(attrs: string, body: string) -> string {
+  let rpr = if startsWith(body, "<w:rPr") then docxTplRprSpan(body) else "";
+  let rprLen = length(rpr);
+  let rest = substring(body, rprLen, length(body));
+  let text = docxTplWTText(rest);
+  if length(rpr) == 0 && startsWith(body, "<w:rPr") then ""
+  else match docxTplPageMark(text) {
+    Some(mark) => docxTplPfBuild(attrs, rpr, mark),
+    None => ""
+  }
+}
+
+-- The leading <w:rPr>...</w:rPr> of a run body, verbatim, or "" when absent.
+pure func docxTplRprSpan(body: string) -> string {
+  let close = find(body, "</w:rPr>");
+  if close < 0 then "" else substring(body, 0, close + length("</w:rPr>"))
+}
+
+-- The exact text of the single <w:t>span</w:t> that IS the whole string, "".
+pure func docxTplWTText(rest: string) -> string {
+  let closeRel = find(rest, "</w:t>");
+  if closeRel < 0 then ""
+  else if closeRel + length("</w:t>") != length(rest) then ""
+  else {
+    let gt = find(rest, ">");
+    if gt < 0 then ""
+    else if gt > 0 && substring(rest, gt - 1, gt) == "/" then ""
+    else substring(rest, gt + 1, closeRel)
+  }
+}
+
+-- The literal page marker inside one run's text: "6(6)", "(6)", with optional
+-- words before ("Page 6(6)") and after. The words before must end with
+-- whitespace (or be absent), so a section number like "5.1(6)" is not
+-- mistaken for a page count.
+pure func docxTplPageMark(text: string) -> Option[DocxTplPageMark] {
+  let k = find(text, "(");
+  if k < 0 then None
+  else {
+    let digitStart = docxTplDigitsBack(text, k);
+    let close = find(substring(text, k, length(text)), ")");
+    if close < 0 then None
+    else docxTplPageMarkAt(text, k, digitStart, close)
+  }
+}
+
+pure func docxTplPageMarkAt(text: string, k: int, digitStart: int, close: int) -> Option[DocxTplPageMark] {
+  let mid = substring(text, k + 1, k + close);
+  let pre = substring(text, 0, digitStart);
+  let post = substring(text, k + close + 1, length(text));
+  let preEndsWithSpace = length(pre) == 0 || endsWith(pre, " ") || endsWith(pre, "\t");
+  if not docxTplAllDigits(mid) then None
+  else if digitStart < k
+  then if preEndsWithSpace then Some({pre: pre, kind: 0, post: post}) else None
+  else if preEndsWithSpace then Some({pre: pre, kind: 1, post: post}) else None
+}
+
+-- Start of the maximal run of digits ending just before k (k when none).
+pure func docxTplDigitsBack(s: string, k: int) -> int =
+  if k <= 0 then 0
+  else if docxTplIsDigit(charAt(s, k - 1)) then docxTplDigitsBack(s, k - 1)
+  else k
+
+pure func docxTplIsDigit(c: string) -> bool =
+  c == "0" || c == "1" || c == "2" || c == "3" || c == "4"
+  || c == "5" || c == "6" || c == "7" || c == "8" || c == "9"
+
+pure func docxTplAllDigits(s: string) -> bool =
+  length(s) > 0 && docxTplDigitsAll(s, 0)
+
+pure func docxTplDigitsAll(s: string, i: int) -> bool =
+  if i >= length(s) then true
+  else if docxTplIsDigit(charAt(s, i)) then docxTplDigitsAll(s, i + 1)
+  else false
+
+-- The rebuilt run: literal text before the fields, PAGE (when the marker was
+-- "N(M)"), "(", NUMPAGES, ")" and the literal text after. The run's own
+-- attributes and rPr are reused verbatim; the fields' cached values are 1 and
+-- the w:dirty flag makes Word recompute on open.
+pure func docxTplPfBuild(attrs: string, rpr: string, mark: DocxTplPageMark) -> string {
+  let runOpen = "<w:r${attrs}>${rpr}";
+  let literal = \t. "${runOpen}<w:t xml:space=\"preserve\">${xmlEscape(t)}</w:t></w:r>";
+  let field = \instr. "<w:fldSimple w:instr=\"${instr}\" w:dirty=\"true\">${runOpen}<w:t>1</w:t></w:r></w:fldSimple>";
+  let before = if length(mark.pre) > 0 then literal(mark.pre) else "";
+  let page = if mark.kind == 0 then field(" PAGE ") else "";
+  "${before}${page}${literal("(")}${field(" NUMPAGES ")}${literal(")${mark.post}")}"
+}
+
+-- Single-argument seams for the inline-test grammar (one input, one expected).
+-- The full pipeline on one run each: substitution, and both marker kinds.
+pure func docxTplSubOne(s: string) -> string
+  tests [
+    ("", ""),
+    ("<w:p><w:r><w:t>STATEMENT OF WORK</w:t></w:r></w:p>", "<w:p><w:r><w:t>JANUARY FOCUS</w:t></w:r></w:p>"),
+    ("<w:r><w:t>Annex STATEMENT OF WORK to 2025</w:t></w:r>", "<w:r><w:t>Annex JANUARY FOCUS to 2025</w:t></w:r>"),
+    ("<w:r><w:rPr><w:b/></w:rPr><w:t>6(6)</w:t></w:r>", "<w:r><w:rPr><w:b/></w:rPr><w:t>6(6)</w:t></w:r>"),
+    ("<w:tbl><w:tblPr w:val=\"STATEMENT OF WORK\"/></w:tbl>", "<w:tbl><w:tblPr w:val=\"STATEMENT OF WORK\"/></w:tbl>"),
+    ("<w:t/>", "<w:t/>")
+  ]
+{ docxTplApplySubs(s, [("STATEMENT OF WORK", "JANUARY FOCUS")]) }
+
+-- Substitution leaves attributes, styles and empty/self-closing spans alone;
+-- the letterhead title lives only in run text.
+pure func docxTplSubAttr(s: string) -> string
+  tests [
+    ("<w:pStyle w:val=\"STATEMENT OF WORK\"/>", "<w:pStyle w:val=\"STATEMENT OF WORK\"/>"),
+    ("<w:t xml:space=\"preserve\"> STATEMENT OF WORK </w:t>", "<w:t xml:space=\"preserve\"> JANUARY </w:t>"),
+    ("<w:r><w:t>a</w:t></w:r><w:r><w:t>STATEMENT</w:t></w:r>", "<w:r><w:t>a</w:t></w:r><w:r><w:t>JANUARY</w:t></w:r>")
+  ]
+{ docxTplApplySubs(s, [("STATEMENT OF WORK", "JANUARY"), ("STATEMENT", "JANUARY")]) }
+
+-- The marker kinds, on one run each. Digits become dirty PAGE/NUMPAGES fields
+-- with the run's own rPr; surrounding words survive.
+pure func docxTplPfOne(s: string) -> string
+  tests [
+    ("<w:r><w:t>6(6)</w:t></w:r>",
+     "<w:fldSimple w:instr=\" PAGE \" w:dirty=\"true\"><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t xml:space=\"preserve\">(</w:t></w:r><w:fldSimple w:instr=\" NUMPAGES \" w:dirty=\"true\"><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t xml:space=\"preserve\">)</w:t></w:r>"),
+    ("<w:r><w:t>(6)</w:t></w:r>",
+     "<w:r><w:t xml:space=\"preserve\">(</w:t></w:r><w:fldSimple w:instr=\" NUMPAGES \" w:dirty=\"true\"><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t xml:space=\"preserve\">)</w:t></w:r>"),
+    ("<w:r><w:t>Page 6(6) of the annex</w:t></w:r>",
+     "<w:r><w:t xml:space=\"preserve\">Page </w:t></w:r><w:fldSimple w:instr=\" PAGE \" w:dirty=\"true\"><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t xml:space=\"preserve\">(</w:t></w:r><w:fldSimple w:instr=\" NUMPAGES \" w:dirty=\"true\"><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t xml:space=\"preserve\">) of the annex</w:t></w:r>")
+  ]
+{ docxTplInjectPageFields(s) }
+
+-- A run that is not one bare <w:t> is kept: the drawing, the tab or the
+-- second span would be dropped by a whole-run rebuild.
+pure func docxTplPfKeep(s: string) -> string
+  tests [
+    ("<w:r><w:t>5.1(6)</w:t></w:r>", "<w:r><w:t>5.1(6)</w:t></w:r>"),
+    ("<w:r><w:rPr><w:b/></w:rPr><w:t>2025</w:t></w:r>", "<w:r><w:rPr><w:b/></w:rPr><w:t>2025</w:t></w:r>"),
+    ("<w:r><w:tab/><w:t>6(6)</w:t></w:r>", "<w:r><w:tab/><w:t>6(6)</w:t></w:r>"),
+    ("<w:r><w:t>6</w:t><w:t>(6)</w:t></w:r>", "<w:r><w:t>6</w:t><w:t>(6)</w:t></w:r>"),
+    ("<w:r><w:t>Page 6(6)</w:t><w:drawing/></w:r>", "<w:r><w:t>Page 6(6)</w:t><w:drawing/></w:r>"),
+    ("<w:r><w:t>6(6)</w:t></w:r><w:r><w:t>3(3)</w:t></w:r>",
+     "<w:fldSimple w:instr=\" PAGE \" w:dirty=\"true\"><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t xml:space=\"preserve\">(</w:t></w:r><w:fldSimple w:instr=\" NUMPAGES \" w:dirty=\"true\"><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t xml:space=\"preserve\">)</w:t></w:r><w:fldSimple w:instr=\" PAGE \" w:dirty=\"true\"><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t xml:space=\"preserve\">(</w:t></w:r><w:fldSimple w:instr=\" NUMPAGES \" w:dirty=\"true\"><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t xml:space=\"preserve\">)</w:t></w:r>")
+  ]
+{ docxTplInjectPageFields(s) }

@@ -11,6 +11,46 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+### Added: letterhead text, page counts and heading levels follow the generated document
+
+- `--reference-doc` keeps a letterhead's headers and footers verbatim, which
+  suits one document type but not a house letterhead reused across many
+  documents. Three gaps closed, all reproducible with a letterhead whose
+  header reads "STATEMENT OF WORK / Annex 1 … / 6(6)":
+- **Header/footer text** (`--header-sub OLD=NEW`, repeatable): literal
+  replacement inside the template's `word/header*.xml` / `word/footer*.xml`
+  run text — the letterhead's title becomes the generated document's. The
+  replacement value is XML-escaped; patterns are matched verbatim against the
+  part's own text and only inside `<w:t>` spans, so attribute values, rsids
+  and field instructions are never touched. A title Word has split across two
+  runs is not matched — substitute the run you can see, or retype it in the
+  template.
+- **Literal page counts** (`--page-fields`): the house style prints its page
+  count as a literal "N(M)" / "(M)" in the header, so a two-page document
+  reports the template's count. A run whose text is or contains such a marker
+  (with optional words before/after, e.g. "Page 6(6)") is rewritten to live
+  `PAGE` / `NUMPAGES` fields — `w:dirty="true"`, so Word recalculates when the
+  document opens — reusing the run's own properties so the digits keep their
+  formatting. A run holding anything besides its rPr and one `<w:t>` (a
+  drawing, a tab, a second span) is left alone rather than half-replaced.
+  Both flags apply to DOCX output only and require `--reference-doc`.
+- **Heading levels** (`--heading-map SPEC`): a house style that uses Title for
+  the document title and Heading1 for sections can now say so. SPEC is
+  explicit `LEVEL=STYLE` pairs (`--heading-map "1=Title,2=Heading1"`; levels
+  1–6, unmapped levels keep `HeadingN`) or `title-first`: the FIRST level-1
+  heading becomes Title and every other level shifts up one (H2 → Heading1,
+  clamped at Heading1). Explicit pairs win over title-first; the map reaches
+  headings inside slide/sheet sections too. DOCX output only.
+- Library form: `generateDocxWithOptionsResult` (new export) carries
+  `{headerSubs, pageFields, headingMap, titleFirst}`; the existing
+  `generateDocxWithReferenceResult` is unchanged and delegates with no
+  options, so every pre-options caller is byte-identical. The adjustments run
+  before the archive is written, so CLI, library and batch callers all get
+  the same part. Inline tests pin the substitution, both marker kinds, the
+  keep-as-is run shapes and the heading-style resolution; the E2E path
+  (template fixture → generate → read back) is exercised by
+  `benchmarks/verify_generated.py` through the CLI.
+
 ### Fixed: DOCX table columns no longer break words mid-word
 
 - Table column widths were allocated by content weight with a floor of 8

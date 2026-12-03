@@ -108,6 +108,40 @@ older string forms (`generateDocx`, ...) are unchanged: they return the same
 success message, or `"Error generating DOCX: <reason>"` on failure, which a
 caller would have to string-match. Prefer the `Result` forms.
 
+### Letterhead adjustments and heading maps (DOCX)
+
+`--reference-doc` carries a letterhead's headers and footers verbatim. When the
+title and page count should follow the generated document instead of the
+template, `generateDocxWithOptionsResult` (same package, `docx_generator`)
+takes an options record; the CLI reaches it through `--header-sub OLD=NEW`
+(repeatable), `--page-fields` and `--heading-map SPEC`:
+
+```ailang
+import docparse/services/docx_generator (generateDocxWithOptionsResult)
+
+func letter(md: string, out: string, letterhead: string) -> () ! {IO, FS} {
+  let doc = {format: "markdown", filename: "letter.md",
+             metadata: parseMarkdownMeta(md), blocks: parseMarkdown(md)};
+  -- retitles the header runs and turns the template's literal "6(6)" into
+  -- live PAGE/NUMPAGES fields; the first H1 becomes Title, the rest shift up
+  let opts = {headerSubs: [("STATEMENT OF WORK", "JANUARY FOCUS")],
+              pageFields: true, headingMap: [], titleFirst: true};
+  match generateDocxWithOptionsResult(doc, out, letterhead, 0, "", opts) {
+    Ok(msg) => println(msg),
+    Err(why) => println(why)
+  }
+}
+```
+
+`--heading-map` accepts explicit `LEVEL=STYLE` pairs (`"1=Title,2=Heading1"`,
+levels 1–6, unmapped levels keep `HeadingN`) or the shorthand `title-first`:
+the first level-1 heading becomes `Title` and every other level shifts up one,
+clamped at `Heading1`. Explicit pairs win over title-first. All three options
+are DOCX-only; the header/footer options also need a `--reference-doc`, since
+the parts they rewrite ARE the template's. The existing
+`generateDocxWithReferenceResult` is unchanged and delegates with no options,
+so every pre-options caller is byte-identical.
+
 The markdown parser and these generators need only `FS`.
 
 ## SDKs
