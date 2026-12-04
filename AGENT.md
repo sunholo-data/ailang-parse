@@ -110,6 +110,46 @@ caller would have to string-match. Prefer the `Result` forms.
 
 The markdown parser and these generators need only `FS`.
 
+## Reference-doc furniture: header text, page markers, heading levels
+
+`--reference-doc` keeps a template's headers and footers **verbatim**. For a
+one-off template that is right; for a house letterhead reused across many
+documents it usually is not. Three CLI flags (all `.docx` output, all requiring
+`--reference-doc`) rework the template's furniture without forking it:
+
+```bash
+docparse annex.md --convert annex.docx --reference-doc letterhead.docx \
+  --header-sub "STATEMENT OF WORK=JANUARY FOCUS" \
+  --header-sub "2025=2026" \
+  --page-fields \
+  --heading-map shift-up
+```
+
+- **`--header-sub "OLD=NEW"`** (repeatable, applied in the order given) replaces
+  text in the template's header/footer parts. A find may span the runs of one
+  paragraph (Word splits phrases across runs freely) but never two paragraphs,
+  and only `<w:t>` text changes — formatting, logos and field codes stay exactly
+  as the template wrote them. The replacement may be empty (deletes the text).
+- **`--page-fields`** converts a literal `N(M)` / `(M)` page marker in a header
+  or footer run into live `PAGE` / `NUMPAGES` fields (`fldSimple`, cached to the
+  marker's own digits, keeping the marker's run formatting), so a document that
+  outgrew the template's hardcoded page count stops reporting it. Only a run
+  whose text is exactly the marker is converted.
+- **`--heading-map`** remaps markdown heading levels to Word paragraph styles:
+  `--heading-map shift-up` (1=Title, 2=Heading1 … 6=Heading5) or explicit pairs
+  like `--heading-map "1=Title,2=Heading1"`. Applied to the generated body's
+  headings only; any non-empty Word paragraph style name works, including
+  custom style ids the template defines.
+
+From a package, the same behaviour is available programmatically:
+`generateDocxWithOptionsResult(doc, out, ref, section, tableStyle, opts)` takes
+a `DocxRefOptions` record (`headerSubs` / `pageFields` / `headingMap`);
+`generateDocxWithReferenceResult` is that function with default options. With
+none of the options set, carried parts go through byte-for-byte exactly as
+before. The CLI validates shape (`OLD=NEW`, `LEVEL=STYLE` with level 1-6) and
+errors before any file is written if a flag is malformed, used without
+`--reference-doc`, or aimed at non-DOCX output.
+
 ## SDKs
 
 ```bash
