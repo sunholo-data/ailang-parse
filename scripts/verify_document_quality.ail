@@ -1,13 +1,14 @@
 module scripts/verify_document_quality
 
-import docparse/services/docx_generator (generateDocx, generateDocxResult, generateDocxWithReference, generateDocxWithReferenceResult, docxPartsFor)
+import docparse/services/docx_generator (generateDocx, generateDocxResult, generateDocxWithReference, generateDocxWithReferenceResult, generateDocxWithOptionsResult, docxPartsFor)
+import docparse/services/docx_template (docxRefOptionsNone)
 import docparse/services/xlsx_generator (generateXlsxResult)
 import docparse/services/pptx_generator (generatePptxWithReferenceResult)
 import docparse/services/docx_layout (docxUsableWidth, testUsableWidth)
 import docparse/services/docx_audit (auditDocx)
 import docparse/services/document_render (renderDocuments, changedPages)
 import docparse/services/markdown_parser (parseMarkdown, parseMarkdownMeta)
-import docparse/types/document (ParsedDocument, mkTable, simpleCell)
+import docparse/types/document (ParsedDocument, mkTable, simpleCell, mkText, mkHeading, mkSection, emptyMetadata)
 import std/fs (mkdirAll, readFile, fileExists, writeFile)
 import std/zip (createArchive, readEntry)
 import std/xml (parse, findAll, findFirst, getAttr, getText, XmlNode)
@@ -89,6 +90,61 @@ func resultApiCheck(dir: string) -> () ! {FS, IO} {
 
 pure func failed(result: Result[string, string]) -> bool = match result {Err(_) => true, Ok(_) => false}
 
+-- --header-sub / --page-fields / --heading-map: a house letterhead's furniture
+-- is reworked without forking the template. The template here is generated the
+-- way any document is — a header section carrying the title, an annex line and
+-- a hardcoded "6(6)" page marker — then used as the reference doc of a second
+-- generation, and every checked effect is read back out of the generated
+-- package.
+func furnitureCheck(dir: string) -> () ! {FS, IO} {
+  let header = mkSection("header", [
+    mkText("STATEMENT OF WORK", "normal", 0),
+    mkText("Annex 1 to Consulting Project Agreement", "normal", 0),
+    mkText("6(6)", "normal", 0)
+  ]);
+  let letterhead = {format: "docx", filename: "letterhead.md", metadata: emptyMetadata(),
+                    blocks: header :: [mkHeading("The Title", 1), mkHeading("First Section", 2), mkHeading("Deep Detail", 3)]};
+  let titled = {format: "docx", filename: "titled.md", metadata: emptyMetadata(),
+                blocks: [mkHeading("January Focus", 1), mkHeading("Scope", 2), mkHeading("Detail", 3), mkText("Body.", "normal", 0)]};
+  let template = "${dir}/furniture-reference.docx";
+  check("generate furniture template", not failed(generateDocxResult(letterhead, template)));
+  let opts = {
+    headerSubs: [("STATEMENT OF WORK", "JANUARY FOCUS")],
+    pageFields: true,
+    headingMap: [(1, "Title"), (2, "Heading1"), (3, "Heading2")]
+  };
+  let out = "${dir}/furniture.docx";
+  check("generate with furniture options", not failed(generateDocxWithOptionsResult(titled, out, template, 0, "", opts)));
+  match readEntry(out, "word/header1.xml") {
+    Err(e) => { println(e); exit(1) },
+    Ok(headerXml) => {
+      check("header title substituted", contains(headerXml, "JANUARY FOCUS"));
+      check("template title gone", not contains(headerXml, "STATEMENT OF WORK"));
+      check("untouched header line survives", contains(headerXml, "Annex 1 to Consulting Project Agreement"));
+      check("page marker became a PAGE field", contains(headerXml, "w:instr=\" PAGE \""));
+      check("page marker became a NUMPAGES field", contains(headerXml, "w:instr=\" NUMPAGES \""));
+      check("no literal 6(6) left", not contains(headerXml, "6(6)"))
+    }
+  };
+  match readEntry(out, "word/document.xml") {
+    Err(e) => { println(e); exit(1) },
+    Ok(bodyXml) => {
+      check("level 1 heading becomes Title", contains(bodyXml, "w:val=\"Title\""));
+      check("level 2 heading becomes Heading1", contains(bodyXml, "w:val=\"Heading1\""));
+      check("level 3 heading becomes Heading2", contains(bodyXml, "w:val=\"Heading2\""));
+      check("unmapped Heading3 gone", not contains(bodyXml, "w:val=\"Heading3\""))
+    }
+  };
+  check("generate without options", not failed(generateDocxWithOptionsResult(titled, "${dir}/furniture-plain.docx", template, 0, "", docxRefOptionsNone())));
+  match readEntry(template, "word/header1.xml") {
+    Err(e) => { println(e); exit(1) },
+    Ok(before) => match readEntry("${dir}/furniture-plain.docx", "word/header1.xml") {
+      Err(e) => { println(e); exit(1) },
+      Ok(after) => check("no options leave the carried header byte-identical", before == after)
+    }
+  }
+}
+
 export func main() -> () ! {FS, IO, Env, Process} {
   let args = getArgs();
   let dir = nthOr(args, 0, "");
@@ -99,6 +155,7 @@ export func main() -> () ! {FS, IO, Env, Process} {
   check("generate default", match generateDocxResult(fixture(), path) {Ok(m) => startsWith(m, "Generated DOCX: "), Err(_) => false});
   tableCheck(path, 9360);
   resultApiCheck(dir);
+  furnitureCheck(dir);
   referenceCheck(dir, "narrow", "<w:sectPr><w:pgSz w:w=\"10000\"/><w:pgMar w:left=\"1000\" w:right=\"1500\" w:gutter=\"500\"/></w:sectPr>", 7000, 0);
   referenceCheck(dir, "landscape", "<w:sectPr><w:pgSz w:w=\"17280\" w:h=\"12240\" w:orient=\"landscape\"/><w:pgMar w:left=\"1440\" w:right=\"1440\"/></w:sectPr>", 14400, 0);
   referenceCheck(dir, "columns", "<w:sectPr><w:cols w:num=\"2\" w:space=\"720\"/></w:sectPr>", 4320, 0);

@@ -1,6 +1,6 @@
 module docparse/services/docx_template
 
-import std/string (length, find, substring, contains, split, stringToInt, endsWith, intToStr)
+import std/string (length, find, substring, contains, split, stringToInt, endsWith, intToStr, charAt, charCode, replaceMany, startsWith)
 import std/option (getOrElse, Option, Some, None)
 import std/list (length as listLength, reverse, nthOr)
 import std/zip (listEntries, readEntry, readEntryBytes)
@@ -85,6 +85,40 @@ export pure func docxTplDroppedParts() -> [{name: string, part: string, target: 
   {name: "word/people.xml",           part: "/word/people.xml",           target: "people.xml"},
   {name: "word/footnotes.xml",        part: "/word/footnotes.xml",        target: "footnotes.xml"}
 ]
+
+-- Generation options that rework the template's own furniture. Keeping a
+-- template's headers verbatim suits a one-off template, not a house letterhead
+-- reused across documents; these three let a caller say what to change about
+-- the template's furniture without forking the template.
+--
+--   headerSubs  find/replace pairs applied to the TEXT of the template's header
+--               and footer parts (--header-sub "OLD=NEW"). A find may span the
+--               runs of one paragraph — Word splits a phrase across runs as
+--               often as not — but never two paragraphs, and never touches
+--               anything that is not <w:t> text: formatting, a drawing and a
+--               field code all stay exactly as the template wrote them.
+--   pageFields  turn a literal "N(M)" / "(M)" page marker left in a template's
+--               header or footer into live PAGE / NUMPAGES fields, so a
+--               document that outgrew the template's hardcoded page count
+--               stops reporting it.
+--   headingMap  markdown level -> Word paragraph style (--heading-map), so a
+--               house style that sets the title in Title and sections in
+--               Heading1 can say so. Applied to the generated body's headings
+--               only; the template's own header/footer text is not headings.
+--
+-- Empty by default, which is exactly the pre-options behaviour: the carried
+-- parts go through byte-for-byte and every heading keeps Heading{level}.
+export type DocxRefOptions = {
+  headerSubs: [(string, string)],
+  pageFields: bool,
+  headingMap: [(int, string)]
+}
+
+export pure func docxRefOptionsNone() -> DocxRefOptions = {
+  headerSubs: [],
+  pageFields: false,
+  headingMap: []
+}
 
 -- ============================================================
 -- Loading
@@ -545,3 +579,447 @@ pure func docxTplLeadingInt(s: string) -> int {
   let q = find(s, "\"");
   if q <= 0 then 0 else getOrElse(stringToInt(substring(s, 0, q)), 0)
 }
+
+-- ============================================================
+-- Header/footer text surgery (--header-sub / --page-fields)
+-- ============================================================
+--
+-- A template's header and footer parts are carried verbatim (docxTplCarry);
+-- both options work by rewriting those parts after load and before they are
+-- written back into the package. All surgery is restricted to the TEXT of
+-- <w:t> elements — the parts' structure, formatting and anything non-textual
+-- (a drawing, a field code) is never touched — and, for substitutions, to the
+-- runs of one paragraph, so a find spanning two paragraphs matches nothing
+-- rather than splicing half of one paragraph onto the next.
+--
+-- The parts are small (a letterhead header is a few KB), so every step
+-- re-scans instead of maintaining incremental position maps: simplest to
+-- verify, and the cost never shows at this size.
+
+-- Does this carried part carry header/footer text that the options rework?
+export pure func docxTplIsHdrFtrPart(name: string) -> bool =
+  (startsWith(name, "word/header") || startsWith(name, "word/footer"))
+  && endsWith(name, ".xml")
+
+-- Rewrite one part per the options: substitutions first (an explicit user
+-- instruction outranks the marker heuristic), then the page-marker pass on
+-- whatever literal markers the substitution left behind.
+export pure func docxTplTransformPart(xml: string, opts: DocxRefOptions) -> string =
+  let withSubs = docxTplApplySubs(xml, opts.headerSubs) in
+  if opts.pageFields then docxTplPageFields(withSubs) else withSubs
+
+-- The visible text of an XML span, with the five predefined entities decoded.
+-- replaceMany is single-pass, so "&amp;lt;" decodes to "&lt;" and not "<".
+pure func docxTplUnescape(s: string) -> string =
+  replaceMany(s, [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")])
+
+-- And back, for text this module writes. Single pass, so the "&" of a
+-- replacement is escaped before the "<" of another fragment is considered and
+-- nothing is double-escaped.
+pure func docxTplEscape(s: string) -> string =
+  replaceMany(s, [("&", "&amp;"), ("<", "&lt;"), (">", "&gt;")])
+
+-- One <w:t> element: where its element starts and where its text content
+-- sits, absolute in the string the spans were collected from.
+type WtSpan = { elemStart: int, textStart: int, textEnd: int }
+
+-- Collect every <w:t> element in document order. A self-closing <w:t/> holds
+-- no text and contributes nothing; "<w:tab", "<w:tc", "<w:tbl" and friends
+-- share the "<w:t" prefix and are skipped by the character check.
+pure func docxTplCollectWts(xml: string, from: int, acc: [WtSpan]) -> [WtSpan] {
+  if from >= length(xml) then reverse(acc)
+  else {
+    let i = find(substring(xml, from, length(xml)), "<w:t");
+    if i < 0 then reverse(acc)
+    else {
+      let at = from + i;
+      if at + 4 >= length(xml) then reverse(acc)
+      else {
+        let nxt = charAt(xml, at + 4);
+        if nxt != ">" && nxt != " " && nxt != "/"
+        then docxTplCollectWts(xml, at + 1, acc)
+        else {
+          let gt = find(substring(xml, at, length(xml)), ">");
+          if gt < 0 then reverse(acc)
+          else {
+            let afterOpen = at + gt + 1;
+            if nxt == "/" then docxTplCollectWts(xml, afterOpen, acc)
+            else {
+              let close = find(substring(xml, afterOpen, length(xml)), "</w:t>");
+              if close < 0 then reverse(acc)
+              else docxTplCollectWts(xml, afterOpen + close + 6,
+                                     {elemStart: at, textStart: afterOpen, textEnd: afterOpen + close} :: acc)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+-- Apply f to the inner XML of every <w:p> element, in document order.
+-- Paragraphs do not nest in OOXML (a table cell holds its own), so the first
+-- </w:p> after an open tag closes it.
+pure func docxTplMapParas(xml: string, f: string -> string) -> string =
+  docxTplMapParasFrom(xml, 0, f)
+
+pure func docxTplMapParasFrom(xml: string, from: int, f: string -> string) -> string {
+  if from >= length(xml) then ""
+  else {
+    let i = docxTplNextParaOpen(xml, from);
+    if i < 0 then substring(xml, from, length(xml))
+    else {
+      let before = substring(xml, from, i);
+      let gt = find(substring(xml, i, length(xml)), ">");
+      if gt < 0 then "${before}${substring(xml, i, length(xml))}"
+      else {
+        let afterOpen = i + gt + 1;
+        if gt > 0 && charAt(xml, i + gt - 1) == "/"
+        then "${before}${docxTplMapParasFrom(xml, afterOpen, f)}"
+        else {
+          let close = find(substring(xml, afterOpen, length(xml)), "</w:p>");
+          if close < 0 then "${before}${substring(xml, i, length(xml))}"
+          else {
+            let openTag = substring(xml, i, afterOpen);
+            let inner = substring(xml, afterOpen, afterOpen + close);
+            "${before}${openTag}${f(inner)}</w:p>${docxTplMapParasFrom(xml, afterOpen + close + 6, f)}"
+          }
+        }
+      }
+    }
+  }
+}
+
+-- Next position from `from` where a real <w:p element opens — not <w:pPr,
+-- <w:pict, <w:pgSz: the character after "<w:p" must be '>', ' ' or '/'.
+pure func docxTplNextParaOpen(xml: string, from: int) -> int {
+  let i = find(substring(xml, from, length(xml)), "<w:p");
+  if i < 0 then -1
+  else {
+    let at = from + i;
+    if at + 4 >= length(xml) then -1
+    else {
+      let nxt = charAt(xml, at + 4);
+      if nxt == ">" || nxt == " " || nxt == "/" then at
+      else docxTplNextParaOpen(xml, at + 1)
+    }
+  }
+}
+
+-- Apply the find/replace pairs to every paragraph. Pairs are independent and
+-- each restarts its match scan per paragraph, so a replacement's own text is
+-- never rescanned (no "6" -> "66" runaway) and a pair whose find is empty is
+-- skipped rather than matched at every position.
+pure func docxTplApplySubs(xml: string, subs: [(string, string)]) -> string =
+  match subs {
+    [] => xml,
+    (needle, replacement) :: rest =>
+      if length(needle) == 0 then docxTplApplySubs(xml, rest)
+      else docxTplApplySubs(docxTplMapParas(xml, \para. docxTplSubPara(para, needle, replacement)), rest)
+  }
+
+-- Replace every occurrence of needle in one paragraph's concatenated <w:t>
+-- text, left to right. Word splits phrases across runs freely, so the match is
+-- found over the concatenated text and written back INTO the runs that carried
+-- it: the first keeps the text before the match plus the replacement, the last
+-- keeps the text after it, the runs in between are emptied. Every run element,
+-- its formatting and everything between the spans survives untouched — only
+-- <w:t> contents change. The replacement takes the FIRST run's formatting,
+-- which is what a retitled title run wants.
+pure func docxTplSubPara(para: string, needle: string, replacement: string) -> string =
+  docxTplSubStep(para, needle, replacement, 0)
+
+pure func docxTplSubStep(para: string, needle: string, replacement: string, skip: int) -> string {
+  let spans = docxTplCollectWts(para, 0, []);
+  let concat = docxTplConcat(para, spans);
+  let at = docxTplFindFrom(concat, needle, skip);
+  if at < 0 then para
+  else {
+    let end = at + length(needle);
+    match docxTplLocate(para, spans, at, end) {
+      Some(loc) =>
+        docxTplSubStep(docxTplSubRewrite(para, spans, loc, replacement), needle, replacement, at + length(replacement)),
+      None => para
+    }
+  }
+}
+
+-- Search from a concatenated-text offset; -1 when absent.
+pure func docxTplFindFrom(hay: string, needle: string, skip: int) -> int =
+  if length(needle) == 0 || skip >= length(hay) then -1
+  else {
+    let i = find(substring(hay, skip, length(hay)), needle);
+    if i < 0 then -1 else skip + i
+  }
+
+-- The spans' text, concatenated, unescaped — the text a reader sees.
+pure func docxTplConcat(xml: string, spans: [WtSpan]) -> string =
+  match spans {
+    [] => "",
+    s :: rest => "${docxTplUnescape(substring(xml, s.textStart, s.textEnd))}${docxTplConcat(xml, rest)}"
+  }
+
+-- Where a concatenated-text match [idx, endIdx) sits: which span carries its
+-- first character (and at what offset), which carries the position just past
+-- its last one.
+type WtLoc = { first: int, last: int, offFirst: int, offLast: int }
+
+func docxTplLocate(xml: string, spans: [WtSpan], idx: int, endIdx: int) -> Option[WtLoc] =
+  docxTplLocateWalk(xml, spans, idx, endIdx, 0, 0, -1, -1, 0, 0)
+
+-- firstIdx / lastIdx are -1 until the match's first character (and the
+-- position just past its last one) have been assigned a span; the offsets ride
+-- alongside as plain ints because Option[(int, int)] has no field access.
+func docxTplLocateWalk(xml: string, spans: [WtSpan], idx: int, endIdx: int,
+                       accLen: int, i: int, firstIdx: int, lastIdx: int,
+                       firstOff: int, lastOff: int) -> Option[WtLoc] =
+  match spans {
+    [] => if firstIdx >= 0 && lastIdx >= 0
+          then Some({first: firstIdx, last: lastIdx, offFirst: firstOff, offLast: lastOff})
+          else None,
+    s :: rest => {
+      let l = length(docxTplUnescape(substring(xml, s.textStart, s.textEnd)));
+      let isFirst = firstIdx < 0 && accLen <= idx && idx < accLen + l;
+      let isLast = lastIdx < 0 && accLen < endIdx && endIdx <= accLen + l;
+      docxTplLocateWalk(xml, rest, idx, endIdx, accLen + l, i + 1,
+                        if isFirst then i else firstIdx,
+                        if isLast then i else lastIdx,
+                        if isFirst then idx - accLen else firstOff,
+                        if isLast then endIdx - accLen else lastOff)
+    }
+  }
+
+-- Write the match back into the spans that carried it. Each participating
+-- <w:t> keeps its element and its place in the run sequence; only its content
+-- changes (first: text before the match plus the replacement, middle: empty,
+-- last: the text after the match). Empty content is written as an empty
+-- <w:t>, which is legal and which Word drops when it renders.
+pure func docxTplSubRewrite(xml: string, spans: [WtSpan], loc: WtLoc, replacement: string) -> string {
+  let zero = {elemStart: 0, textStart: 0, textEnd: 0};
+  let firstSpan = nthOr(spans, loc.first, zero);
+  let lastSpan = nthOr(spans, loc.last, zero);
+  let firstText = docxTplUnescape(substring(xml, firstSpan.textStart, firstSpan.textEnd));
+  let lastText = docxTplUnescape(substring(xml, lastSpan.textStart, lastSpan.textEnd));
+  let head = substring(firstText, 0, loc.offFirst);
+  let tail = substring(lastText, loc.offLast, length(lastText));
+  let newFirst = if loc.first == loc.last then "${head}${replacement}${tail}" else "${head}${replacement}";
+  docxTplSpliceWalk(xml, spans, 0, loc.first, loc.last, newFirst, tail, 0)
+}
+
+func docxTplSpliceWalk(xml: string, spans: [WtSpan], i: int, first: int, last: int,
+                       newFirst: string, newLast: string, pos: int) -> string =
+  match spans {
+    [] => substring(xml, pos, length(xml)),
+    s :: rest =>
+      if i < first || i > last
+      then docxTplSpliceWalk(xml, rest, i + 1, first, last, newFirst, newLast, pos)
+      else {
+        let content = if i == first then newFirst
+                      else if i == last then newLast
+                      else "";
+        "${substring(xml, pos, s.elemStart)}${docxTplWtElem(content)}${docxTplSpliceWalk(xml, rest, i + 1, first, last, newFirst, newLast, s.textEnd + 6)}"
+      }
+  }
+
+-- A rewritten <w:t> element. xml:space="preserve" is always set: a
+-- replacement may begin or end with a space, and without it Word would trim
+-- exactly the text the caller asked for.
+pure func docxTplWtElem(content: string) -> string =
+  "<w:t xml:space=\"preserve\">${docxTplEscape(content)}</w:t>"
+
+-- ============================================================
+-- Literal page markers -> PAGE / NUMPAGES fields (--page-fields)
+-- ============================================================
+
+-- A template's hardcoded "6(6)" is text, not a field, so Word never updates it
+-- and a document that runs longer keeps reporting six pages. A run whose text
+-- is exactly "N(M)" becomes a PAGE field for N followed by "( NUMPAGES )" —
+-- the letterhead convention of page, then total in parentheses; "(M)" alone is
+-- the total. Anything else — a marker inside longer text, digits split across
+-- runs — is left alone: half-recognising a marker is worse than leaving it,
+-- and the letterhead writes the marker as its own run precisely so it stays
+-- one.
+type PageMarker = PageTotal(string, string) | TotalOnly(string)
+
+pure func docxTplPageFields(xml: string) -> string =
+  docxTplMapParas(xml, \para. docxTplPagePara(para))
+
+pure func docxTplPagePara(para: string) -> string =
+  docxTplPageStep(para, 0)
+
+func docxTplPageStep(para: string, from: int) -> string =
+  match docxTplNextRun(para, from) {
+    None => para,
+    Some((start, stop)) =>
+      match docxTplRunMarker(substring(para, start, stop)) {
+        Some(fields) => {
+          let next = "${substring(para, 0, start)}${fields}${substring(para, stop, length(para))}";
+          docxTplPageStep(next, start + length(fields))
+        },
+        None => docxTplPageStep(para, stop)
+      }
+  }
+
+-- Next <w:r> element from `from`: (elemStart, elemEnd), or None. Runs do not
+-- nest, and "</w:rPr>" does not contain "</w:r>" (no '>' after its r), so the
+-- first close after the open tag closes it.
+func docxTplNextRun(xml: string, from: int) -> Option[(int, int)] {
+  if from >= length(xml) then None
+  else {
+    let i = find(substring(xml, from, length(xml)), "<w:r");
+    if i < 0 then None
+    else {
+      let at = from + i;
+      if at + 4 >= length(xml) then None
+      else {
+        let nxt = charAt(xml, at + 4);
+        if nxt != ">" && nxt != " " && nxt != "/"
+        then docxTplNextRun(xml, at + 1)
+        else {
+          let gt = find(substring(xml, at, length(xml)), ">");
+          if gt < 0 then None
+          else if gt > 0 && charAt(xml, at + gt - 1) == "/"
+          then docxTplNextRun(xml, at + gt + 1)
+          else {
+            let afterOpen = at + gt + 1;
+            let close = find(substring(xml, afterOpen, length(xml)), "</w:r>");
+            if close < 0 then None
+            else Some((at, afterOpen + close + 6))
+          }
+        }
+      }
+    }
+  }
+}
+
+-- The fields a run's text turns into, or None when the text is not exactly a
+-- page marker. The cached field values are the marker's own digits, so the
+-- header looks unchanged until Word recalculates the fields.
+pure func docxTplRunMarker(run: string) -> Option[string] {
+  let gt = find(run, ">");
+  if gt < 0 then None
+  else {
+    let spans = docxTplCollectWts(run, 0, []);
+    if listLength(spans) != 1 then None
+    else {
+      let span = nthOr(spans, 0, {elemStart: 0, textStart: 0, textEnd: 0});
+      let text = docxTplUnescape(substring(run, span.textStart, span.textEnd));
+      match docxTplParseMarker(text) {
+        Some(m) => docxTplMarkerXml(m, docxTplRunRpr(run, gt)),
+        None => None
+      }
+    }
+  }
+}
+
+-- The run's <w:rPr> element, when the run opens with one, so the fields
+-- inherit the marker's formatting instead of resetting to the style default.
+pure func docxTplRunRpr(run: string, gt: int) -> string =
+  if gt + 8 <= length(run) && startsWith(substring(run, gt + 1, length(run)), "<w:rPr>")
+  then {
+    let close = find(run, "</w:rPr>");
+    if close < 0 then "" else substring(run, gt + 1, close + 8)
+  }
+  else ""
+
+-- "6(6)" -> page 6 of 6; "(6)" -> of 6. Anything else is not a marker.
+pure func docxTplParseMarker(text: string) -> Option[PageMarker] {
+  let open = find(text, "(");
+  let n = length(text);
+  if open < 0 || n < 3 then None
+  else if charAt(text, n - 1) != ")" then None
+  else if open >= 1 && docxTplAllDigits(substring(text, 0, open))
+  then {
+    let total = substring(text, open + 1, n - 1);
+    if docxTplAllDigits(total) then Some(PageTotal(substring(text, 0, open), total)) else None
+  }
+  else if open == 0
+  then {
+    let total = substring(text, 1, n - 1);
+    if docxTplAllDigits(total) then Some(TotalOnly(total)) else None
+  }
+  else None
+}
+
+func docxTplAllDigits(s: string) -> bool =
+  docxTplDigitsFrom(s, 0)
+
+func docxTplDigitsFrom(s: string, i: int) -> bool =
+  if i >= length(s) then true
+  else {
+    let code = charCode(charAt(s, i));
+    if code >= 48 && code <= 57 then docxTplDigitsFrom(s, i + 1) else false
+  }
+
+pure func docxTplMarkerXml(m: PageMarker, rpr: string) -> Option[string] =
+  match m {
+    PageTotal(page, total) =>
+      Some("${docxTplFieldXml("PAGE", rpr, page)}<w:r>${rpr}<w:t>(</w:t></w:r>${docxTplFieldXml("NUMPAGES", rpr, total)}<w:r>${rpr}<w:t>)</w:t></w:r>"),
+    TotalOnly(total) =>
+      Some("<w:r>${rpr}<w:t>(</w:t></w:r>${docxTplFieldXml("NUMPAGES", rpr, total)}<w:r>${rpr}<w:t>)</w:t></w:r>")
+  }
+
+-- A live field as a fldSimple: the instruction plus one run holding the cached
+-- value Word shows until it recalculates.
+pure func docxTplFieldXml(instr: string, rpr: string, cached: string) -> string =
+  "<w:fldSimple w:instr=\" ${instr} \"><w:r>${rpr}<w:t>${cached}</w:t></w:r></w:fldSimple>"
+
+-- ============================================================
+-- Single-argument seams for the inline tests (the test grammar is one-arg)
+-- ============================================================
+
+-- Substitution inside one run.
+pure func docxTplSubOneRun(para: string) -> string tests [
+  ("<w:p><w:r><w:t>STATEMENT OF WORK</w:t></w:r></w:p>", "<w:p><w:r><w:t xml:space=\"preserve\">JANUARY FOCUS</w:t></w:r></w:p>"),
+  ("<w:p><w:r><w:t>STATEMENT OF WORKS</w:t></w:r></w:p>", "<w:p><w:r><w:t xml:space=\"preserve\">JANUARY FOCUSS</w:t></w:r></w:p>")
+]
+{ docxTplSubPara(para, "STATEMENT OF WORK", "JANUARY FOCUS") }
+
+-- Substitution across two runs: the second run's text is emptied, the first
+-- carries the replacement, the run elements and their properties survive.
+pure func docxTplSubAcrossRuns(para: string) -> string tests [
+  ("<w:p><w:r><w:t>STATEMENT </w:t></w:r><w:r><w:t>OF WORK</w:t></w:r></w:p>",
+   "<w:p><w:r><w:t xml:space=\"preserve\">JANUARY FOCUS</w:t></w:r><w:r><w:t xml:space=\"preserve\"></w:t></w:r></w:p>")
+]
+{ docxTplSubPara(para, "STATEMENT OF WORK", "JANUARY FOCUS") }
+
+-- A find that spans two paragraphs matches nothing in either.
+pure func docxTplSubTwoParas(xml: string) -> string tests [
+  ("<w:p><w:r><w:t>STATEMENT</w:t></w:r></w:p><w:p><w:r><w:t> OF WORK</w:t></w:r></w:p>",
+   "<w:p><w:r><w:t>STATEMENT</w:t></w:r></w:p><w:p><w:r><w:t> OF WORK</w:t></w:r></w:p>")
+]
+{ docxTplApplySubs(xml, [("STATEMENT OF WORK", "X")]) }
+
+-- Escaping: a replacement's & and < survive as text, and a find matches
+-- against decoded text so an entity in the template does not hide it.
+pure func docxTplSubEscaping(xml: string) -> string tests [
+  ("<w:p><w:r><w:t>A &amp; B</w:t></w:r></w:p>", "<w:p><w:r><w:t xml:space=\"preserve\">A &amp; C</w:t></w:r></w:p>")
+]
+{ docxTplApplySubs(xml, [("A & B", "A & C")]) }
+
+-- Page markers.
+pure func docxTplPageMarkerRuns(xml: string) -> string tests [
+  ("<w:p><w:r><w:t>6(6)</w:t></w:r></w:p>",
+   "<w:p><w:fldSimple w:instr=\" PAGE \"><w:r><w:t>6</w:t></w:r></w:fldSimple><w:r><w:t>(</w:t></w:r><w:fldSimple w:instr=\" NUMPAGES \"><w:r><w:t>6</w:t></w:r></w:fldSimple><w:r><w:t>)</w:t></w:r></w:p>"),
+  ("<w:p><w:r><w:t>(6)</w:t></w:r></w:p>",
+   "<w:p><w:r><w:t>(</w:t></w:r><w:fldSimple w:instr=\" NUMPAGES \"><w:r><w:t>6</w:t></w:r></w:fldSimple><w:r><w:t>)</w:t></w:r></w:p>"),
+  ("<w:p><w:r><w:t>Page 6(6)</w:t></w:r></w:p>", "<w:p><w:r><w:t>Page 6(6)</w:t></w:r></w:p>")
+]
+{ docxTplPageFields(xml) }
+
+-- The marker's run formatting is carried into the fields.
+pure func docxTplPageMarkerFormatted(xml: string) -> string tests [
+  ("<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>2(9)</w:t></w:r></w:p>",
+   "<w:p><w:fldSimple w:instr=\" PAGE \"><w:r><w:rPr><w:b/></w:rPr><w:t>2</w:t></w:r></w:fldSimple><w:r><w:rPr><w:b/></w:rPr><w:t>(</w:t></w:r><w:fldSimple w:instr=\" NUMPAGES \"><w:r><w:rPr><w:b/></w:rPr><w:t>9</w:t></w:r></w:fldSimple><w:r><w:rPr><w:b/></w:rPr><w:t>)</w:t></w:r></w:p>")
+]
+{ docxTplPageFields(xml) }
+
+-- Header/footer part names.
+pure func docxTplHdrFtrName(name: string) -> bool tests [
+  ("word/header1.xml", true),
+  ("word/footer2.xml", true),
+  ("word/footnotes.xml", false),
+  ("word/document.xml", false),
+  ("word/media/image1.png", false)
+]
+{ docxTplIsHdrFtrPart(name) }
