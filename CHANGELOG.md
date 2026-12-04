@@ -11,6 +11,46 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+### Changed: markdown→xlsx sheets are named, typed and readable as a register
+
+- **Sheet names from headings**: a level-1 heading directly above a table now
+  names that table's sheet instead of the heading landing in an extra
+  "Content" sheet with the table renamed `Sheet1`/`Sheet2`. Names are
+  sanitised the way Excel requires (`[]:*?/\` stripped, 31-character cap,
+  trimmed) and deduplicated against the sheets already collected, so two
+  headings that sanitise to the same name become `Name` and `Name 2`. A
+  heading with no table under it keeps the old behaviour: a text row in the
+  Content sheet.
+- **No Content sheet when nothing is left over**: when every heading names a
+  table's sheet, the workbook contains only the named sheets — no extra
+  "Content" tab.
+- **Typed cells**: a table column whose every data cell parses as a number is
+  written as numbers (`87`, `3.5`), and a column of ISO dates
+  (`2026-12-04`) is written as real date cells (serial + a `yyyy-mm-dd`
+  number format), so sorting and formulas work after import into Google
+  Sheets or Excel. The rule is per column and conservative: a cell counts as
+  a number only when parsing and re-showing it reproduces the text exactly
+  (`007` and `1e3` stay text; leading zeros are data), a date must be a
+  strict `YYYY-MM-DD` with real month/day bounds, and one stray word keeps
+  the whole column text. Header rows are excluded from the check; empty
+  cells do not block typing. The xlsx parser now formats date-styled numeric
+  cells (builtin date formats and custom codes that spell date/time units)
+  back to ISO text, so a workbook docparse generates parses back to the
+  dates it was built from — `challenge_number_formats.xlsx` now reads
+  `2026-03-15` where it printed `46096` (golden updated).
+- **Presentation niceties**: header rows are bold and frozen
+  (`<pane ySplit="1"/>`); column widths follow the longest cell in each
+  column (clamped to 10–60 characters); a cell whose entire text is an
+  http(s) URL becomes a real hyperlink. Sheets that carry pictures, comments
+  and/or hyperlinks now get ONE `_rels` part merging all of their
+  relationships, where a sheet with both pictures and comments used to write
+  the rels part twice.
+- The date model (ISO parts, Excel-1900 serial, inverse) lives in
+  `docparse/services/xlsx_refs` (`xlsxIsoDateParts`, `xlsxIsoDateSerial`,
+  `xlsxIsoFromSerial`), shared by the generator and the parser. Existing
+  exports are unchanged; `generateXlsxResult`/`generateXlsx` keep their
+  signatures.
+
 ### Fixed: DOCX table columns no longer break words mid-word
 
 - Table column widths were allocated by content weight with a floor of 8

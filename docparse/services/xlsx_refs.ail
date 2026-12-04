@@ -1,8 +1,9 @@
 module docparse/services/xlsx_refs
 
 import std/string (length, find, substring, intToStr, endsWith, charCode, charAt, stringToInt, split)
-import std/option (getOrElse)
+import std/option (Option, Some, None, getOrElse)
 import std/list (nth)
+import std/datetime (makeDate, diffDays)
 
 -- Shared cell/range coordinates for streaming rows, merges and hyperlinks.
 export type XlsxMerge = {startCol: int, endCol: int, startRow: int, endRow: int}
@@ -106,4 +107,98 @@ export pure func xlsxValidLinkCell(ref: string) -> bool
       ref == "${xlsxCellRefColStr(ref)}${intToStr(r)}"
   }
 }
+
+-- === ISO dates <-> Excel 1900-system serials ==============================
+--
+-- The generator (cell text -> serial) and the parser (serial -> cell text)
+-- need the SAME date model, so it lives here once. A cell counts as a date
+-- only when its text is a strict ISO YYYY-MM-DD with real month/day bounds
+-- and a year >= 1900 — anything looser would type values the author meant as
+-- text, and dates before 1900 cannot be represented faithfully in Excel's
+-- 1900 date system.
+
+export pure func xlsxIsIsoDate(t: string) -> bool =
+  match xlsxIsoDateParts(t) {
+    Some(_) => true,
+    None => false
+  }
+
+export pure func xlsxIsoDateParts(t: string) -> Option[(int, int, int)] =
+  if length(t) != 10 then None
+  else if substring(t, 4, 5) != "-" || substring(t, 7, 8) != "-" then None
+  else {
+    let y = substring(t, 0, 4);
+    let m = substring(t, 5, 7);
+    let d = substring(t, 8, 10);
+    if not (xlsxAllDigits(y) && xlsxAllDigits(m) && xlsxAllDigits(d)) then None
+    else match (stringToInt(y), stringToInt(m), stringToInt(d)) {
+      (Some(yv), Some(mv), Some(dv)) =>
+        if yv >= 1900 && mv >= 1 && mv <= 12 && dv >= 1 && dv <= 31 then Some((yv, mv, dv)) else None,
+      _ => None
+    }
+  }
+
+pure func xlsxAllDigits(s: string) -> bool =
+  if length(s) == 0 then false else xlsxAllDigitsFrom(s, 0)
+
+pure func xlsxAllDigitsFrom(s: string, i: int) -> bool =
+  if i >= length(s) then true
+  else {
+    let code = charCode(substring(s, i, i + 1));
+    if code >= 48 && code <= 57 then xlsxAllDigitsFrom(s, i + 1) else false
+  }
+
+-- Excel's 1900 date system: serial 1 is 1900-01-01 and Excel counts a leap
+-- day 1900-02-29 that never existed, so real dates before 1900-03-01 sit one
+-- lower than the day count from 1899-12-30. Serial for 2026-12-04 is 46360.
+export pure func xlsxIsoDateSerial(y: int, m: int, d: int) -> int
+  tests [
+    ((2026, 12, 4), 46360),
+    ((1970, 1, 1), 25569),
+    ((1900, 3, 1), 61),
+    ((1900, 1, 1), 1),
+    ((1900, 2, 28), 59)
+  ]
+{
+  let realDays = diffDays(makeDate(y, m, d), makeDate(1899, 12, 30));
+  if y == 1900 && m < 3 then realDays - 1 else realDays
+}
+
+-- The inverse: an Excel date serial back to ISO text, so a workbook this
+-- package generates parses back to the dates it was built from. 25569 is the
+-- serial of 1970-01-01; serial 60 is Excel's fictional 1900-02-29, which maps
+-- to 1900-03-01 (no real date carries it).
+export pure func xlsxIsoFromSerial(serial: int) -> string
+  tests [
+    (46360, "2026-12-04"),
+    (25569, "1970-01-01"),
+    (61, "1900-03-01"),
+    (1, "1900-01-01"),
+    (59, "1900-02-28"),
+    (0, "1899-12-31"),
+    (45292, "2024-01-01")
+  ]
+{
+  let days = if serial < 60 then serial - 25568 else serial - 25569;
+  xlsxIsoFromDays(days + 719468)
+}
+
+-- Howard Hinnant's civil_from_days: days since 1970-01-01 (offset applied by
+-- the caller) to a Y-M-D date. AILANG's / truncates toward zero, so the era
+-- for negative z is computed on a shifted value to keep the division a floor.
+pure func xlsxIsoFromDays(z: int) -> string {
+  let era = (if z >= 0 then z else z - 146096) / 146097;
+  let doe = z - era * 146097;
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  let y = yoe + era * 400;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let d = doy - (153 * mp + 2) / 5 + 1;
+  let m = mp + (if mp < 10 then 3 else 0 - 9);
+  let y2 = y + (if m <= 2 then 1 else 0);
+  "${intToStr(y2)}-${xlsxPad2(m)}-${xlsxPad2(d)}"
+}
+
+pure func xlsxPad2(n: int) -> string =
+  if n < 10 then "0${intToStr(n)}" else intToStr(n)
 

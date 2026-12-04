@@ -110,6 +110,14 @@ caller would have to string-match. Prefer the `Result` forms.
 
 The markdown parser and these generators need only `FS`.
 
+**XLSX output is spreadsheet-ready**: a level-1 heading directly above a table
+names that sheet (sanitised to Excel's rules, no `Content` sheet when every
+heading names a table), a column whose data cells all parse is written as
+real numbers or ISO dates (so sorting and formulas work in Google
+Sheets/Excel), header rows are bold and frozen, column widths follow their
+longest cell, and http(s) cells become hyperlinks. The xlsx parser reads
+date cells back as ISO text, so generated workbooks round-trip.
+
 ## SDKs
 
 ```bash
