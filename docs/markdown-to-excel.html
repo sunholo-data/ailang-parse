@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Markdown to Excel: tables to a real XLSX workbook — AILANG Parse</title>
+<link rel="icon" type="image/svg+xml" href="img/docparse-logo.svg">
+<meta name="description" content="Convert Markdown tables to an Excel workbook. Each table gets its own sheet, named from its heading. Numbers and dates are real values you can sort and sum, and links can be clicked. Built for AI agents that write Markdown.">
+<meta property="og:title" content="Markdown to Excel — AILANG Parse">
+<meta property="og:description" content="Your AI writes Markdown tables. You get an Excel workbook with named sheets, real numbers and dates, a frozen header and links you can click.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://www.sunholo.com/ailang-parse/markdown-to-excel.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/design-system.css">
+<link rel="stylesheet" href="css/docparse.css">
+<link rel="stylesheet" href="css/prism.css">
+<link rel="stylesheet" href="css/docs-layout.css">
+<link rel="stylesheet" href="css/components.css">
+<style>
+/* ---- Page-specific styles ---- */
+.m2x-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  margin: 20px 0 8px;
+}
+.m2x-pane-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+.m2x-pane-label a { text-transform: none; letter-spacing: 0; font-size: 12px; }
+.m2x-pair pre { margin: 0; max-height: 300px; overflow: auto; font-size: 11.5px; }
+/* Rule tables: sentences on both sides, so no monospace key column */
+.m2x-rules { table-layout: fixed; }
+.m2x-rules th:first-child { width: 45%; }
+.m2x-rules td:first-child { font-family: inherit; font-size: inherit; color: var(--text-primary); white-space: normal; }
+
+/* The workbook view: drawn from the generated .xlsx (workbook.json) */
+.m2x-book {
+  border: 1px solid var(--dp-blue-border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: #fff;
+  color: #1f2328;
+}
+.m2x-book-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid #d0d7de;
+  background: #f6f8fa;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #57606a;
+}
+.m2x-book-bar label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.m2x-sheet { overflow: auto; max-height: 480px; }
+.m2x-sheet[hidden] { display: none; }
+.m2x-grid {
+  border-collapse: separate;
+  border-spacing: 0;
+  font-family: Calibri, Carlito, "Segoe UI", Arial, sans-serif;
+  font-size: 13px;
+  table-layout: fixed;
+  width: max-content;
+  margin: 0;
+}
+.m2x-grid th, .m2x-grid td {
+  border-right: 1px solid #e1e4e8;
+  border-bottom: 1px solid #e1e4e8;
+  padding: 3px 6px;
+  height: 22px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+  font-weight: 400;
+}
+.m2x-grid thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #f3f4f6;
+  color: #57606a;
+  text-align: center;
+  font-size: 11.5px;
+}
+.m2x-grid tbody th {
+  background: #f3f4f6;
+  color: #57606a;
+  text-align: center;
+  font-size: 11.5px;
+  width: 34px;
+}
+.m2x-grid thead th.m2x-corner { width: 34px; }
+.m2x-grid tr.m2x-frozen td, .m2x-grid tr.m2x-frozen th {
+  position: sticky;
+  top: 29px;
+  z-index: 1;
+  background: #fff;
+  border-bottom: 2px solid #8c959f;
+}
+.m2x-grid tr.m2x-frozen th { background: #f3f4f6; }
+.m2x-grid td.m2x-b { font-weight: 700; }
+.m2x-grid td.m2x-number, .m2x-grid td.m2x-date { text-align: right; font-variant-numeric: tabular-nums; }
+.dp-docs-content .m2x-grid td a { color: #0563c1; text-decoration: underline; }
+.m2x-book.m2x-show-types td.m2x-number { background: #e8f1ff; }
+.m2x-book.m2x-show-types td.m2x-date { background: #eafaf0; }
+.m2x-book.m2x-show-types td.m2x-text:not(.m2x-b) { background: #fbf7ee; }
+.m2x-legend { display: none; gap: 10px; }
+.m2x-book.m2x-show-types .m2x-legend { display: inline-flex; }
+.m2x-legend span::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 4px;
+  border: 1px solid #d0d7de;
+  vertical-align: -1px;
+}
+.m2x-legend .m2x-l-number::before { background: #e8f1ff; }
+.m2x-legend .m2x-l-date::before { background: #eafaf0; }
+.m2x-legend .m2x-l-text::before { background: #fbf7ee; }
+.m2x-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 8px;
+  border-top: 1px solid #d0d7de;
+  background: #f6f8fa;
+  overflow-x: auto;
+}
+.m2x-tab {
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: transparent;
+  padding: 7px 14px 5px;
+  font: 600 12px Calibri, Carlito, "Segoe UI", Arial, sans-serif;
+  color: #57606a;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.m2x-tab[aria-selected="true"] { background: #fff; color: #1a7f37; border-bottom-color: #1a7f37; }
+.m2x-downloads { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0 4px; }
+.m2x-downloads a {
+  display: inline-block;
+  padding: 8px 16px;
+  border: 1px solid var(--dp-blue-border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  color: var(--dp-blue);
+}
+.m2x-downloads a.m2x-primary { background: var(--dp-blue); color: #fff; border-color: var(--dp-blue); }
+.dp-usecase-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+.dp-usecase-card {
+  padding: 20px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+}
+.dp-usecase-card h4 {
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin: 0 0 6px;
+}
+.dp-usecase-card p {
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.6;
+  margin: 0;
+}
+@media (max-width: 900px) {
+  .dp-usecase-grid { grid-template-columns: 1fr; }
+}
+</style>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {"@type": "Question", "name": "How do I convert Markdown to Excel?", "acceptedAnswer": {"@type": "Answer", "text": "Run docparse notes.md --convert notes.xlsx, or POST the Markdown to /api/v1/convert with target=xlsx. Each table becomes its own sheet, named from the heading directly above it. Over MCP, an AI agent calls mcpConvert with the Markdown as content and outputFormat xlsx, and gets back a download link."}},
+    {"@type": "Question", "name": "Are numbers and dates real numbers and dates in the workbook?", "acceptedAnswer": {"@type": "Answer", "text": "Yes, when every cell in a column below the header is one. A column of plain numbers such as 1200 or 0.42 becomes numbers you can sum and sort. A column of YYYY-MM-DD dates becomes dates. One cell that is something else, including a blank, n/a or 1,200, leaves the whole column as text, so a column is never half numbers."}},
+    {"@type": "Question", "name": "Why does a column of IDs like 00412 stay as text?", "acceptedAnswer": {"@type": "Answer", "text": "Because a number cannot keep a leading zero. Codes such as PO numbers, postcodes and phone numbers would lose digits if they were stored as numbers, so a value with a leading zero is kept as text."}},
+    {"@type": "Question", "name": "Can the Markdown contain Excel formulas?", "acceptedAnswer": {"@type": "Answer", "text": "No. A cell that starts with = is written as text, never as a formula. Text an agent copied from a web page cannot turn into a formula when someone opens the file."}},
+    {"@type": "Question", "name": "Do I need Excel or LibreOffice installed?", "acceptedAnswer": {"@type": "Answer", "text": "No. AILANG Parse writes the XLSX and ODS files itself, with no Office install, no Python spreadsheet library and no AI. The same Markdown always gives the same workbook."}}
+  ]
+}
+</script>
+<!-- nav:ld -->
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "AILANG Parse", "item": "https://www.sunholo.com/ailang-parse/"}, {"@type": "ListItem", "position": 2, "name": "Docs", "item": "https://www.sunholo.com/ailang-parse/docs.html"}, {"@type": "ListItem", "position": 3, "name": "Convert", "item": "https://www.sunholo.com/ailang-parse/docs.html#convert"}, {"@type": "ListItem", "position": 4, "name": "Markdown to Excel", "item": "https://www.sunholo.com/ailang-parse/markdown-to-excel.html"}]}</script>
+<!-- /nav:ld -->
+
+</head>
+<body>
+
+<div id="header-mount"></div>
+
+<div class="page">
+
+<!-- nav:crumbs -->
+  <nav class="dp-crumbs" aria-label="Breadcrumb"><a href="docs.html">Docs</a><span aria-hidden="true">&rsaquo;</span><a href="docs.html#convert">Convert</a><span aria-hidden="true">&rsaquo;</span><span aria-current="page">Markdown to Excel</span></nav>
+<!-- /nav:crumbs -->
+
+  <section class="hero" style="margin-bottom:32px">
+    <h1 class="reveal"><span class="dp-accent">Markdown to Excel</span>, with sheets people can work in</h1>
+    <p class="subtitle reveal reveal-delay-1">AI models write Markdown tables easily, but writing a correct Excel file is much harder. Have the model write the Markdown and AILANG Parse turns it into a workbook: one named sheet per table, numbers and dates you can sort and sum, a frozen header row and links you can click.</p>
+  </section>
+
+  <div class="dp-docs-layout">
+
+    <!-- Sidebar ToC -->
+    <aside class="dp-docs-sidebar reveal">
+      <nav>
+        <a href="#why" class="active">Why Markdown First</a>
+        <a href="#example">Example</a>
+        <a href="#rules">How Tables Become Sheets</a>
+        <a href="#use-cases">Use Cases</a>
+        <a href="#agents">For AI Agents</a>
+        <a href="#run">Run It</a>
+        <a href="#round-trip">Read It Back</a>
+        <a href="#limits">What It Does Not Do</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+    </aside>
+
+    <!-- Content -->
+    <main class="dp-docs-content">
+
+      <h2 id="why">Why Markdown first</h2>
+      <p>Language models write Markdown tables reliably: the same pipes and dashes appear all through their training data. An <code>.xlsx</code> file is harder to write correctly. It is a ZIP archive of XML parts, with shared strings, dates stored as day counts from 1900, style tables and relationship files. A model asked to produce one usually writes a Python script for a spreadsheet library and runs it in a sandbox. When it can&rsquo;t do that, it gives up and pastes a table into the chat.</p>
+
+      <p>CSV is easier to write, but it has no sheets and no links, and it doesn&rsquo;t say which values are numbers or dates. Excel then guesses: it can turn <code>00412</code> into <code>412</code> and read <code>3-4</code> as a date.</p>
+
+      <p>With AILANG Parse the model writes Markdown, which it is good at, and the conversion writes the workbook. The rules that decide the result are fixed and listed <a href="#rules">below</a>, and the same Markdown gives the same file every time. No AI runs during the conversion.</p>
+
+      <h2 id="example">Example</h2>
+      <p>A supplier review an agent might write: three headings, three tables. Below it is the workbook generated from it, drawn from what the <code>.xlsx</code> file contains (read back with <a href="https://openpyxl.readthedocs.io/" rel="noopener">openpyxl</a>, not with AILANG Parse). Switch sheets with the tabs at the bottom, and tick <em>Show cell types</em> to see which cells are numbers, dates and text.</p>
+
+      <div class="m2x-pair">
+        <div>
+          <div class="m2x-pane-label">Markdown <a href="assets/markdown-to-excel/suppliers.md" download>suppliers.md &#8595;</a></div>
+          <pre><code class="language-markdown" data-src="assets/markdown-to-excel/suppliers.md"># Supplier shortlist
+
+| Supplier | Country | Unit price (EUR) | Lead time (days) | Quote received | Website |
+|---|---|---:|---:|---|---|
+| Northwind Fasteners | Denmark | 0.42 | 14 | 2026-11-18 | [northwind](https://example.com/northwind) |
+| Blue Fjord Metals | Norway | 0.39 | 21 | 2026-11-20 | https://example.com/bluefjord |
+| Kestrel Components | Germany | 0.47 | 9 | 2026-11-25 | https://example.com/kestrel |
+| Arden &amp; Hale | Ireland | 0.44 | 12 | 2026-12-01 | https://example.com/arden-hale |
+
+# Order history
+
+| PO number | Supplier | Ordered | Quantity | Total (EUR) |
+|---|---|---|---:|---:|
+| 00412 | Northwind Fasteners | 2026-09-03 | 12000 | 5040 |
+| 00418 | Kestrel Components | 2026-10-14 | 8000 | 3760 |
+| 00431 | Northwind Fasteners | 2026-11-27 | 15000 | 6300 |
+
+# Open actions
+
+| Action | Owner | Due | Status |
+|---|---|---|---|
+| Ask Blue Fjord for a sample batch | Priya | 2026-12-09 | open |
+| Confirm Kestrel's holiday shutdown dates | Tom | 2026-12-12 | waiting |
+| Review Arden &amp; Hale's ISO 9001 certificate | Priya | 2026-12-16 | open |</code></pre>
+        </div>
+        <div>
+          <div class="m2x-pane-label">Generated workbook <a href="assets/markdown-to-excel/suppliers.xlsx" download>suppliers.xlsx &#8595;</a></div>
+<!-- m2x:workbook -->
+<div class="m2x-book">
+  <div class="m2x-book-bar"><span>suppliers.xlsx</span>
+    <span class="m2x-legend"><span class="m2x-l-number">number</span><span class="m2x-l-date">date</span><span class="m2x-l-text">text</span></span>
+    <label><input type="checkbox" class="m2x-types"> Show cell types</label></div>
+  <div class="m2x-sheet" role="tabpanel" aria-label="Supplier shortlist">
+    <table class="m2x-grid"><colgroup><col style="width:34px"><col style="width:152px"><col style="width:75px"><col style="width:138px"><col style="width:138px"><col style="width:124px"><col style="width:229px"></colgroup>
+      <thead><tr><th class="m2x-corner"></th><th>A</th><th>B</th><th>C</th><th>D</th><th>E</th><th>F</th></tr></thead>
+      <tbody>
+        <tr class="m2x-frozen"><th>1</th><td class="m2x-text m2x-b" title="text">Supplier</td><td class="m2x-text m2x-b" title="text">Country</td><td class="m2x-text m2x-b" title="text">Unit price (EUR)</td><td class="m2x-text m2x-b" title="text">Lead time (days)</td><td class="m2x-text m2x-b" title="text">Quote received</td><td class="m2x-text m2x-b" title="text">Website</td></tr>
+        <tr><th>2</th><td class="m2x-text" title="text">Northwind Fasteners</td><td class="m2x-text" title="text">Denmark</td><td class="m2x-number" title="number">0.42</td><td class="m2x-number" title="number">14</td><td class="m2x-date" title="date">2026-11-18</td><td class="m2x-text" title="text"><a href="https://example.com/northwind" rel="nofollow noopener">northwind</a></td></tr>
+        <tr><th>3</th><td class="m2x-text" title="text">Blue Fjord Metals</td><td class="m2x-text" title="text">Norway</td><td class="m2x-number" title="number">0.39</td><td class="m2x-number" title="number">21</td><td class="m2x-date" title="date">2026-11-20</td><td class="m2x-text" title="text"><a href="https://example.com/bluefjord" rel="nofollow noopener">https://example.com/bluefjord</a></td></tr>
+        <tr><th>4</th><td class="m2x-text" title="text">Kestrel Components</td><td class="m2x-text" title="text">Germany</td><td class="m2x-number" title="number">0.47</td><td class="m2x-number" title="number">9</td><td class="m2x-date" title="date">2026-11-25</td><td class="m2x-text" title="text"><a href="https://example.com/kestrel" rel="nofollow noopener">https://example.com/kestrel</a></td></tr>
+        <tr><th>5</th><td class="m2x-text" title="text">Arden &amp; Hale</td><td class="m2x-text" title="text">Ireland</td><td class="m2x-number" title="number">0.44</td><td class="m2x-number" title="number">12</td><td class="m2x-date" title="date">2026-12-01</td><td class="m2x-text" title="text"><a href="https://example.com/arden-hale" rel="nofollow noopener">https://example.com/arden-hale</a></td></tr>
+      </tbody></table>
+  </div>
+  <div class="m2x-sheet" role="tabpanel" aria-label="Order history" hidden>
+    <table class="m2x-grid"><colgroup><col style="width:34px"><col style="width:89px"><col style="width:152px"><col style="width:89px"><col style="width:82px"><col style="width:103px"></colgroup>
+      <thead><tr><th class="m2x-corner"></th><th>A</th><th>B</th><th>C</th><th>D</th><th>E</th></tr></thead>
+      <tbody>
+        <tr class="m2x-frozen"><th>1</th><td class="m2x-text m2x-b" title="text">PO number</td><td class="m2x-text m2x-b" title="text">Supplier</td><td class="m2x-text m2x-b" title="text">Ordered</td><td class="m2x-text m2x-b" title="text">Quantity</td><td class="m2x-text m2x-b" title="text">Total (EUR)</td></tr>
+        <tr><th>2</th><td class="m2x-text" title="text">00412</td><td class="m2x-text" title="text">Northwind Fasteners</td><td class="m2x-date" title="date">2026-09-03</td><td class="m2x-number" title="number">12000</td><td class="m2x-number" title="number">5040</td></tr>
+        <tr><th>3</th><td class="m2x-text" title="text">00418</td><td class="m2x-text" title="text">Kestrel Components</td><td class="m2x-date" title="date">2026-10-14</td><td class="m2x-number" title="number">8000</td><td class="m2x-number" title="number">3760</td></tr>
+        <tr><th>4</th><td class="m2x-text" title="text">00431</td><td class="m2x-text" title="text">Northwind Fasteners</td><td class="m2x-date" title="date">2026-11-27</td><td class="m2x-number" title="number">15000</td><td class="m2x-number" title="number">6300</td></tr>
+      </tbody></table>
+  </div>
+  <div class="m2x-sheet" role="tabpanel" aria-label="Open actions" hidden>
+    <table class="m2x-grid"><colgroup><col style="width:34px"><col style="width:313px"><col style="width:61px"><col style="width:89px"><col style="width:68px"></colgroup>
+      <thead><tr><th class="m2x-corner"></th><th>A</th><th>B</th><th>C</th><th>D</th></tr></thead>
+      <tbody>
+        <tr class="m2x-frozen"><th>1</th><td class="m2x-text m2x-b" title="text">Action</td><td class="m2x-text m2x-b" title="text">Owner</td><td class="m2x-text m2x-b" title="text">Due</td><td class="m2x-text m2x-b" title="text">Status</td></tr>
+        <tr><th>2</th><td class="m2x-text" title="text">Ask Blue Fjord for a sample batch</td><td class="m2x-text" title="text">Priya</td><td class="m2x-date" title="date">2026-12-09</td><td class="m2x-text" title="text">open</td></tr>
+        <tr><th>3</th><td class="m2x-text" title="text">Confirm Kestrel&#x27;s holiday shutdown dates</td><td class="m2x-text" title="text">Tom</td><td class="m2x-date" title="date">2026-12-12</td><td class="m2x-text" title="text">waiting</td></tr>
+        <tr><th>4</th><td class="m2x-text" title="text">Review Arden &amp; Hale&#x27;s ISO 9001 certificate</td><td class="m2x-text" title="text">Priya</td><td class="m2x-date" title="date">2026-12-16</td><td class="m2x-text" title="text">open</td></tr>
+      </tbody></table>
+  </div>
+  <div class="m2x-tabs" role="tablist" aria-label="Sheets">
+    <button class="m2x-tab" role="tab" aria-selected="true">Supplier shortlist</button>
+    <button class="m2x-tab" role="tab" aria-selected="false">Order history</button>
+    <button class="m2x-tab" role="tab" aria-selected="false">Open actions</button>
+  </div>
+</div>
+<!-- /m2x:workbook -->
+        </div>
+      </div>
+
+      <div class="m2x-downloads">
+        <a class="m2x-primary" href="assets/markdown-to-excel/suppliers.xlsx" download>Download .xlsx (Excel)</a>
+        <a href="assets/markdown-to-excel/suppliers.ods" download>Download .ods (LibreOffice, Numbers)</a>
+        <a href="assets/markdown-to-excel/suppliers.md" download>Download the Markdown</a>
+      </div>
+
+      <p>What to look for:</p>
+      <ul>
+        <li>The tabs are named <em>Supplier shortlist</em>, <em>Order history</em> and <em>Open actions</em>, from the headings. Every heading names a table, so there is no extra sheet for loose text.</li>
+        <li><em>Unit price</em>, <em>Lead time</em>, <em>Quantity</em> and <em>Total</em> are numbers: sort them, or put <code>=SUM(E2:E4)</code> under the totals and it adds up.</li>
+        <li><em>Quote received</em>, <em>Ordered</em> and <em>Due</em> are dates, so a filter on <em>Due</em> can show what is due this week.</li>
+        <li><em>PO number</em> stays text and keeps its leading zeros.</li>
+        <li>The header row is bold and stays in place when you scroll. Columns are wide enough for their contents.</li>
+        <li>The <em>Website</em> cells link to their pages, including the one written as <code>[northwind](https://...)</code>.</li>
+      </ul>
+
+      <h2 id="rules">How tables become sheets</h2>
+      <p>These are the rules, so you can write Markdown that gives the workbook you want:</p>
+
+      <table class="dp-config-table m2x-rules">
+        <thead>
+          <tr><th>You write</th><th>In the workbook</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>A heading (any level) directly above a table</td><td>That table&rsquo;s sheet, named from the heading. Excel&rsquo;s rules for names are applied: <code>[ ] : * ? / \</code> are removed and the name is cut to 31 characters. A repeated name gets <code>(2)</code>, <code>(3)</code></td></tr>
+          <tr><td>A table with no heading directly above it</td><td>A sheet named <code>Sheet1</code>, <code>Sheet2</code>, &hellip;</td></tr>
+          <tr><td>Paragraphs, lists and other headings</td><td>A first sheet called <code>Content</code>, one row per block. There is no <code>Content</code> sheet if the file has only headed tables</td></tr>
+          <tr><td>A column where every cell below the header is a plain number: <code>1200</code>, <code>0.42</code>, <code>-3.5</code></td><td>Numbers, right-aligned, ready to sum and sort</td></tr>
+          <tr><td>A column where every cell below the header is a date written <code>YYYY-MM-DD</code></td><td>Dates, shown as <code>2026-12-09</code>. Excel, LibreOffice and Numbers treat them as dates in filters and formulas</td></tr>
+          <tr><td>Anything else, including <code>1,200</code>, <code>&euro;1,200</code>, <code>12%</code>, <code>00412</code>, a blank cell or <code>n/a</code></td><td>Text. One such cell keeps the whole column as text, so a column is never part numbers and part text</td></tr>
+          <tr><td><code>[text](https://...)</code>, or a bare <code>https://</code> or <code>mailto:</code> address</td><td>A link you can click, shown as the text</td></tr>
+          <tr><td>The table&rsquo;s header row</td><td>Bold, and frozen in XLSX so it stays visible as you scroll</td></tr>
+          <tr><td>Long and short values</td><td>Column widths that fit the longest value in each column, between 8 and 60 characters</td></tr>
+          <tr><td>A cell that starts with <code>=</code></td><td>Text, never a formula</td></tr>
+        </tbody>
+      </table>
+
+      <div class="dp-callout">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <div><strong>Put units in the header, not in the cells.</strong> Write <code>Price (EUR)</code> over <code>1200</code>, not <code>&euro;1,200</code> in every row. The column then holds numbers, and the header still says what they are.</div>
+      </div>
+
+      <p>The same rules apply to <code>.ods</code>, the OpenDocument spreadsheet that LibreOffice and Apple Numbers open, except that the header row is not frozen there.</p>
+
+      <h2 id="use-cases">Use cases</h2>
+
+      <div class="dp-usecase-grid">
+        <div class="dp-usecase-card">
+          <h4>A tracker the agent keeps up to date</h4>
+          <p>A lead list, a hiring pipeline or a risk register that used to be a shared sheet someone updated by hand. The agent <a href="#round-trip">reads the workbook</a>, changes the rows that changed, writes the Markdown again and converts it. Sheet names, numbers, dates and links come back the same, so nothing is lost between rounds.</p>
+        </div>
+        <div class="dp-usecase-card">
+          <h4>Research you can sort</h4>
+          <p>&ldquo;Compare these eight tools&rdquo; usually ends as a table in the chat. As a workbook, the price column sorts, the release dates filter and each source is a link to check. One sheet for the comparison and one for the sources the agent read.</p>
+        </div>
+        <div class="dp-usecase-card">
+          <h4>Documents in, one workbook out</h4>
+          <p><a href="pdf-parsing.html">Parse</a> a folder of invoices, statements or contracts, have the model write one row per document, and convert. Finance gets supplier, date and total as real values, and <code>SUM</code> works on the totals without anyone retyping them.</p>
+        </div>
+        <div class="dp-usecase-card">
+          <h4>Meeting actions and decisions</h4>
+          <p>Notes go in, a workbook comes out: one sheet per workstream, with owner, a due date the filter understands, and status. People can open it in Excel or Google Sheets and sort it, which a pasted list doesn&rsquo;t allow.</p>
+        </div>
+        <div class="dp-usecase-card">
+          <h4>Scheduled reports without a spreadsheet library</h4>
+          <p>A nightly job, a CI step or a shell script can write Markdown with plain string formatting in any language. One <code>docparse</code> call turns it into the weekly XLSX, so there is no openpyxl or Apache POI to install, and the same input always gives the same file.</p>
+        </div>
+        <div class="dp-usecase-card">
+          <h4>Data for people who work in Excel</h4>
+          <p>Test results, stock counts, survey tallies and other exports for colleagues who don&rsquo;t read JSON. Each group goes on its own tab, and IDs such as <code>00412</code> keep their leading zeros, which a CSV opened in Excel loses.</p>
+        </div>
+      </div>
+
+      <h2 id="agents">For AI agents</h2>
+      <p>Over <a href="mcp.html">MCP</a>, the agent writes the Markdown and calls <code>mcpConvert</code> with it as <code>content</code>. No file upload is needed. The result has a <code>download_url</code> for the finished workbook, valid for one hour, to give to the user.</p>
+
+      <pre><code class="language-json">mcpConvert(
+  content: "# Supplier shortlist\n\n| Supplier | Unit price (EUR) | ... |\n|---|---|...",
+  filename: "suppliers.md",
+  outputFormat: "xlsx"
+)
+// returns { "download_url": "https://...", "filename": "suppliers.xlsx", ... }</code></pre>
+
+      <p>In ChatGPT, Claude or Codex, <a href="connect.html">connect AILANG Parse</a> once and ask for a spreadsheet. Agents can also run the <a href="selfhost.html">local CLI</a> without a network connection. To get good sheets every time, add something like this to the agent&rsquo;s instructions:</p>
+
+      <pre><code class="language-markdown">When a result is tabular and the user wants a spreadsheet, write Markdown
+and convert it to xlsx with AILANG Parse (mcpConvert, outputFormat "xlsx").
+- Put a short heading directly above each table. It becomes the sheet name
+  (at most 31 characters).
+- Write numbers plainly: 1200 or 0.42, never 1,200, €1,200 or 12%.
+  Put the unit in the header instead: "Price (EUR)", "Margin (%)".
+- Write dates as YYYY-MM-DD.
+- Fill every cell of a number or date column. A blank or "n/a" makes the
+  whole column text.
+- Write links as [text](https://...) or a bare https:// address.
+- Leave out paragraphs unless you want a "Content" sheet for them.
+- Give the user the download_url.</code></pre>
+
+      <h2 id="run">Run it</h2>
+      <p>From the command line, with the <a href="selfhost.html">free local CLI</a>:</p>
+
+      <pre><code class="language-bash" data-src="examples/cli/markdown-to-excel.sh"># Markdown to an Excel workbook: one sheet per table,
+# named from the heading directly above it
+docparse suppliers.md --convert suppliers.xlsx
+
+# The same file as an OpenDocument spreadsheet (LibreOffice, Numbers)
+docparse suppliers.md --convert suppliers.ods
+
+# Read the workbook back: every sheet, cell values, link targets
+docparse suppliers.xlsx                              # writes suppliers.xlsx.json
+docparse suppliers.xlsx --convert suppliers-back.md  # or back to Markdown</code></pre>
+
+      <p>Over the <a href="api.html">hosted API</a>, <code>POST /api/v1/convert</code> with <code>target=xlsx</code> (or <code>ods</code>):</p>
+
+      <pre><code class="language-bash" data-src="examples/api/curl-markdown-to-excel.sh"># Markdown to XLSX via the hosted API. The workbook comes back
+# base64-encoded inside the JSON (encoding: "base64").
+curl -s -X POST https://docparse.ailang.sunholo.com/api/v1/convert \
+  -F "filepath=@suppliers.md" \
+  -F "target=xlsx" \
+  -F "apiKey=$DOCPARSE_API_KEY" &gt; response.json
+
+python3 - &lt;&lt;'PY'
+import base64, json
+r = json.load(open("response.json"))
+if isinstance(r.get("result"), str):  # unwrap the serve-api envelope
+    r = json.loads(r["result"])
+open(r["filename"], "wb").write(base64.b64decode(r["content"]))
+print(r["filename"], r["size_bytes"], "bytes")
+PY</code></pre>
+
+      <p>A conversion counts as one request, the same as a parse, whatever the size of the workbook. Converting from Markdown uses no AI quota.</p>
+
+      <h2 id="round-trip">Read it back</h2>
+      <p>The generated workbook parses back to the same table. This is the first sheet of the example, as AILANG Parse reads the <code>.xlsx</code>. Numbers and dates come back exactly as they were written, and a named link keeps its target:</p>
+
+<!-- m2x:roundtrip -->
+      <pre><code class="language-json">{
+ &quot;type&quot;: &quot;table&quot;,
+ &quot;headers&quot;: [&quot;Supplier&quot;, &quot;Country&quot;, &quot;Unit price (EUR)&quot;, &quot;Lead time (days)&quot;, &quot;Quote received&quot;, &quot;Website&quot;],
+ &quot;rows&quot;: [
+  [&quot;Northwind Fasteners&quot;, &quot;Denmark&quot;, &quot;0.42&quot;, &quot;14&quot;, &quot;2026-11-18&quot;, {&quot;text&quot;: &quot;northwind&quot;, &quot;href&quot;: &quot;https://example.com/northwind&quot;}],
+  [&quot;Blue Fjord Metals&quot;, &quot;Norway&quot;, &quot;0.39&quot;, &quot;21&quot;, &quot;2026-11-20&quot;, {&quot;text&quot;: &quot;https://example.com/bluefjord&quot;, &quot;href&quot;: &quot;https://example.com/bluefjord&quot;}],
+  ...
+ ]
+}</code></pre>
+<!-- /m2x:roundtrip -->
+
+      <p>That is what makes the <a href="#use-cases">tracker</a> use case work: read the workbook, change rows, write it again. In <a href="xlsx-parsing.html">XLSX parsing</a>, date cells in any workbook, not only generated ones, are read as dates rather than as Excel&rsquo;s day numbers. When you convert the workbook back to Markdown, a link written as <code>[text](url)</code> keeps only its text there; the JSON above keeps the target.</p>
+
+      <h2 id="limits">What it does not do</h2>
+      <table class="dp-config-table m2x-rules">
+        <thead>
+          <tr><th>You might want</th><th>What happens</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Formulas</td><td><span class="dp-lost">Not written</span>. A cell starting with <code>=</code> is text. Add the formulas in Excel after opening, or compute the values before writing the Markdown</td></tr>
+          <tr><td>Currency, percent or thousands formats</td><td><span class="dp-lost">Not applied</span>. Numbers are written as plain numbers and dates as <code>yyyy-mm-dd</code>. Format the columns in Excel if you need to</td></tr>
+          <tr><td>Times, or dates in other formats (<code>12/09/2026</code>)</td><td><span class="dp-lost">Text</span>. Only <code>YYYY-MM-DD</code> dates are recognised, because <code>12/09</code> means different days in different countries</td></tr>
+          <tr><td>Charts, colours, conditional formatting</td><td><span class="dp-lost">No Markdown syntax</span>, so none are written</td></tr>
+          <tr><td>A blank cell in a number or date column</td><td><span class="dp-lost">The column becomes text</span>. Fill it with <code>0</code>, or split the table</td></tr>
+        </tbody>
+      </table>
+
+      <div class="dp-faq" id="faq">
+        <h2>Frequently Asked Questions</h2>
+        <details>
+          <summary>How do I convert Markdown to Excel?</summary>
+          <div class="dp-faq-answer"><p>Run <code>docparse notes.md --convert notes.xlsx</code>, or POST the Markdown to <a href="api.html"><code>/api/v1/convert</code></a> with <code>target=xlsx</code>. Each table becomes its own sheet, named from the heading directly above it. Over MCP, an AI agent calls <code>mcpConvert</code> with the Markdown as <code>content</code> and <code>outputFormat</code> <code>xlsx</code>, and gets back a download link.</p></div>
+        </details>
+        <details>
+          <summary>Are numbers and dates real numbers and dates in the workbook?</summary>
+          <div class="dp-faq-answer"><p>Yes, when every cell in a column below the header is one. A column of plain numbers such as <code>1200</code> or <code>0.42</code> becomes numbers you can sum and sort. A column of <code>YYYY-MM-DD</code> dates becomes dates. One cell that is something else, including a blank, <code>n/a</code> or <code>1,200</code>, leaves the whole column as text, so a column is never half numbers.</p></div>
+        </details>
+        <details>
+          <summary>Why does a column of IDs like 00412 stay as text?</summary>
+          <div class="dp-faq-answer"><p>Because a number cannot keep a leading zero. Codes such as PO numbers, postcodes and phone numbers would lose digits if they were stored as numbers, so a value with a leading zero is kept as text.</p></div>
+        </details>
+        <details>
+          <summary>Can the Markdown contain Excel formulas?</summary>
+          <div class="dp-faq-answer"><p>No. A cell that starts with <code>=</code> is written as text, never as a formula. Text an agent copied from a web page cannot turn into a formula when someone opens the file.</p></div>
+        </details>
+        <details>
+          <summary>Do I need Excel or LibreOffice installed?</summary>
+          <div class="dp-faq-answer"><p>No. AILANG Parse writes the XLSX and ODS files itself, with no Office install, no Python spreadsheet library and no AI. The same Markdown always gives the same workbook.</p></div>
+        </details>
+      </div>
+
+<!-- nav:related -->
+      <aside class="dp-related" aria-label="Related pages">
+        <h2 id="related">Related pages</h2>
+        <div class="dp-related-grid">
+      <a href="document-generation.html" class="dp-doc-card" data-find="markdown to word, powerpoint and excel write markdown once and get docx, pptx, xlsx, odt or quarto. generate docx from markdown document generation md to word">
+        <div class="dp-doc-card-body">
+          <div class="dp-doc-card-title">Markdown to Word, PowerPoint and Excel</div>
+          <div class="dp-doc-card-desc">Write Markdown once and get DOCX, PPTX, XLSX, ODT or Quarto.</div>
+        </div>
+        <span class="dp-doc-card-arrow">&rarr;</span>
+      </a>
+      <a href="xlsx-parsing.html" class="dp-doc-card" data-find="excel (xlsx) every sheet, merged cells, formulas and cell types. excel xlsx spreadsheet parsing">
+        <div class="dp-doc-card-body">
+          <div class="dp-doc-card-title">Excel (XLSX)</div>
+          <div class="dp-doc-card-desc">Every sheet, merged cells, formulas and cell types.</div>
+        </div>
+        <span class="dp-doc-card-arrow">&rarr;</span>
+      </a>
+      <a href="mcp.html" class="dp-doc-card" data-find="mcp server the tools an ai agent gets, and how to configure any mcp client. mcp model context protocol agent tools cursor vs code">
+        <div class="dp-doc-card-body">
+          <div class="dp-doc-card-title">MCP server</div>
+          <div class="dp-doc-card-desc">The tools an AI agent gets, and how to configure any MCP client.</div>
+        </div>
+        <span class="dp-doc-card-arrow">&rarr;</span>
+      </a>
+        </div>
+        <p class="dp-related-all"><a href="docs.html">All documentation &rarr;</a></p>
+      </aside>
+<!-- /nav:related -->
+
+    </main>
+  </div>
+
+  <div id="footer-mount"></div>
+
+</div>
+
+<script src="js/site-data.js"></script>
+<script src="js/components.js"></script>
+<script src="js/prism.min.js"></script>
+<script src="js/prism-ailang.js"></script>
+<script>
+// Workbook view: sheet tabs and the cell-type toggle
+(function() {
+  var book = document.querySelector('.m2x-book');
+  if (!book) return;
+  var tabs = book.querySelectorAll('.m2x-tab');
+  var sheets = book.querySelectorAll('.m2x-sheet');
+  tabs.forEach(function(tab, i) {
+    tab.addEventListener('click', function() {
+      tabs.forEach(function(t, j) { t.setAttribute('aria-selected', i === j ? 'true' : 'false'); });
+      sheets.forEach(function(s, j) { s.hidden = i !== j; });
+    });
+  });
+  var toggle = book.querySelector('.m2x-types');
+  if (toggle) toggle.addEventListener('change', function() {
+    book.classList.toggle('m2x-show-types', toggle.checked);
+  });
+})();
+// Sidebar active link tracking on scroll
+(function() {
+  var links = document.querySelectorAll('.dp-docs-sidebar a');
+  var sections = [];
+  links.forEach(function(link) {
+    var id = link.getAttribute('href').replace('#', '');
+    var sec = document.getElementById(id);
+    if (sec) sections.push({ el: sec, link: link });
+  });
+  function update() {
+    var y = window.scrollY + 100;
+    var current = null;
+    sections.forEach(function(s) { if (s.el.offsetTop <= y) current = s; });
+    links.forEach(function(l) { l.classList.remove('active'); });
+    if (current) current.link.classList.add('active');
+  }
+  window.addEventListener('scroll', update, { passive: true });
+  update();
+})();
+</script>
+</body>
+</html>
