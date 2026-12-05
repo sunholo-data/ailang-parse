@@ -1,7 +1,7 @@
 module docparse/services/sheet_values
 
 import std/string (length, intToStr, substring, find, startsWith, stringToInt, toLower, trim, split, join, contains)
-import std/list (length as listLength, any, all, map, flatMap)
+import std/list (length as listLength, any, map, flatMap)
 import std/option (Option, Some, None, getOrElse)
 
 -- Sheet values — the rules both spreadsheet generators (XLSX, ODS) share for
@@ -110,6 +110,19 @@ pure func sheetKindsFrom(body: [[string]], col: int, width: int) -> [string] =
 pure func sheetColumnCells(rows: [[string]], col: int) -> [string] =
   flatMap(\r. match sheetNth(r, col) { Some(c) => if length(trim(c)) > 0 then [c] else [], None => [] }, rows)
 
+-- std/list has no `all` at this package's AILANG floor (0.61.0), hence these
+pure func sheetAllNumbers(cells: [string]) -> bool =
+  match cells {
+    [] => true,
+    c :: rest => sheetIsNumber(c) && sheetAllNumbers(rest)
+  }
+
+pure func sheetAllDates(cells: [string]) -> bool =
+  match cells {
+    [] => true,
+    c :: rest => sheetDateSerial(c) > 0 && sheetAllDates(rest)
+  }
+
 export pure func sheetNth(xs: [string], i: int) -> Option[string] =
   match xs {
     [] => None,
@@ -118,8 +131,8 @@ export pure func sheetNth(xs: [string], i: int) -> Option[string] =
 
 pure func sheetColumnKind(cells: [string]) -> string =
   if listLength(cells) == 0 then "s"
-  else if all(sheetIsNumber, cells) then "n"
-  else if all(\c. sheetDateSerial(c) > 0, cells) then "d"
+  else if sheetAllNumbers(cells) then "n"
+  else if sheetAllDates(cells) then "d"
   else "s"
 
 -- "h:" marks a sheet with a header row, for the inline tests
