@@ -7,7 +7,7 @@ import std/result (Ok, Err)
 import std/string (length, trim)
 import std/list (map, flatMap, filter, length as listLength)
 import docparse/services/odf_text (odfText)
-import docparse/types/document (mkText, Block, TextBlock, TableBlock, SectionBlock, TableCell, DocMetadata, simpleCell, emptyMetadata, mkTable, mkNamedSection)
+import docparse/types/document (mkText, Block, TextBlock, TableBlock, SectionBlock, TableCell, InlineRun, DocMetadata, simpleCell, emptyMetadata, mkTable, mkNamedSection, plainRun)
 
 -- ODS Parser — converts OpenDocument Spreadsheet to Block ADT.
 -- Pure AILANG implementation using std/zip + std/xml.
@@ -99,8 +99,19 @@ pure func odsParseCell(cell: XmlNode) -> TableCell {
   let text = trim(odfText(cell));
   let colSpanStr = getOrElse(getAttr(cell, "table:number-columns-spanned"), "1");
   let colSpan = odsParseSpan(colSpanStr);
-  {text: text, colSpan: colSpan, rowSpan: 1, merged: false, scope: "", align: "", runs: [], fill: "", color: "", formula: ""}
+  {text: text, colSpan: colSpan, rowSpan: 1, merged: false, scope: "", align: "", runs: odsCellLinkRuns(cell, text), fill: "", color: "", formula: ""}
 }
+
+-- A cell holding a link (<text:a xlink:href>) carries it as one run, the
+-- shape the XLSX parser gives a hyperlink cell; any other cell has no runs.
+pure func odsCellLinkRuns(cell: XmlNode, text: string) -> [InlineRun] =
+  match findFirst(cell, "text:a") {
+    Some(a) => {
+      let href = getOrElse(getAttr(a, "xlink:href"), "");
+      if length(href) > 0 then [{ plainRun(text) | href: href }] else []
+    },
+    None => []
+  }
 
 -- Parse span value
 -- Contract: always returns at least 1

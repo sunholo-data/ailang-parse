@@ -1,21 +1,32 @@
 module docparse/services/xlsx_generator
 
-import std/string (length, intToStr, contains, substring, find, startsWith, stringToInt, charCode)
-import std/list (foldl, length as listLength, concat, any, map, filter, flatMap)
+import std/string (length, intToStr, contains, substring, find, startsWith, stringToInt, charCode, toLower, trim, split, join)
+import std/list (foldl, length as listLength, concat, any, all, map, filter, flatMap)
 import std/zip (createArchive, createArchiveWithBytes)
 import std/bytes (fromString, toBase64)
 import std/result (Result, Ok, Err)
 import std/map (empty as emptyMap, insert as mapInsert, lookup as mapLookup)
-import std/option (Some, None, getOrElse)
+import std/option (Option, Some, None, getOrElse)
 import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, TableCell, ParsedDocument, countBlocks)
 import docparse/services/xml_helpers (xmlEscape, xmlDecl)
 import docparse/services/image_embed (embedIsBinaryPayload, embedExt)
 import docparse/services/image_size (imageExtentEmu)
+import docparse/services/sheet_values (sheetLegalName, sheetUniqueNames, sheetColumnKinds, sheetIsNumber, sheetDateSerial, sheetLinkTarget, sheetColumnWidths, sheetNth)
 
 -- XLSX Generator — converts Block ADT to a valid .xlsx file.
 --
 -- Strategy: each TableBlock becomes a sheet. Non-table blocks go into a "Content" sheet as text.
 -- SectionBlock(kind="sheet") children become their own sheet.
+-- A heading directly above a table names that table's sheet and is not
+-- repeated in the Content sheet, so a document made only of headed tables
+-- has no Content sheet. Sheet names are made legal for Excel (xlsxSheetName)
+-- and unique (xlsxUniqueSheetNames).
+--
+-- Cells (rules in sheet_values, shared with the ODS generator): a column of
+-- numbers is written as numbers, of ISO dates (YYYY-MM-DD) as dates with a
+-- yyyy-mm-dd format; one cell that is neither keeps the column text. A table's
+-- header row is bold and frozen, columns are sized to their content, and a
+-- cell that is or carries an http(s)/mailto link becomes a hyperlink.
 --
 -- XLSX structure:
 --   [Content_Types].xml
@@ -37,8 +48,8 @@ import docparse/services/image_size (imageExtentEmu)
 -- base64 bytes keep the "[Image: ...]" text placeholder.
 --
 -- Limitations:
---   - Text-only cells (no number/date detection)
---   - No cell formatting (bold, colors)
+--   - Numbers and dates only: no booleans, percentages, currencies or times
+--   - No cell formatting beyond the bold header, link style and date format
 --   - No merged cells in output (colspan tracking only)
 --   - Pictures are not placed beside the data, only below it
 
@@ -47,7 +58,7 @@ import docparse/services/image_size (imageExtentEmu)
 -- reason, and a failure writes nothing. generateXlsx below is the string form
 -- kept for existing callers: the Ok message or "Error generating XLSX: <reason>".
 export func generateXlsxResult(doc: ParsedDocument, outputPath: string) -> Result[string, string] ! {FS} {
-  let sheets = xlsxCollectSheets(doc.blocks);
+  let sheets = xlsxUniqueSheetNames(xlsxCollectSheets(doc.blocks));
   let sheetCount = listLength(sheets);
 
   -- Collect all unique strings for shared strings table
@@ -74,9 +85,9 @@ export func generateXlsxResult(doc: ParsedDocument, outputPath: string) -> Resul
     {name: "xl/sharedStrings.xml", content: sharedStringsXml}
   ];
 
-  let allEntries = xlsxAppendList(
+  let allEntries = xlsxAppendList(xlsxAppendList(
     xlsxAppendList(xlsxAppendList(baseEntries, sheetEntries), xlsxPicEntries(sheets, 1)),
-    xlsxCommentEntries(sheets, 1));
+    xlsxCommentEntries(sheets, 1)), xlsxSheetRelsParts(sheets, 1));
   -- Without pictures the archive is text only, exactly as before.
   let mediaEntries = xlsxMediaEntries(sheets, 1);
 
@@ -106,8 +117,10 @@ type XlsxPic = { data: string, mime: string, ext: string, descr: string, cx: int
 type XlsxCellComment = { ref: string, author: string, text: string }
 
 -- A sheet with a name, rows of cells, the pictures anchored below them and
--- the cell comments pinned to its cells
-type XlsxSheet = { name: string, rows: [[string]], pics: [XlsxPic], comments: [XlsxCellComment] }
+-- the cell comments pinned to its cells. links has the shape of rows: the
+-- link each cell carries ("" for none). header: row 1 is a table's header row.
+type XlsxSheet = { name: string, rows: [[string]], links: [[string]], header: bool,
+                   pics: [XlsxPic], comments: [XlsxCellComment] }
 
 -- Authoring cell comments: a CommentBlock becomes a real comment part when it
 -- carries a cell anchor. The parse side writes anchorText as "B5" (bare ref,
@@ -219,7 +232,7 @@ pure func xlsxCollectSheets(blocks: [Block]) -> [XlsxSheet] {
 
 pure func xlsxCollectSheetsAcc(blocks: [Block], acc: [XlsxSheet], sheetIdx: int) -> [XlsxSheet] =
   match blocks {
-    [] => if listLength(acc) == 0 then [{name: "Sheet1", rows: [], pics: [], comments: []}] else acc,
+    [] => if listLength(acc) == 0 then [{name: "Sheet1", rows: [], links: [], header: false, pics: [], comments: []}] else acc,
     SectionBlock(s) :: rest =>
       if s.kind == "sheet"
       then {
@@ -228,9 +241,11 @@ pure func xlsxCollectSheetsAcc(blocks: [Block], acc: [XlsxSheet], sheetIdx: int)
         -- table starts at A1 and cell-anchored comments ("B2: …") land on
         -- the cell they came from.
         let body = xlsxDropNameHeading(s.blocks, s.name);
-        let name = if length(s.name) > 0 then s.name else "Sheet${intToStr(sheetIdx)}";
+        let legal = sheetLegalName(s.name);
+        let name = if length(legal) > 0 then legal else "Sheet${intToStr(sheetIdx)}";
         xlsxCollectSheetsAcc(rest,
-          xlsxAppendSheet(acc, {name: name, rows: xlsxBlocksToRows(body),
+          xlsxAppendSheet(acc, {name: name, rows: xlsxBlocksToRows(body), links: xlsxBlocksToLinks(body),
+                                header: xlsxLeadsWithHeader(body),
                                 pics: xlsxBlocksToPics(body), comments: xlsxCellComments(body)}),
           sheetIdx + 1)
       }
@@ -240,29 +255,101 @@ pure func xlsxCollectSheetsAcc(blocks: [Block], acc: [XlsxSheet], sheetIdx: int)
       else if s.kind == "comment" && listLength(acc) > 0
       then xlsxCollectSheetsAcc(rest, xlsxAddCommentsToLast(acc, xlsxCellComments(s.blocks)), sheetIdx)
       else xlsxCollectSheetsAcc(rest, acc, sheetIdx),
-    TableBlock(t) :: rest =>
-      -- Cell comments that immediately follow a bare table belong to the
-      -- sheet that table becomes, not to a Content text row.
-      match xlsxTakeCellComments(rest) {
-        (taken, after) => {
-          let sheet = {name: "Sheet${intToStr(sheetIdx)}", rows: xlsxTableToRows(t.headers, t.rows),
-                       pics: [], comments: taken};
-          xlsxCollectSheetsAcc(after, xlsxAppendSheet(acc, sheet), sheetIdx + 1)
-        }
-      },
+    TableBlock(t) :: rest => xlsxCollectTable("Sheet${intToStr(sheetIdx)}", t.headers, t.rows, rest, acc, sheetIdx),
     b :: rest =>
       -- Embeddable pictures are anchored below the data; the rest is text
       if xlsxIsPicture(b)
       then xlsxCollectSheetsAcc(rest, xlsxAppendPicToContent(acc, xlsxBlockPic(b)), sheetIdx)
+      -- A heading directly above a table names that table's sheet
+      else if length(xlsxHeadingSheetName(b)) > 0 && xlsxStartsWithTable(rest)
+      then xlsxCollectNamedTable(xlsxHeadingSheetName(b), rest, acc, sheetIdx)
       else xlsxCollectText(b, rest, acc, sheetIdx)
   }
 
+-- A table becomes its own sheet. Cell comments that immediately follow a bare
+-- table belong to the sheet that table becomes, not to a Content text row.
+pure func xlsxCollectTable(name: string, headers: [TableCell], rows: [[TableCell]], rest: [Block],
+                           acc: [XlsxSheet], sheetIdx: int) -> [XlsxSheet] =
+  match xlsxTakeCellComments(rest) {
+    (taken, after) => {
+      let sheet = {name: name, rows: xlsxTableToRows(headers, rows), links: xlsxTableToLinks(headers, rows),
+                   header: listLength(headers) > 0, pics: [], comments: taken};
+      xlsxCollectSheetsAcc(after, xlsxAppendSheet(acc, sheet), sheetIdx + 1)
+    }
+  }
+
+-- blocks starts with the table a heading named (xlsxStartsWithTable said so)
+pure func xlsxCollectNamedTable(name: string, blocks: [Block], acc: [XlsxSheet], sheetIdx: int) -> [XlsxSheet] =
+  match blocks {
+    TableBlock(t) :: rest => xlsxCollectTable(name, t.headers, t.rows, rest, acc, sheetIdx),
+    _ => xlsxCollectSheetsAcc(blocks, acc, sheetIdx)
+  }
+
+pure func xlsxStartsWithTable(blocks: [Block]) -> bool =
+  match blocks {
+    TableBlock(_) :: _ => true,
+    _ => false
+  }
+
+-- The sheet name a heading gives, "" for any other block or a heading with
+-- nothing left once made legal.
+pure func xlsxHeadingSheetName(b: Block) -> string =
+  match b {
+    HeadingBlock(h) => sheetLegalName(h.text),
+    _ => ""
+  }
+
+-- === Sheet names ==========================================================
+--
+-- Excel refuses a workbook whose sheet name has any of [ ] : * ? / \, is
+-- longer than 31 characters, starts or ends with an apostrophe, is "History",
+-- or repeats another sheet's name ignoring case. Names are made legal when a
+-- sheet is collected and unique once all sheets are known.
+
+-- The Content sheet's name while sheets are collected. No collected name can
+-- equal it, since [ and ] are stripped from every other one; it becomes
+-- "Content" in xlsxUniqueSheetNames.
+pure func xlsxContentKey() -> string = "[Content]"
+
+-- Every sheet named distinctly (sheet_values.sheetUniqueNames), the Content
+-- sheet's key becoming "Content".
+pure func xlsxUniqueSheetNames(sheets: [XlsxSheet]) -> [XlsxSheet] =
+  xlsxRenameSheets(sheets,
+    sheetUniqueNames(map(\s. if s.name == xlsxContentKey() then "Content" else s.name, sheets)))
+
+pure func xlsxRenameSheets(sheets: [XlsxSheet], names: [string]) -> [XlsxSheet] =
+  match sheets {
+    [] => [],
+    s :: rest => match names {
+      n :: ns => { s | name: n } :: xlsxRenameSheets(rest, ns),
+      [] => sheets
+    }
+  }
+
+pure func xlsxUniqueNamesView(names: string) -> string
+  tests [
+    ("Content,Sheet1", "Content,Sheet1"),
+    ("[Content],Content", "Content,Content (2)"),
+    ("Data,[Content],data", "Data,Content,data (2)")
+  ]
+{
+  let sheets = map(\n. {name: n, rows: [], links: [], header: false, pics: [], comments: []}, split(names, ","));
+  join(",", map(\s. s.name, xlsxUniqueSheetNames(sheets)))
+}
+
 -- Non-table, non-picture blocks: accumulate text into a "Content" sheet
 pure func xlsxCollectText(b: Block, rest: [Block], acc: [XlsxSheet], sheetIdx: int) -> [XlsxSheet] =
-  let textRow = [xlsxBlockToText(b)] in
   if length(xlsxBlockToText(b)) > 0
-  then xlsxCollectSheetsAcc(rest, xlsxAppendToContentSheet(acc, textRow, sheetIdx), sheetIdx)
+  then xlsxCollectSheetsAcc(rest,
+    xlsxAppendToContentSheet(acc, [xlsxBlockToText(b)], [xlsxBlockLink(b)], sheetIdx), sheetIdx)
   else xlsxCollectSheetsAcc(rest, acc, sheetIdx)
+
+-- A link block's target, for its cell; "" for any other block
+pure func xlsxBlockLink(block: Block) -> string =
+  match block {
+    LinkBlock(l) => l.href,
+    _ => ""
+  }
 
 pure func xlsxBlockToText(block: Block) -> string =
   match block {
@@ -273,7 +360,11 @@ pure func xlsxBlockToText(block: Block) -> string =
     AudioBlock(a) => "[Audio: ${a.transcription}]",
     VideoBlock(v) => "[Video: ${v.description}]",
     ChangeBlock(c) => "${c.text} (${c.changeType} by ${c.author})",
-    LinkBlock(l) => "${l.text} (${l.href})",
+    -- A link a spreadsheet can open becomes a hyperlink cell showing the
+    -- text; any other link keeps its target visible beside the text.
+    LinkBlock(l) =>
+      if length(sheetLinkTarget(l.href, "")) == 0 then "${l.text} (${l.href})"
+      else if length(l.text) > 0 then l.text else l.href,
     CommentBlock(c) => commentText(c.author, c.text, c.anchorText, c.anchored),
     _ => ""
   }
@@ -292,6 +383,36 @@ pure func xlsxBlocksToRows(blocks: [Block]) -> [[string]] =
         else xlsxBlocksToRows(rest)
       }
   }
+
+-- The links grid of a sheet section: the same shape as xlsxBlocksToRows.
+pure func xlsxBlocksToLinks(blocks: [Block]) -> [[string]] =
+  match blocks {
+    [] => [],
+    TableBlock(t) :: rest => xlsxAppendRows(xlsxTableToLinks(t.headers, t.rows), xlsxBlocksToLinks(rest)),
+    b :: rest =>
+      if xlsxIsCellComment(b) then xlsxBlocksToLinks(rest)
+      else if length(xlsxBlockToText(b)) > 0 && xlsxIsPicture(b) == false
+      then [xlsxBlockLink(b)] :: xlsxBlocksToLinks(rest)
+      else xlsxBlocksToLinks(rest)
+  }
+
+-- A sheet section whose first block is a table with a header row
+pure func xlsxLeadsWithHeader(blocks: [Block]) -> bool =
+  match blocks {
+    TableBlock(t) :: _ => listLength(t.headers) > 0,
+    _ => false
+  }
+
+-- The links grid of a table: the same shape as xlsxTableToRows
+pure func xlsxTableToLinks(headers: [TableCell], rows: [[TableCell]]) -> [[string]] {
+  let dataRows = map(\r. map(xlsxCellHref, r), rows);
+  if listLength(headers) > 0 then map(xlsxCellHref, headers) :: dataRows else dataRows
+}
+
+-- The link a cell carries: its first run with a target (a parsed hyperlink,
+-- a Markdown [text](url) cell), "" for none.
+pure func xlsxCellHref(c: TableCell) -> string =
+  foldl(\acc r. if length(acc) > 0 then acc else r.href, "", c.runs)
 
 -- Pictures of a sheet section, in order (top-level blocks, as xlsxBlocksToRows)
 pure func xlsxBlocksToPics(blocks: [Block]) -> [XlsxPic] =
@@ -318,8 +439,14 @@ pure func xlsxTableToRowsConcat(headers: [TableCell], rows: [[TableCell]], rest:
 pure func xlsxCellsToStrings(cells: [TableCell]) -> [string] =
   match cells {
     [] => [],
-    c :: rest => c.text :: xlsxCellsToStrings(rest)
+    c :: rest => xlsxCellDisplay(c) :: xlsxCellsToStrings(rest)
   }
+
+-- What a cell shows: its runs' text when it has runs (Markdown keeps the raw
+-- "[text](url)" in `text`, the clean text and the link in runs), else its
+-- text. The same rule as the HTML generator's table cells.
+pure func xlsxCellDisplay(c: TableCell) -> string =
+  if listLength(c.runs) > 0 then foldl(\acc r. "${acc}${r.text}", "", c.runs) else c.text
 
 pure func xlsxRowsToStrings(rows: [[TableCell]]) -> [[string]] =
   match rows {
@@ -339,7 +466,7 @@ pure func xlsxAddCommentsToLast(sheets: [XlsxSheet], cs: [XlsxCellComment]) -> [
   match sheets {
     [] => [],
     s :: rest => match rest {
-      [] => [{name: s.name, rows: s.rows, pics: s.pics, comments: concat(s.comments, cs)}],
+      [] => [{ s | comments: concat(s.comments, cs) }],
       _ => s :: xlsxAddCommentsToLast(rest, cs)
     }
   }
@@ -350,22 +477,22 @@ pure func xlsxAppendSheet(sheets: [XlsxSheet], sheet: XlsxSheet) -> [XlsxSheet] 
     x :: rest => x :: xlsxAppendSheet(rest, sheet)
   }
 
-pure func xlsxAppendToContentSheet(sheets: [XlsxSheet], row: [string], sheetIdx: int) -> [XlsxSheet] =
+pure func xlsxAppendToContentSheet(sheets: [XlsxSheet], row: [string], link: [string], sheetIdx: int) -> [XlsxSheet] =
   -- If there's already a content sheet, append to it; otherwise create one
   match sheets {
-    [] => [{name: "Content", rows: [row], pics: [], comments: []}],
+    [] => [{name: xlsxContentKey(), rows: [row], links: [link], header: false, pics: [], comments: []}],
     s :: rest =>
-      if s.name == "Content"
-      then {name: "Content", rows: xlsxAppendRows(s.rows, [row]), pics: s.pics, comments: s.comments} :: rest
-      else s :: xlsxAppendToContentSheet(rest, row, sheetIdx)
+      if s.name == xlsxContentKey()
+      then { s | rows: xlsxAppendRows(s.rows, [row]), links: xlsxAppendRows(s.links, [link]) } :: rest
+      else s :: xlsxAppendToContentSheet(rest, row, link, sheetIdx)
   }
 
 pure func xlsxAppendPicToContent(sheets: [XlsxSheet], pic: XlsxPic) -> [XlsxSheet] =
   match sheets {
-    [] => [{name: "Content", rows: [], pics: [pic], comments: []}],
+    [] => [{name: xlsxContentKey(), rows: [], links: [], header: false, pics: [pic], comments: []}],
     s :: rest =>
-      if s.name == "Content"
-      then {name: "Content", rows: s.rows, pics: xlsxAppendPicList(s.pics, [pic]), comments: s.comments} :: rest
+      if s.name == xlsxContentKey()
+      then { s | pics: xlsxAppendPicList(s.pics, [pic]) } :: rest
       else s :: xlsxAppendPicToContent(rest, pic)
   }
 
@@ -419,38 +546,162 @@ pure func xlsxBuildSheetEntries(sheets: [XlsxSheet], stringIndex: Map[string, in
     [] => [],
     s :: rest =>
       let entry = {name: "xl/worksheets/sheet${intToStr(idx)}.xml",
-                   content: xlsxSheetXml(s.rows, stringIndex, listLength(s.pics) > 0, listLength(s.comments) > 0)} in
+                   content: xlsxSheetXml(s, stringIndex)} in
       entry :: xlsxBuildSheetEntries(rest, stringIndex, idx + 1)
   }
 
--- Build a single worksheet XML. A sheet with pictures declares the relationship
--- namespace and points at its drawing; a sheet with cell comments ALSO points
--- at its legacy VML drawing, which is what makes Excel render the note. A sheet
--- with neither is unchanged.
-pure func xlsxSheetXml(rows: [[string]], stringIndex: Map[string, int], hasPics: bool, hasComments: bool) -> string = {
+-- Build a single worksheet XML, its parts in the order CT_Worksheet requires:
+-- the frozen header pane, column widths, the cells, hyperlinks, then the
+-- drawing (pictures) and legacy drawing (comment notes, which is what makes
+-- Excel render them). The relationship namespace is declared only when one of
+-- the last three refers to the sheet's rels.
+pure func xlsxSheetXml(s: XlsxSheet, stringIndex: Map[string, int]) -> string = {
+  let hasPics = listLength(s.pics) > 0;
+  let hasComments = listLength(s.comments) > 0;
+  let links = xlsxSheetLinks(s);
+  let hasLinks = listLength(links) > 0;
+  let ns = if hasPics || hasComments || hasLinks
+    then " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"" else "";
+  let views = if s.header && listLength(s.rows) > 1 then xlsxFrozenHeader() else "";
+  let fmt = if hasPics || hasComments then "<sheetFormatPr defaultRowHeight=\"15\"/>" else "";
+  let cols = xlsxColsXml(sheetColumnWidths(s.rows, s.header));
+  let ctx = { kinds: sheetColumnKinds(s.rows, s.header), header: s.header, stringIndex: stringIndex };
+  let hyperlinks = if hasLinks then "<hyperlinks>${xlsxHyperlinkTags(links, 1)}</hyperlinks>" else "";
   let drawing = if hasPics then "<drawing r:id=\"rId1\"/>" else "";
   let legacy = if hasComments then "<legacyDrawing r:id=\"rIdCommentsVml\"/>" else "";
-  if hasPics || hasComments
-  then "${xmlDecl()}<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetFormatPr defaultRowHeight=\"15\"/><sheetData>${xlsxRowsToXml(rows, stringIndex, 1)}</sheetData>${drawing}${legacy}</worksheet>"
-  else "${xmlDecl()}<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>${xlsxRowsToXml(rows, stringIndex, 1)}</sheetData></worksheet>"
+  "${xmlDecl()}<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"${ns}>${views}${fmt}${cols}<sheetData>${xlsxRowsToXml(s.rows, s.links, ctx, 1)}</sheetData>${hyperlinks}${drawing}${legacy}</worksheet>"
 }
 
-pure func xlsxRowsToXml(rows: [[string]], stringIndex: Map[string, int], rowIdx: int) -> string =
-  match rows {
+-- What every cell of a sheet needs to know: its column's kind, whether row 1
+-- is a header, and the shared-string index.
+type XlsxCellCtx = { kinds: [string], header: bool, stringIndex: Map[string, int] }
+
+-- Row 1 stays in view while the rows below it scroll
+pure func xlsxFrozenHeader() -> string =
+  "<sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\" activeCell=\"A2\" sqref=\"A2\"/></sheetView></sheetViews>"
+
+pure func xlsxColsXml(widths: [int]) -> string =
+  if listLength(widths) == 0 then ""
+  else "<cols>${xlsxColTags(widths, 1)}</cols>"
+
+pure func xlsxColTags(widths: [int], col: int) -> string =
+  match widths {
     [] => "",
-    row :: rest =>
-      "<row r=\"${intToStr(rowIdx)}\">${xlsxCellsToXml(row, stringIndex, rowIdx, 1)}</row>${xlsxRowsToXml(rest, stringIndex, rowIdx + 1)}"
+    w :: rest => "<col min=\"${intToStr(col)}\" max=\"${intToStr(col)}\" width=\"${intToStr(w)}\" customWidth=\"1\"/>${xlsxColTags(rest, col + 1)}"
   }
 
-pure func xlsxCellsToXml(cells: [string], stringIndex: Map[string, int], rowIdx: int, colIdx: int) -> string =
+pure func xlsxRowsToXml(rows: [[string]], links: [[string]], ctx: XlsxCellCtx, rowIdx: int) -> string =
+  match rows {
+    [] => "",
+    row :: rest => {
+      let linkRow = match links { l :: _ => l, [] => [] };
+      let linksRest = match links { _ :: ls => ls, [] => [] };
+      "<row r=\"${intToStr(rowIdx)}\">${xlsxCellsToXml(row, linkRow, ctx.kinds, ctx, rowIdx, 1)}</row>${xlsxRowsToXml(rest, linksRest, ctx, rowIdx + 1)}"
+    }
+  }
+
+pure func xlsxCellsToXml(cells: [string], links: [string], kinds: [string], ctx: XlsxCellCtx, rowIdx: int, colIdx: int) -> string =
   match cells {
     [] => "",
-    cell :: rest =>
-      let colLetter = xlsxColLetter(colIdx) in
-      let cellRef = "${colLetter}${intToStr(rowIdx)}" in
-      let sIdx = getOrElse(mapLookup(stringIndex, cell), 0) in
-      "<c r=\"${cellRef}\" t=\"s\"><v>${intToStr(sIdx)}</v></c>${xlsxCellsToXml(rest, stringIndex, rowIdx, colIdx + 1)}"
+    cell :: rest => {
+      let cellRef = "${xlsxColLetter(colIdx)}${intToStr(rowIdx)}";
+      let carried = match links { l :: _ => l, [] => "" };
+      let isHeader = ctx.header && rowIdx == 1;
+      let target = if isHeader then "" else sheetLinkTarget(carried, cell);
+      let kind = match kinds { k :: _ => k, [] => "s" };
+      let linksRest = match links { _ :: ls => ls, [] => [] };
+      let kindsRest = match kinds { _ :: ks => ks, [] => [] };
+      "${xlsxCellXml(cell, cellRef, kind, isHeader, length(target) > 0, ctx.stringIndex)}${xlsxCellsToXml(rest, linksRest, kindsRest, ctx, rowIdx, colIdx + 1)}"
+    }
   }
+
+-- One cell. A header cell is bold text. In a number or date column a cell
+-- that is one is written as one; anything else is a shared string, in the
+-- link style when it is a hyperlink.
+pure func xlsxCellXml(cell: string, cellRef: string, kind: string, isHeader: bool, isLink: bool,
+                      stringIndex: Map[string, int]) -> string = {
+  let sIdx = intToStr(getOrElse(mapLookup(stringIndex, cell), 0));
+  if isHeader then "<c r=\"${cellRef}\" s=\"${intToStr(xlsxHeaderXf())}\" t=\"s\"><v>${sIdx}</v></c>"
+  else if kind == "n" && sheetIsNumber(cell)
+  then "<c r=\"${cellRef}\"><v>${cell}</v></c>"
+  else if kind == "d" && sheetDateSerial(cell) > 0
+  then "<c r=\"${cellRef}\" s=\"${intToStr(xlsxDateXf())}\"><v>${intToStr(sheetDateSerial(cell))}</v></c>"
+  else if isLink then "<c r=\"${cellRef}\" s=\"${intToStr(xlsxLinkXf())}\" t=\"s\"><v>${sIdx}</v></c>"
+  else "<c r=\"${cellRef}\" t=\"s\"><v>${sIdx}</v></c>"
+}
+
+-- cellXfs indexes (xlsxMinimalStyles): 1 yyyy-mm-dd date, 2 bold header,
+-- 3 hyperlink (blue, underlined)
+pure func xlsxDateXf() -> int = 1
+pure func xlsxHeaderXf() -> int = 2
+pure func xlsxLinkXf() -> int = 3
+
+-- === Hyperlinks (ECMA-376 §18.3.1.47) =====================================
+--
+-- A link cell is listed in the sheet's <hyperlinks> by cell reference, and
+-- its target is an external relationship of the sheet, rIdLinkN in order.
+
+type XlsxCellLink = { ref: string, target: string }
+
+-- Every hyperlink of a sheet, row by row (header cells are never links)
+pure func xlsxSheetLinks(s: XlsxSheet) -> [XlsxCellLink] =
+  xlsxRowLinks(s.rows, s.links, s.header, 1)
+
+pure func xlsxRowLinks(rows: [[string]], links: [[string]], header: bool, rowIdx: int) -> [XlsxCellLink] =
+  match rows {
+    [] => [],
+    row :: rest => {
+      let linkRow = match links { l :: _ => l, [] => [] };
+      let linksRest = match links { _ :: ls => ls, [] => [] };
+      let here = if header && rowIdx == 1 then [] else xlsxCellLinks(row, linkRow, rowIdx, 1);
+      concat(here, xlsxRowLinks(rest, linksRest, header, rowIdx + 1))
+    }
+  }
+
+pure func xlsxCellLinks(cells: [string], links: [string], rowIdx: int, colIdx: int) -> [XlsxCellLink] =
+  match cells {
+    [] => [],
+    cell :: rest => {
+      let target = sheetLinkTarget(match links { l :: _ => l, [] => "" }, cell);
+      let linksRest = match links { _ :: ls => ls, [] => [] };
+      let more = xlsxCellLinks(rest, linksRest, rowIdx, colIdx + 1);
+      if length(target) > 0 then {ref: "${xlsxColLetter(colIdx)}${intToStr(rowIdx)}", target: target} :: more else more
+    }
+  }
+
+pure func xlsxHyperlinkTags(links: [XlsxCellLink], n: int) -> string =
+  match links {
+    [] => "",
+    l :: rest => "<hyperlink ref=\"${l.ref}\" r:id=\"rIdLink${intToStr(n)}\"/>${xlsxHyperlinkTags(rest, n + 1)}"
+  }
+
+pure func xlsxHyperlinkRels(links: [XlsxCellLink], n: int) -> string =
+  match links {
+    [] => "",
+    l :: rest => "<Relationship Id=\"rIdLink${intToStr(n)}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"${xmlEscape(l.target)}\" TargetMode=\"External\"/>${xlsxHyperlinkRels(rest, n + 1)}"
+  }
+
+-- One rels part per sheet that needs one: its drawing (rId1), its comment
+-- parts, and its hyperlink targets. Pictures, comments and links all hang off
+-- the same part, so it is written once here.
+pure func xlsxSheetRelsParts(sheets: [XlsxSheet], k: int) -> [{name: string, content: string}] =
+  match sheets {
+    [] => [],
+    s :: rest => {
+      let links = xlsxSheetLinks(s);
+      let more = xlsxSheetRelsParts(rest, k + 1);
+      if listLength(s.pics) == 0 && listLength(s.comments) == 0 && listLength(links) == 0 then more
+      else {name: "xl/worksheets/_rels/sheet${intToStr(k)}.xml.rels", content: xlsxSheetRelsXml(s, links, k)} :: more
+    }
+  }
+
+pure func xlsxSheetRelsXml(s: XlsxSheet, links: [XlsxCellLink], k: int) -> string = {
+  let drawing = if listLength(s.pics) > 0
+    then "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing${intToStr(k)}.xml\"/>" else "";
+  let comments = if listLength(s.comments) > 0
+    then "<Relationship Id=\"rIdComments\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"../comments${intToStr(k)}.xml\"/><Relationship Id=\"rIdCommentsVml\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing\" Target=\"../drawings/commentsDrawing${intToStr(k)}.vml\"/>" else "";
+  "${xmlDecl()}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${drawing}${comments}${xlsxHyperlinkRels(links, 1)}</Relationships>"
+}
 
 -- Convert column number to letter (1=A, 2=B, ... 26=Z, 27=AA)
 pure func xlsxColLetter(col: int) -> string =
@@ -557,7 +808,7 @@ pure func xlsxCommentOverrides(sheets: [XlsxSheet], k: int) -> string =
   }
 
 -- One comment part per sheet that has comments, numbered by the sheet, plus
--- its VML drawing and the sheet's rels.
+-- its VML drawing (the sheet's rels are xlsxSheetRelsParts).
 pure func xlsxCommentEntries(sheets: [XlsxSheet], idx: int) -> [{name: string, content: string}] =
   match sheets {
     [] => [],
@@ -566,8 +817,7 @@ pure func xlsxCommentEntries(sheets: [XlsxSheet], idx: int) -> [{name: string, c
       then xlsxCommentEntries(rest, idx + 1)
       else xlsxAppendList(
         [{name: "xl/comments${intToStr(idx)}.xml", content: xlsxCommentsXml(xlsxOnePerCell(s.comments, []))},
-         {name: "xl/drawings/commentsDrawing${intToStr(idx)}.vml", content: xlsxCommentsVml(xlsxOnePerCell(s.comments, []))},
-         {name: "xl/worksheets/_rels/sheet${intToStr(idx)}.xml.rels", content: xlsxSheetCommentRels(s, idx)}],
+         {name: "xl/drawings/commentsDrawing${intToStr(idx)}.vml", content: xlsxCommentsVml(xlsxOnePerCell(s.comments, []))}],
         xlsxCommentEntries(rest, idx + 1))
   }
 
@@ -585,11 +835,6 @@ pure func xlsxOnePerCell(comments: [XlsxCellComment], acc: [XlsxCellComment]) ->
         else a, acc))
       else xlsxOnePerCell(rest, concat(acc, [c]))
   }
-
--- A sheet that carries both pictures and comments needs the drawing
--- relationship too — the worksheet points at the drawing by r:id="rId1".
-pure func xlsxSheetCommentRels(s: XlsxSheet, k: int) -> string =
-  "${xmlDecl()}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${if listLength(s.pics) > 0 then "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing${intToStr(k)}.xml\"/>" else ""}<Relationship Id=\"rIdComments\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"../comments${intToStr(k)}.xml\"/><Relationship Id=\"rIdCommentsVml\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing\" Target=\"../drawings/commentsDrawing${intToStr(k)}.vml\"/></Relationships>"
 
 -- The comment part: authors in document order (duplicates share one entry),
 -- then every comment with its author's index.
@@ -694,7 +939,7 @@ pure func xlsxSheetRelsEntries(count: int, idx: int) -> string =
   if idx > count then ""
   else "<Relationship Id=\"rId${intToStr(idx)}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet${intToStr(idx)}.xml\"/>${xlsxSheetRelsEntries(count, idx + 1)}"
 
--- Parts for each sheet that carries pictures: the sheet's rels, its drawing and
+-- Parts for each sheet that carries pictures: its drawing and
 -- the drawing's rels. Sheet k uses drawing k and media names imageK_J.
 pure func xlsxPicEntries(sheets: [XlsxSheet], idx: int) -> [{name: string, content: string}] =
   match sheets {
@@ -706,13 +951,9 @@ pure func xlsxPicEntries(sheets: [XlsxSheet], idx: int) -> [{name: string, conte
   }
 
 pure func xlsxSheetPicParts(s: XlsxSheet, k: int) -> [{name: string, content: string}] = [
-  {name: "xl/worksheets/_rels/sheet${intToStr(k)}.xml.rels", content: xlsxSheetDrawingRels(k)},
   {name: "xl/drawings/drawing${intToStr(k)}.xml", content: xlsxDrawingXml(s.pics, listLength(s.rows) + 1)},
   {name: "xl/drawings/_rels/drawing${intToStr(k)}.xml.rels", content: xlsxDrawingRels(s.pics, k)}
 ]
-
-pure func xlsxSheetDrawingRels(k: int) -> string =
-  "${xmlDecl()}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing${intToStr(k)}.xml\"/></Relationships>"
 
 pure func xlsxDrawingRels(pics: [XlsxPic], k: int) -> string =
   "${xmlDecl()}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${xlsxDrawingRelEntries(pics, k, 1)}</Relationships>"
@@ -750,15 +991,15 @@ pure func xlsxPicMedia(pics: [XlsxPic], k: int, j: int) -> [{name: string, data:
     p :: rest => {name: "xl/media/image${intToStr(k)}_${intToStr(j)}.${p.ext}", data: p.data} :: xlsxPicMedia(rest, k, j + 1)
   }
 
--- Minimal styles
+-- Minimal styles: xf 0 default, 1 yyyy-mm-dd date, 2 bold header, 3 hyperlink
 pure func xlsxMinimalStyles() -> string =
-  "${xmlDecl()}<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"
+  "${xmlDecl()}<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"yyyy-mm-dd\"/></numFmts><fonts count=\"3\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font><font><u/><sz val=\"11\"/><color rgb=\"FF0563C1\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"4\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/><xf numFmtId=\"0\" fontId=\"2\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"
 
 -- The drawing of a picture-free sheet is never built, so these need no pictures.
 export pure func testXlsxSheetXmlNoPics() -> bool
   tests [((), true)]
 {
-  let xml = xlsxSheetXml([["a"]], emptyMap(), false, false);
+  let xml = xlsxSheetXml({name: "S", rows: [["a"]], links: [[""]], header: false, pics: [], comments: []}, emptyMap());
   contains(xml, "drawing") == false && contains(xml, "xmlns:r") == false
 }
 
@@ -779,7 +1020,7 @@ export pure func testXlsxPicDefaults() -> bool
   tests [((), true)]
 {
   let pics = [{data: "", mime: "image/jpeg", ext: "jpeg", descr: "", cx: 1, cy: 1}];
-  let sheets = [{name: "Content", rows: [], pics: pics, comments: []}];
+  let sheets = [{name: "Content", rows: [], links: [], header: false, pics: pics, comments: []}];
   let defaults = xlsxPicDefaults(sheets, ["png", "jpeg"]);
   contains(defaults, "Extension=\"jpeg\" ContentType=\"image/jpeg\"") && contains(defaults, "png") == false
 }

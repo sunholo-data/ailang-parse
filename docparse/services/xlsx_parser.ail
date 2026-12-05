@@ -5,7 +5,7 @@ import std/zip (scanFold, scanFoldStep)
 import std/iter (FoldStep, Continue, Stop)
 import std/option (Some, None, flatMap as optFlatMap, map as optMap, getOrElse)
 import std/result (Ok, Err)
-import std/string (contains, length, trim, stringToInt, join, startsWith, endsWith, substring, intToStr, split, find, charAt, charCode)
+import std/string (contains, length, trim, stringToInt, join, startsWith, endsWith, substring, intToStr, split, find, charAt, charCode, toLower)
 import std/list (map, flatMap, filter, nth, length as listLength, concat, take, reverse, foldl, foldlE, mapE, flatMapE, any, dedup, sortBy)
 import std/map (empty as emptyMap, insert as mapInsert, lookup as mapLookup, size as mapSize, fromList as mapFromList, values as mapValues)
 import docparse/types/document (mkHeading, mkText, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, spanCell, mergedCell, mkTable, mkAnchoredComment, mkUnanchoredComment, mkSection, mkNamedSection, withCellColours)
@@ -1053,7 +1053,7 @@ pure func parseXlsxCells(cells: [XmlNode], sharedStrings: Map[int, string], styl
 pure func parseXlsxStyledCell(c: XmlNode, sharedStrings: Map[int, string], styles: Map[int, XlsxXfColour]) -> TableCell {
   let base = parseXlsxCell(c, sharedStrings);
   match xlsxCellXf(c, styles) {
-    Some(x) => withCellColours(base, x.fill, x.color),
+    Some(x) => withCellColours(xlsxDatedCell(base, c, x), x.fill, x.color),
     None => base
   }
 }
@@ -1196,8 +1196,11 @@ pure func getXlsxMetaField(root: XmlNode, tagName: string) -> string =
 -- resolved. Direct formatting only — row/column default styles and table
 -- styles are not applied (design doc, Phase 4).
 
--- fill/color are "#rrggbb" or ""; flag is "" | "pattern" | "gradient" | "theme-missing"
-type XlsxXfColour = { fill: string, color: string, flag: string }
+-- fill/color are "#rrggbb" or ""; flag is "" | "pattern" | "gradient" | "theme-missing".
+-- date is "" | "date" | "datetime": the xf's number format shows a date
+-- (xlsxNumFmtDateKind), and base1904 is the workbook's date system. Both are
+-- carried here because this map is already the one per-cell style lookup.
+type XlsxXfColour = { fill: string, color: string, flag: string, date: string, base1904: bool }
 
 type XlsxColourCtx = { theme: Map[string, string], palette: [string] }
 
@@ -1213,7 +1216,9 @@ func loadXlsxStyles(filepath: string) -> Map[int, XlsxXfColour] ! {FS} {
       -- black) is the workbook's default text colour, not something an author
       -- applied: reporting it would colour every styled cell #000000.
       let defaultColour = getOrElse(mapLookup(fonts, 0), xlsxNoColour()).color;
-      xlsxXfMap(xlsxSectionChildren(root, "cellXfs", "xf"), fills, fonts, defaultColour, 0, emptyMap())
+      let dates = { fmts: mapFromList(map(xlsxNumFmtPair, xlsxSectionChildren(root, "numFmts", "numFmt"))),
+                    base1904: xlsxDate1904(readZipEntry(filepath, "xl/workbook.xml")) };
+      xlsxXfMap(xlsxSectionChildren(root, "cellXfs", "xf"), fills, fonts, defaultColour, dates, 0, emptyMap())
     },
     Err(_) => emptyMap()
   }
@@ -1232,10 +1237,11 @@ pure func xlsxIndexedList(xs: [XlsxXfColour], i: int) -> [(int, XlsxXfColour)] =
     x :: rest => (i, x) :: xlsxIndexedList(rest, i + 1)
   }
 
--- Keep only xfs that carry a colour or a flag: most xfs in a real workbook
--- exist for number formats and borders, and an absent key is the same answer.
+-- Keep only xfs that carry a colour, a flag or a date format: most xfs in a
+-- real workbook exist for other number formats and borders, and an absent key
+-- is the same answer.
 func xlsxXfMap(xfs: [XmlNode], fills: Map[int, XlsxXfColour], fonts: Map[int, XlsxXfColour],
-               defaultColour: string, i: int, acc: Map[int, XlsxXfColour]) -> Map[int, XlsxXfColour] =
+               defaultColour: string, dates: XlsxDateCtx, i: int, acc: Map[int, XlsxXfColour]) -> Map[int, XlsxXfColour] =
   match xfs {
     [] => acc,
     xf :: rest => {
@@ -1247,14 +1253,179 @@ func xlsxXfMap(xfs: [XmlNode], fills: Map[int, XlsxXfColour], fonts: Map[int, Xl
       let fontFlag = if fontId == 0 then "" else font.flag;
       let flag = if length(fill.flag) > 0 then fill.flag else fontFlag;
       let color = if font.color == defaultColour then "" else font.color;
-      let entry = { fill: fill.fill, color: color, flag: flag };
-      let acc2 = if length(entry.fill) > 0 || length(entry.color) > 0 || length(entry.flag) > 0
+      let date = xlsxNumFmtDateKind(xlsxAttrInt(xf, "numFmtId", 0), dates.fmts);
+      let entry = { fill: fill.fill, color: color, flag: flag, date: date, base1904: dates.base1904 };
+      let acc2 = if length(entry.fill) > 0 || length(entry.color) > 0 || length(entry.flag) > 0 || length(date) > 0
                  then mapInsert(acc, i, entry) else acc;
-      xlsxXfMap(rest, fills, fonts, defaultColour, i + 1, acc2)
+      xlsxXfMap(rest, fills, fonts, defaultColour, dates, i + 1, acc2)
     }
   }
 
-pure func xlsxNoColour() -> XlsxXfColour = { fill: "", color: "", flag: "" }
+-- === Dates (ECMA-376 §18.8.30 numFmt, §18.17.4 date systems) ===============
+--
+-- A date is a number cell whose style's number format shows a date; the
+-- number is a serial day count. Excel shows it formatted, so it is reported
+-- as ISO text ("2026-12-04", "2026-12-04 09:30") rather than the serial.
+-- Pure time formats (h:mm) are left as numbers: there is no date to give.
+
+type XlsxDateCtx = { fmts: Map[int, string], base1904: bool }
+
+pure func xlsxNumFmtPair(n: XmlNode) -> (int, string) =
+  (xlsxAttrInt(n, "numFmtId", 0 - 1), getOrElse(getAttr(n, "formatCode"), ""))
+
+-- <workbookPr date1904="1"/>: serial 0 is 1904-01-01 (old Mac workbooks)
+pure func xlsxDate1904(workbookXml: string) -> bool =
+  if length(workbookXml) == 0 then false
+  else match parseLenient(workbookXml) {
+    Ok(root) => match findFirst(root, "workbookPr") {
+      Some(pr) => {
+        let v = getOrElse(getAttr(pr, "date1904"), "0");
+        v == "1" || v == "true"
+      },
+      None => false
+    },
+    Err(_) => false
+  }
+
+-- A custom numFmt overrides the built-in id. Built-ins 14-17 are dates and
+-- 22 a date with time (§18.8.30); every other built-in is not a date.
+pure func xlsxNumFmtDateKind(id: int, fmts: Map[int, string]) -> string =
+  match mapLookup(fmts, id) {
+    Some(code) => xlsxFormatCodeKind(code),
+    None => if id >= 14 && id <= 17 then "date" else if id == 22 then "datetime" else ""
+  }
+
+-- "date" when the code shows a year or day, "datetime" when it also shows
+-- hours or seconds, "" otherwise. Literal text ("…", \x), padding (_x),
+-- fill (*x) and [bracketed] colours, locales and elapsed times are skipped,
+-- and only the first (positive) section counts.
+pure func xlsxFormatCodeKind(code: string) -> string
+  tests [
+    ("yyyy-mm-dd", "date"), ("d/m/yyyy", "date"), ("mmm-yy", "date"), ("[$-409]dddd, mmmm d, yyyy", "date"),
+    ("yyyy-mm-dd hh:mm", "datetime"), ("m/d/yy h:mm;@", "datetime"),
+    ("h:mm:ss", ""), ("[h]:mm", ""), ("0.00", ""), ("#,##0 \"days\"", ""), ("General", ""),
+    ("[Red]0.0", ""), ("_(* #,##0_)", "")
+  ]
+{
+  let letters = toLower(xlsxFormatLetters(code, 0, ""));
+  let hasDate = contains(letters, "y") || contains(letters, "d");
+  let hasTime = contains(letters, "h") || contains(letters, "s");
+  if hasDate && hasTime then "datetime" else if hasDate then "date" else ""
+}
+
+-- The format code's own characters up to the first section separator, with
+-- literal and bracketed parts removed.
+pure func xlsxFormatLetters(code: string, idx: int, acc: string) -> string =
+  if idx >= length(code) then acc
+  else {
+    let c = substring(code, idx, idx + 1);
+    if c == ";" then acc
+    else if c == "\"" then xlsxFormatLetters(code, xlsxSkipPast(code, idx + 1, "\""), acc)
+    else if c == "[" then xlsxFormatLetters(code, xlsxSkipPast(code, idx + 1, "]"), acc)
+    else if c == "\\" || c == "_" || c == "*" then xlsxFormatLetters(code, idx + 2, acc)
+    else xlsxFormatLetters(code, idx + 1, "${acc}${c}")
+  }
+
+-- Index just past the next `close` at or after idx (end of string if none)
+pure func xlsxSkipPast(s: string, idx: int, close: string) -> int =
+  if idx >= length(s) then length(s)
+  else if substring(s, idx, idx + 1) == close then idx + 1
+  else xlsxSkipPast(s, idx + 1, close)
+
+-- A number cell under a date style reads as its date. Anything else, and any
+-- value that is not a plain non-negative decimal, is returned as it was.
+pure func xlsxDatedCell(base: TableCell, c: XmlNode, x: XlsxXfColour) -> TableCell =
+  if length(x.date) == 0 || getCellType(c) != "n" || length(base.text) == 0 then base
+  else { base | text: xlsxSerialText(base.text, x.date, x.base1904) }
+
+-- "serial|kind|1904?" -> xlsxSerialText, for the inline tests
+pure func xlsxSerialView(spec: string) -> string
+  tests [
+    ("46360|date|1900", "2026-12-04"),
+    ("61|date|1900", "1900-03-01"),
+    ("1|date|1900", "1900-01-01"),
+    ("36585|date|1900", "2000-02-29"),
+    ("46360.75|datetime|1900", "2026-12-04 18:00"),
+    ("46360.75|date|1900", "2026-12-04"),
+    ("46360.0000116|datetime|1900", "2026-12-04 00:00:01"),
+    ("46360.99999999|datetime|1900", "2026-12-05 00:00"),
+    ("0|date|1904", "1904-01-01"),
+    ("44898|date|1904", "2026-12-04"),
+    ("0|date|1900", "0"),
+    ("-5|date|1900", "-5"),
+    ("4.6E4|date|1900", "4.6E4"),
+    ("3000000|date|1900", "3000000"),
+    ("abc|date|1900", "abc")
+  ]
+{
+  match split(spec, "|") {
+    [v, kind, sys] => xlsxSerialText(v, kind, sys == "1904"),
+    _ => ""
+  }
+}
+
+pure func xlsxSerialText(v: string, kind: string, base1904: bool) -> string {
+  let dot = find(v, ".");
+  let whole = if dot < 0 then v else substring(v, 0, dot);
+  let frac = if dot < 0 then "" else substring(v, dot + 1, length(v));
+  if length(whole) == 0 || length(whole) > 7 || xlsxDigitsOnly(whole, 0) == false
+     || (dot >= 0 && xlsxDigitsOnly(frac, 0) == false) then v
+  else {
+    let serial = getOrElse(stringToInt(whole), 0);
+    let secs0 = (xlsxFracNanos(frac) * 86400 + 500000000) / 1000000000;
+    let day = if secs0 >= 86400 then serial + 1 else serial;
+    let secs = if secs0 >= 86400 then 0 else secs0;
+    -- 1900 system: serial 0 is Excel's "1900-01-00" and 60 its fictitious
+    -- 1900-02-29; serials up to 60 count from 1899-12-31, later ones from
+    -- 1899-12-30. 2958465 is 9999-12-31, the last date Excel shows.
+    if (base1904 == false && (day < 1 || day == 60)) || day > 2958465 then v
+    else {
+      let unixDay = if base1904 then day - 24107 else if day >= 61 then day - 25569 else day - 25568;
+      let date = xlsxCivilFromDays(unixDay);
+      if kind == "datetime" then "${date} ${xlsxClock(secs)}" else date
+    }
+  }
+}
+
+pure func xlsxDigitsOnly(s: string, idx: int) -> bool =
+  if idx >= length(s) then true
+  else {
+    let c = substring(s, idx, idx + 1);
+    c >= "0" && c <= "9" && xlsxDigitsOnly(s, idx + 1)
+  }
+
+-- The first nine fraction digits as billionths of a day
+pure func xlsxFracNanos(frac: string) -> int {
+  let nine = if length(frac) > 9 then substring(frac, 0, 9) else frac;
+  getOrElse(stringToInt("${nine}${substring("000000000", 0, 9 - length(nine))}"), 0)
+}
+
+-- "hh:mm", or "hh:mm:ss" when the seconds are not zero
+pure func xlsxClock(secs: int) -> string {
+  let ss = secs % 60;
+  let hm = "${xlsxPad2(secs / 3600)}:${xlsxPad2((secs % 3600) / 60)}";
+  if ss == 0 then hm else "${hm}:${xlsxPad2(ss)}"
+}
+
+pure func xlsxPad2(n: int) -> string = if n < 10 then "0${intToStr(n)}" else intToStr(n)
+
+-- "YYYY-MM-DD" for a count of days since 1970-01-01 (H. Hinnant's
+-- civil_from_days), for dates from year 1 on.
+pure func xlsxCivilFromDays(days: int) -> string {
+  let z = days + 719468;
+  let era = z / 146097;
+  let doe = z - era * 146097;
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let d = doy - (153 * mp + 2) / 5 + 1;
+  let m = if mp < 10 then mp + 3 else mp - 9;
+  let y = if m <= 2 then yoe + era * 400 + 1 else yoe + era * 400;
+  let yy = intToStr(y);
+  "${substring("000", 0, 4 - length(yy))}${yy}-${xlsxPad2(m)}-${xlsxPad2(d)}"
+}
+
+pure func xlsxNoColour() -> XlsxXfColour = { fill: "", color: "", flag: "", date: "", base1904: false }
 
 pure func xlsxAttrInt(n: XmlNode, name: string, dflt: int) -> int =
   match getAttr(n, name) {
@@ -1267,7 +1438,7 @@ pure func xlsxAttrInt(n: XmlNode, name: string, dflt: int) -> int =
 -- the reserved fill 1 and carries no colour of its own.
 pure func xlsxFillColour(fill: XmlNode, ctx: XlsxColourCtx) -> XlsxXfColour =
   match findFirst(fill, "gradientFill") {
-    Some(_) => { fill: "", color: "", flag: "gradient" },
+    Some(_) => { fill: "", color: "", flag: "gradient", date: "", base1904: false },
     None => match findFirst(fill, "patternFill") {
       None => xlsxNoColour(),
       Some(pf) => {
@@ -1280,7 +1451,7 @@ pure func xlsxFillColour(fill: XmlNode, ctx: XlsxColourCtx) -> XlsxXfColour =
           };
           let flag = if fg.themeMissing then "theme-missing"
                      else if ptype == "solid" then "" else "pattern";
-          { fill: fg.hex, color: "", flag: flag }
+          { fill: fg.hex, color: "", flag: flag, date: "", base1904: false }
         }
       }
     }
@@ -1291,7 +1462,7 @@ pure func xlsxFontColour(font: XmlNode, ctx: XlsxColourCtx) -> XlsxXfColour =
   match filter(\n. getTag(n) == "color", getChildren(font)) {
     c :: _ => {
       let r = xlsxResolveColour(c, ctx);
-      { fill: "", color: r.hex, flag: if r.themeMissing then "theme-missing" else "" }
+      { fill: "", color: r.hex, flag: if r.themeMissing then "theme-missing" else "", date: "", base1904: false }
     },
     [] => xlsxNoColour()
   }
