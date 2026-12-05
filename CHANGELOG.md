@@ -11,6 +11,10 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+## [v0.64.0](https://github.com/sunholo-data/ailang-parse/compare/v0.63.0...v0.64.0) — 2026-12-05
+
+**Requires AILANG >= 0.61.0** (unchanged). Spreadsheet export people can work in: XLSX and ODS sheets are named from headings, number and date columns are typed, the header row is bold (frozen in XLSX), columns are sized and links are clickable. XLSX dates parse as dates instead of serial numbers. New exported module `docparse/services/sheet_values`.
+
 ### Added: spreadsheet export people can sort, filter and click (XLSX and ODS)
 
 Markdown (or any document) converted to `.xlsx` or `.ods` was usable to read
