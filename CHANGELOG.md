@@ -11,6 +11,51 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+## [v0.64.0](https://github.com/sunholo-data/ailang-parse/compare/v0.63.0...v0.64.0) — 2026-12-05
+
+**Requires AILANG >= 0.61.0** (unchanged). Spreadsheet export people can work in: XLSX and ODS sheets are named from headings, number and date columns are typed, the header row is bold (frozen in XLSX), columns are sized and links are clickable. XLSX dates parse as dates instead of serial numbers. New exported module `docparse/services/sheet_values`.
+
+### Added: spreadsheet export people can sort, filter and click (XLSX and ODS)
+
+Markdown (or any document) converted to `.xlsx` or `.ods` was usable to read
+but not as a spreadsheet: tabs were `Content`, `Sheet1`, `Sheet2`, every cell
+was text, so sorting and formulas failed after import into Excel or Google
+Sheets, and links were lost. Both exports now follow one set of rules
+(`docparse/services/sheet_values.ail`):
+
+- **Sheet names from headings.** A heading directly above a table names that
+  table's sheet and is not repeated in the `Content` sheet, so a document made
+  only of headed tables has no `Content` sheet. Names are made legal: `[ ] : *
+  ? / \` removed, cut to 31 characters, no leading or trailing apostrophe, and
+  unique ignoring case (`Data`, `Data (2)`; Excel's reserved `History` becomes
+  `History (2)`). Parsed sheet names get the same treatment, and ODS export now
+  keeps them (it used to rename every sheet `SheetN`).
+- **Typed cells.** A column whose cells are all numbers is written as numbers,
+  all ISO dates (`YYYY-MM-DD`) as dates shown `yyyy-mm-dd`; the header row is
+  left out of the decision. A single cell that is neither keeps the whole
+  column as text. Numbers with a leading zero (`007`, zip codes), thousands
+  separators, exponents or more than 15 digits stay text, so ids are never
+  rounded or stripped.
+- **Header row** of a table is bold, and in XLSX frozen so it stays in view.
+- **Column widths** from content: longest line plus margin, 8 to 60 characters.
+- **Hyperlinks.** A cell that is an `http(s)://` or `mailto:` address, or that
+  carries a link (Markdown `[text](url)`, a parsed hyperlink), becomes a
+  clickable link showing its text. Relative links stay plain text. Markdown
+  table cells show their text, not the raw `[text](url)` syntax.
+- XLSX: a sheet with both pictures and cell comments was given two
+  `sheetN.xml.rels` parts; the sheet's relationships are now one part.
+
+### Fixed: XLSX dates parse as dates, not serial numbers; ODS links are kept
+
+- A number cell whose style shows a date (built-in formats 14–17 and 22, or a
+  custom format with a year or day) now reads as `2026-03-15`, or
+  `2026-03-15 09:30` when the format shows a time, instead of the serial
+  `46096`. The 1904 date system (`date1904`, old Mac workbooks) is honoured.
+  Time-only, percent and currency formats are unchanged (still raw values).
+- With the export change above, `.md → .xlsx → .md` round-trips dates.
+- ODS: a cell holding a link (`<text:a xlink:href>`) now carries it, as XLSX
+  hyperlink cells already did, so `.ods` links round-trip too.
+
 ### Fixed: DOCX table columns no longer break words mid-word
 
 - Table column widths were allocated by content weight with a floor of 8

@@ -89,6 +89,7 @@
     { name: 'docparse/services/browser_pptx', path: 'docparse/services/browser_pptx.ail', formats: ['pptx'],
       binds: ['parsePptxSlide', 'orderPptxSlides', 'pptxNotesPartFor', 'parsePptxNotes'] },
     { name: 'docparse/services/xlsx_refs', path: 'docparse/services/xlsx_refs.ail', formats: ['xlsx'] },
+    { name: 'docparse/services/xlsx_dates', path: 'docparse/services/xlsx_dates.ail', formats: ['xlsx'] },
     { name: 'docparse/services/xlsx_hyperlinks', path: 'docparse/services/xlsx_hyperlinks.ail', formats: ['xlsx'] },
     { name: 'docparse/services/xlsx_parser', path: 'docparse/services/xlsx_parser.ail', formats: ['xlsx'] },
     { name: 'docparse/services/browser_xlsx', path: 'docparse/services/browser_xlsx.ail', formats: ['xlsx'],

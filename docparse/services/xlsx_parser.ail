@@ -5,11 +5,12 @@ import std/zip (scanFold, scanFoldStep)
 import std/iter (FoldStep, Continue, Stop)
 import std/option (Some, None, flatMap as optFlatMap, map as optMap, getOrElse)
 import std/result (Ok, Err)
-import std/string (contains, length, trim, stringToInt, join, startsWith, endsWith, substring, intToStr, split, find, charAt, charCode)
+import std/string (contains, length, trim, stringToInt, join, startsWith, endsWith, substring, intToStr, split, find, charAt, charCode, toLower)
 import std/list (map, flatMap, filter, nth, length as listLength, concat, take, reverse, foldl, foldlE, mapE, flatMapE, any, dedup, sortBy)
 import std/map (empty as emptyMap, insert as mapInsert, lookup as mapLookup, size as mapSize, fromList as mapFromList, values as mapValues)
 import docparse/types/document (mkHeading, mkText, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, spanCell, mergedCell, mkTable, mkAnchoredComment, mkUnanchoredComment, mkSection, mkNamedSection, withCellColours)
 import docparse/services/xlsx_refs (XlsxMerge, xlsxCellRefCol, xlsxCellRefRow, xlsxRowRefCol, xlsxParseMergeRef)
+import docparse/services/xlsx_dates (xlsxDate1904, xlsxNumFmtDateKind, xlsxSerialText)
 import docparse/services/xlsx_hyperlinks (XlsxLink, XlsxLinks, xlsxEmptyLinks, xlsxHyperlinkRels, xlsxFoldLink, xlsxApplyLinks)
 import docparse/services/colour (normaliseHex, applyTint, parseTint, indexedColour, themeSlotName)
 import docparse/services/zip_extract (readCoreProperties, findSheetEntries, readZipEntry, findXlsxCommentEntries, findXlsxThreadedEntries, findXlsxPersonEntries)
@@ -1053,7 +1054,7 @@ pure func parseXlsxCells(cells: [XmlNode], sharedStrings: Map[int, string], styl
 pure func parseXlsxStyledCell(c: XmlNode, sharedStrings: Map[int, string], styles: Map[int, XlsxXfColour]) -> TableCell {
   let base = parseXlsxCell(c, sharedStrings);
   match xlsxCellXf(c, styles) {
-    Some(x) => withCellColours(base, x.fill, x.color),
+    Some(x) => withCellColours(xlsxDatedCell(base, c, x), x.fill, x.color),
     None => base
   }
 }
@@ -1196,8 +1197,11 @@ pure func getXlsxMetaField(root: XmlNode, tagName: string) -> string =
 -- resolved. Direct formatting only — row/column default styles and table
 -- styles are not applied (design doc, Phase 4).
 
--- fill/color are "#rrggbb" or ""; flag is "" | "pattern" | "gradient" | "theme-missing"
-type XlsxXfColour = { fill: string, color: string, flag: string }
+-- fill/color are "#rrggbb" or ""; flag is "" | "pattern" | "gradient" | "theme-missing".
+-- date is "" | "date" | "datetime": the xf's number format shows a date
+-- (xlsxNumFmtDateKind), and base1904 is the workbook's date system. Both are
+-- carried here because this map is already the one per-cell style lookup.
+type XlsxXfColour = { fill: string, color: string, flag: string, date: string, base1904: bool }
 
 type XlsxColourCtx = { theme: Map[string, string], palette: [string] }
 
@@ -1213,7 +1217,9 @@ func loadXlsxStyles(filepath: string) -> Map[int, XlsxXfColour] ! {FS} {
       -- black) is the workbook's default text colour, not something an author
       -- applied: reporting it would colour every styled cell #000000.
       let defaultColour = getOrElse(mapLookup(fonts, 0), xlsxNoColour()).color;
-      xlsxXfMap(xlsxSectionChildren(root, "cellXfs", "xf"), fills, fonts, defaultColour, 0, emptyMap())
+      let dates = { fmts: mapFromList(map(xlsxNumFmtPair, xlsxSectionChildren(root, "numFmts", "numFmt"))),
+                    base1904: xlsxDate1904(readZipEntry(filepath, "xl/workbook.xml")) };
+      xlsxXfMap(xlsxSectionChildren(root, "cellXfs", "xf"), fills, fonts, defaultColour, dates, 0, emptyMap())
     },
     Err(_) => emptyMap()
   }
@@ -1232,10 +1238,11 @@ pure func xlsxIndexedList(xs: [XlsxXfColour], i: int) -> [(int, XlsxXfColour)] =
     x :: rest => (i, x) :: xlsxIndexedList(rest, i + 1)
   }
 
--- Keep only xfs that carry a colour or a flag: most xfs in a real workbook
--- exist for number formats and borders, and an absent key is the same answer.
+-- Keep only xfs that carry a colour, a flag or a date format: most xfs in a
+-- real workbook exist for other number formats and borders, and an absent key
+-- is the same answer.
 func xlsxXfMap(xfs: [XmlNode], fills: Map[int, XlsxXfColour], fonts: Map[int, XlsxXfColour],
-               defaultColour: string, i: int, acc: Map[int, XlsxXfColour]) -> Map[int, XlsxXfColour] =
+               defaultColour: string, dates: XlsxDateCtx, i: int, acc: Map[int, XlsxXfColour]) -> Map[int, XlsxXfColour] =
   match xfs {
     [] => acc,
     xf :: rest => {
@@ -1247,14 +1254,33 @@ func xlsxXfMap(xfs: [XmlNode], fills: Map[int, XlsxXfColour], fonts: Map[int, Xl
       let fontFlag = if fontId == 0 then "" else font.flag;
       let flag = if length(fill.flag) > 0 then fill.flag else fontFlag;
       let color = if font.color == defaultColour then "" else font.color;
-      let entry = { fill: fill.fill, color: color, flag: flag };
-      let acc2 = if length(entry.fill) > 0 || length(entry.color) > 0 || length(entry.flag) > 0
+      let date = xlsxNumFmtDateKind(xlsxAttrInt(xf, "numFmtId", 0), dates.fmts);
+      let entry = { fill: fill.fill, color: color, flag: flag, date: date, base1904: dates.base1904 };
+      let acc2 = if length(entry.fill) > 0 || length(entry.color) > 0 || length(entry.flag) > 0 || length(date) > 0
                  then mapInsert(acc, i, entry) else acc;
-      xlsxXfMap(rest, fills, fonts, defaultColour, i + 1, acc2)
+      xlsxXfMap(rest, fills, fonts, defaultColour, dates, i + 1, acc2)
     }
   }
 
-pure func xlsxNoColour() -> XlsxXfColour = { fill: "", color: "", flag: "" }
+-- === Dates (ECMA-376 §18.8.30 numFmt, §18.17.4 date systems) ===============
+--
+-- A date is a number cell whose style's number format shows a date; the
+-- number is a serial day count. Excel shows it formatted, so it is reported
+-- as ISO text ("2026-12-04", "2026-12-04 09:30") rather than the serial.
+-- Pure time formats (h:mm) are left as numbers: there is no date to give.
+
+type XlsxDateCtx = { fmts: Map[int, string], base1904: bool }
+
+pure func xlsxNumFmtPair(n: XmlNode) -> (int, string) =
+  (xlsxAttrInt(n, "numFmtId", 0 - 1), getOrElse(getAttr(n, "formatCode"), ""))
+
+-- A number cell under a date style reads as its date. Anything else, and any
+-- value that is not a plain non-negative decimal, is returned as it was.
+pure func xlsxDatedCell(base: TableCell, c: XmlNode, x: XlsxXfColour) -> TableCell =
+  if length(x.date) == 0 || getCellType(c) != "n" || length(base.text) == 0 then base
+  else { base | text: xlsxSerialText(base.text, x.date, x.base1904) }
+
+pure func xlsxNoColour() -> XlsxXfColour = { fill: "", color: "", flag: "", date: "", base1904: false }
 
 pure func xlsxAttrInt(n: XmlNode, name: string, dflt: int) -> int =
   match getAttr(n, name) {
@@ -1267,7 +1293,7 @@ pure func xlsxAttrInt(n: XmlNode, name: string, dflt: int) -> int =
 -- the reserved fill 1 and carries no colour of its own.
 pure func xlsxFillColour(fill: XmlNode, ctx: XlsxColourCtx) -> XlsxXfColour =
   match findFirst(fill, "gradientFill") {
-    Some(_) => { fill: "", color: "", flag: "gradient" },
+    Some(_) => { fill: "", color: "", flag: "gradient", date: "", base1904: false },
     None => match findFirst(fill, "patternFill") {
       None => xlsxNoColour(),
       Some(pf) => {
@@ -1280,7 +1306,7 @@ pure func xlsxFillColour(fill: XmlNode, ctx: XlsxColourCtx) -> XlsxXfColour =
           };
           let flag = if fg.themeMissing then "theme-missing"
                      else if ptype == "solid" then "" else "pattern";
-          { fill: fg.hex, color: "", flag: flag }
+          { fill: fg.hex, color: "", flag: flag, date: "", base1904: false }
         }
       }
     }
@@ -1291,7 +1317,7 @@ pure func xlsxFontColour(font: XmlNode, ctx: XlsxColourCtx) -> XlsxXfColour =
   match filter(\n. getTag(n) == "color", getChildren(font)) {
     c :: _ => {
       let r = xlsxResolveColour(c, ctx);
-      { fill: "", color: r.hex, flag: if r.themeMissing then "theme-missing" else "" }
+      { fill: "", color: r.hex, flag: if r.themeMissing then "theme-missing" else "", date: "", base1904: false }
     },
     [] => xlsxNoColour()
   }
