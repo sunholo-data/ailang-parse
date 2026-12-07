@@ -78,17 +78,25 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      # The registry validator recomputes the package's interface hash with the
-      # latest AILANG *release* and refuses the upload when the publisher's hash
-      # differs (PUB005 interface identity skew). A dev-branch build computes a
-      # different hash whenever dev has moved past the release: v0.64.0 failed
+      # The registry validator recomputes the package's interface hash with its
+      # own AILANG and refuses the upload when the publisher's hash differs
+      # (PUB005 interface identity skew). A dev-branch build computes a
+      # different hash whenever dev has moved past the validator: v0.64.0 failed
       # here on 2026-12-05 and was published by hand with the v0.64.1 binary.
-      # So the publisher is the latest release, checksum-verified. (The validate
+      # The validator is not always the latest final release either: for the
+      # v1.0.0 soak it runs v1.0.0-rc.4. So ask the registry which AILANG it
+      # runs and install exactly that release, checksum-verified. (The validate
       # job above, like the rest of CI, still type-checks against dev.)
-      - name: Install ailang (latest release, the validator's version)
+      - name: Install ailang (the registry validator's version)
         run: |
           set -euo pipefail
-          base=https://github.com/sunholo-data/ailang/releases/latest/download
+          tag=$(curl -fsS https://registry.ailang.sunholo.com/version | jq -r .validator)
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "registry reports validator '$tag', which is not a release tag; refusing to guess a publisher version" >&2
+            exit 1
+          fi
+          echo "registry validator runs $tag"
+          base=https://github.com/sunholo-data/ailang/releases/download/$tag
           cd "$RUNNER_TEMP"
           curl -fsSL -o linux.x64.ailang.tar.gz "$base/linux.x64.ailang.tar.gz"
           curl -fsSL -o linux.x64.ailang.tar.gz.sha256 "$base/linux.x64.ailang.tar.gz.sha256"
