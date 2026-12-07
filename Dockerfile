@@ -1,7 +1,7 @@
-FROM golang:1.24-bookworm AS builder
+FROM golang:1.26.11-bookworm AS builder
 
 # Clone and build AILANG from source (pinned release — keep in sync with ailang.toml `ailang = ">=…"`)
-ARG AILANG_REF=v0.24.0
+ARG AILANG_REF=v1.0.0-rc.4
 ARG CACHE_BUST=0
 RUN git clone --depth 1 --branch ${AILANG_REF} https://github.com/sunholo-data/ailang.git /ailang
 WORKDIR /ailang

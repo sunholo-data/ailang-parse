@@ -11,6 +11,25 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+### Changed: publishing and the container follow AILANG v1.0.0-rc.4
+
+- **Publishing installs the registry validator's own AILANG.** The publish job
+  used to install the latest final release, on the assumption that the
+  validator ran it. For the v1.0.0 soak the validator runs v1.0.0-rc.4, so a
+  package whose interface hash differs between the two would be refused with
+  PUB005. The job now reads the version from
+  `https://registry.ailang.sunholo.com/version` and installs that release,
+  checksum-verified. It refuses a version that is not a release tag rather
+  than guess.
+- **The Dockerfile builds AILANG v1.0.0-rc.4 with Go 1.26.11.** It built
+  v0.24.0 with Go 1.24, below this package's `ailang >= 0.61.0` floor, so
+  `docker build` as documented in the run-locally guide failed. AILANG
+  v1.0.0-rc.4 needs Go 1.26.11.
+
+On v1.0.0-rc.4: `ailang lock` resolves, `./bin/docparse --check` passes for all
+98 modules, and `./bin/docparse --prove` reports 0 violations (32 skipped, 1
+encoder error, as before).
+
 ## [v0.64.0](https://github.com/sunholo-data/ailang-parse/compare/v0.63.0...v0.64.0) — 2026-12-05
 
 **Requires AILANG >= 0.61.0** (unchanged). Spreadsheet export people can work in: XLSX and ODS sheets are named from headings, number and date columns are typed, the header row is bold (frozen in XLSX), columns are sized and links are clickable. XLSX dates parse as dates instead of serial numbers. New exported module `docparse/services/sheet_values`.
