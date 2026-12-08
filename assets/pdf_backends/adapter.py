@@ -410,6 +410,44 @@ def _docling_items(document: Any, traverse_pictures: bool = False) -> list[tuple
         return list(document.iterate_items())
 
 
+def _contiguous_page_ranges(pages: list[int]) -> list[tuple[int, int]]:
+    """Collapse sorted 1-based page numbers into contiguous (lo, hi) ranges."""
+    uniq = sorted({p for p in pages if p >= 1})
+    if not uniq:
+        return []
+    ranges: list[tuple[int, int]] = []
+    lo = hi = uniq[0]
+    for p in uniq[1:]:
+        if p == hi + 1:
+            hi = p
+        else:
+            ranges.append((lo, hi))
+            lo = hi = p
+    ranges.append((lo, hi))
+    return ranges
+
+
+def run_docling_pages(pdf: Path, pages: list[int]) -> dict:
+    """Run Docling OCR/layout ONLY on the requested 1-based page numbers."""
+    ranges = _contiguous_page_ranges(pages)
+    if not ranges:
+        return {"metadata": _empty_meta(), "blocks": []}
+    converter = _docling_converter()
+    all_blocks: list[dict] = []
+    for lo, hi in ranges:
+        result = converter.convert(str(pdf), page_range=(lo, hi))
+        chunk = _docling_blocks(_docling_items(result.document), result.document)
+        if not _has_substance(chunk):
+            chunk = _docling_blocks(_docling_items(result.document, traverse_pictures=True), result.document)
+        for blk in chunk:
+            if "page" not in blk and lo == hi:
+                blk["page"] = lo
+            all_blocks.append(blk)
+    meta = _empty_meta()
+    meta["pageCount"] = _pdf_page_count(pdf)
+    return {"metadata": meta, "blocks": all_blocks}
+
+
 def run_docling(pdf: Path) -> dict:
     result = _docling_converter().convert(str(pdf))
     blocks = _docling_blocks(_docling_items(result.document), result.document)
@@ -1708,6 +1746,7 @@ BACKENDS = {
     "poppler": run_poppler,
     "poppler-slides": lambda pdf: run_poppler(pdf, slides=True),
     "docling": run_docling,
+    "docling-pages": run_docling_pages,
     "liteparse": run_liteparse,
     "words": run_words,
 }
@@ -1745,11 +1784,12 @@ def _text_layer_all_textless(layer: Any) -> bool:
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        print("ERR: usage: adapter.py <backend> <pdf_path>", file=sys.stderr)
+    if len(sys.argv) not in (3, 4):
+        print("ERR: usage: adapter.py <backend> <pdf_path> [pages_csv]", file=sys.stderr)
         return 1
 
     backend, pdf_arg = sys.argv[1], sys.argv[2]
+    pages_arg = sys.argv[3] if len(sys.argv) == 4 else ""
     if backend not in BACKENDS:
         print(f"ERR: unknown backend '{backend}'; available: {','.join(BACKENDS)}", file=sys.stderr)
         return 1
@@ -1765,7 +1805,11 @@ def main() -> int:
     # while the backend runs; only the final json.dump below reaches stdout.
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            doc = BACKENDS[backend](pdf)
+            if backend == "docling-pages":
+                req_pages = [int(x.strip()) for x in pages_arg.split(",") if x.strip().isdigit()]
+                doc = run_docling_pages(pdf, req_pages)
+            else:
+                doc = BACKENDS[backend](pdf)
     except ImportError as e:
         print(f"ERR: backend '{backend}' not installed: {e}", file=sys.stderr)
         return 1
