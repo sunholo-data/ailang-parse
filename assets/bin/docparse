@@ -247,6 +247,19 @@ Options:
                     --reference-doc (styleId or style name). Default: the
                     style named "Table", else the first table style the
                     template defines. Requires --reference-doc.
+  --header-sub OLD=NEW
+                    Replace text in --reference-doc's headers and footers,
+                    e.g. --header-sub "STATEMENT OF WORK=JANUARY FOCUS".
+                    Repeatable; applied in order. DOCX output only;
+                    requires --reference-doc.
+  --page-fields     Turn a literal "N(M)" / "(M)" page marker in the
+                    template's header or footer into live PAGE / NUMPAGES
+                    fields. DOCX output only; requires --reference-doc.
+  --heading-map SPEC
+                    Map markdown heading levels to Word styles: shift-up
+                    (1=Title, 2=Heading1, ...) or pairs like
+                    "1=Title,2=Heading1". DOCX output only; requires
+                    --reference-doc.
   --slide-size S    Aspect ratio for generated .pptx: 16:9 (default) or 4:3.
                     PPTX output only.
   --describe        Enable AI image descriptions
@@ -518,6 +531,10 @@ REFERENCE_DOC=""
 REFERENCE_SECTION=""
 TABLE_STYLE=""
 SLIDE_SIZE=""
+# Reference-doc furniture flags. Passed through unvalidated: main.ail checks
+# their shape and that --reference-doc is set, with the same messages either
+# way in.
+FURNITURE_ARGS=()
 
 # Install the local PDF backends (docling, liteparse) into the uv project that
 # pdf_backend_external resolves at runtime — $PROJECT_DIR, see backendProject().
@@ -691,6 +708,18 @@ while [ $# -gt 0 ]; do
       TABLE_STYLE="$2"
       shift 2
       ;;
+    --header-sub|--heading-map)
+      if [ $# -lt 2 ]; then
+        echo "Error: $1 requires a value (see --help)" >&2
+        exit 2
+      fi
+      FURNITURE_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --page-fields)
+      FURNITURE_ARGS+=("$1")
+      shift
+      ;;
     --pdf-backend)
       PDF_BACKEND="$2"
       case "$PDF_BACKEND" in
@@ -780,7 +809,8 @@ if [ -n "$GENERATE_TARGET" ]; then
     "$MAIN_AIL" --generate "$GENERATE_TARGET" --prompt "$PROMPT_TEXT" \
     ${REFERENCE_DOC:+--reference-doc "$REFERENCE_DOC"} \
     ${REFERENCE_SECTION:+--reference-section "$REFERENCE_SECTION"} \
-    ${TABLE_STYLE:+--table-style "$TABLE_STYLE"}
+    ${TABLE_STYLE:+--table-style "$TABLE_STYLE"} \
+    ${FURNITURE_ARGS[@]+"${FURNITURE_ARGS[@]}"}
 fi
 
 if [ -n "$PROMPT_TEXT" ]; then
@@ -1009,6 +1039,7 @@ fi
 if [ -n "$TABLE_STYLE" ]; then
   AILANG_ARGS+=(--table-style "$TABLE_STYLE")
 fi
+AILANG_ARGS+=(${FURNITURE_ARGS[@]+"${FURNITURE_ARGS[@]}"})
 
 # --- Resolve output dir to absolute path before cd ---
 #
