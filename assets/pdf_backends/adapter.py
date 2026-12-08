@@ -448,6 +448,36 @@ def run_docling_pages(pdf: Path, pages: list[int]) -> dict:
     return {"metadata": meta, "blocks": all_blocks}
 
 
+def run_docling_image(img_path: Path) -> dict:
+    """Run Docling OCR/layout on a raster image (.png, .jpg, .webp, .tiff, .gif).
+    GIFs are converted (frame 0) to a temporary PNG via Pillow when available."""
+    import tempfile
+    src = img_path
+    tmp_path: Path | None = None
+    try:
+        if img_path.suffix.lower() == ".gif":
+            from PIL import Image
+            with Image.open(img_path) as im:
+                fd = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+                tmp_path = Path(fd.name)
+                fd.close()
+                im.convert("RGB").save(tmp_path, format="PNG")
+                src = tmp_path
+        result = _docling_converter().convert(str(src))
+        blocks = _docling_blocks(_docling_items(result.document), result.document)
+        if not _has_substance(blocks):
+            blocks = _docling_blocks(_docling_items(result.document, traverse_pictures=True), result.document)
+        meta = _empty_meta()
+        meta["pageCount"] = 1
+        return {"metadata": meta, "blocks": blocks}
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def run_docling(pdf: Path) -> dict:
     result = _docling_converter().convert(str(pdf))
     blocks = _docling_blocks(_docling_items(result.document), result.document)
@@ -1747,6 +1777,7 @@ BACKENDS = {
     "poppler-slides": lambda pdf: run_poppler(pdf, slides=True),
     "docling": run_docling,
     "docling-pages": run_docling_pages,
+    "docling-image": run_docling_image,
     "liteparse": run_liteparse,
     "words": run_words,
 }

@@ -4,7 +4,7 @@ import std/html (parse)
 import std/xml (findAll, findFirst, getText, getAttr, getChildren, getTag, getAttrMap, nodeKind, NodeKind, KindElement, KindText, KindComment, flatMapChildren)
 import std/option (Some, None, getOrElse)
 import std/result (Ok, Err)
-import std/string (length, trim, find, replace, join, stringToInt, substring, charAt)
+import std/string (length, trim, find, contains, replace, join, stringToInt, substring, charAt)
 import std/list (map, flatMap, filter, concat, any, length as listLength)
 import std/map (lookup)
 import docparse/services/html_layout (htmlLayoutStripEnvelope, htmlLayoutFinish, htmlLayoutDiv, htmlLayoutTableBlocks)
@@ -342,10 +342,11 @@ pure func htmlProcessElement(node: XmlNode) -> [Block] {
   -- Definition lists
   else if tag == "dl" then htmlParseDl(node)
 
-  -- Skip script, style, head, meta, link, noscript
+  -- Skip non-content embedded/chrome tags (incl. inline SVG paths & canvas)
   else if tag == "script" || tag == "style" || tag == "head" ||
           tag == "meta" || tag == "link" || tag == "noscript" ||
-          tag == "template" then []
+          tag == "template" || tag == "svg" || tag == "canvas" ||
+          tag == "iframe" then []
 
   -- Horizontal rule → section break marker
   else if tag == "hr" then [mkText("---", "separator", 0)]
@@ -353,7 +354,21 @@ pure func htmlProcessElement(node: XmlNode) -> [Block] {
   -- Line break — skip (inline element)
   else if tag == "br" then []
 
-  -- Fallback: try to extract text from inline elements
+  -- WHATWG HTML5 Custom Elements (any tag containing '-', e.g. <c-wiz>,
+  -- <devsite-content>, <uni-article>, <app-root>) and modern structural
+  -- wrappers (<hgroup>, <search>, <dialog>, <center>, <slot>): descend into
+  -- children so headings, tables, and lists inside Web Components are preserved
+  -- rather than flattened to one text blob.
+  else if contains(tag, "-") || tag == "hgroup" || tag == "search" ||
+          tag == "dialog" || tag == "center" || tag == "slot" then
+    let inner = htmlProcessChildrenOf(node) in
+    if listLength(inner) > 0 then inner
+    else
+      let text = trim(htmlDeepText(node)) in
+      if length(text) > 0 then [mkText(text, "normal", 0)]
+      else []
+
+  -- Fallback: inline/form elements (<select>, <label>, <button>, <span>, etc.)
   else
     let text = trim(htmlDeepText(node)) in
     if length(text) > 0 then [mkText(text, "normal", 0)]
