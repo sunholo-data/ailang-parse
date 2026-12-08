@@ -1,0 +1,84 @@
+module docparse/services/xls_backend_external
+
+-- External legacy Excel 97-2003 (.xls BIFF8) backend bridge.
+--
+-- Mirrors pdf_backend_external.ail: invokes assets/xls_backends/adapter.py via
+-- `uv run --no-project --with xlrd==2.0.2` and decodes each worksheet into the
+-- exact same SectionBlock("sheet", name, [TableBlock(...)]) shape as xlsx_parser.
+
+import std/json (getArray, getString, getInt, getObject, asString, asArray, getOr)
+import std/option (Some, None, getOrElse)
+import std/list (map, length as listLength)
+import std/result (Result, Ok, Err)
+import std/string (length as strLength)
+import std/fs (fileExists)
+import std/package (assetPath)
+import pkg/sunholo/external_backend/runner (runJson, formatError)
+import docparse/types/document (
+  Block, DocMetadata, simpleCell, mkTable, mkNamedSection, emptyMetadata
+)
+
+export type XlsExternalResult = {
+  metadata: DocMetadata,
+  blocks: [Block]
+}
+
+-- Resolve the adapter path relative to projectRoot (Z3-verified non-empty).
+export pure func xlsAdapterPath(projectRoot: string) -> string
+  ensures { strLength(result) > 0 }
+  tests [("", "docparse/services/xls_backends/adapter.py"), ("/app", "/app/docparse/services/xls_backends/adapter.py")]
+{
+  if strLength(projectRoot) == 0
+    then "docparse/services/xls_backends/adapter.py"
+    else "${projectRoot}/docparse/services/xls_backends/adapter.py"
+}
+
+func resolveXlsAdapter(projectRoot: string) -> string ! {FS} =
+  if strLength(projectRoot) > 0 && fileExists(xlsAdapterPath(projectRoot))
+    then xlsAdapterPath(projectRoot)
+  else if fileExists("assets/xls_backends/adapter.py")
+    then "assets/xls_backends/adapter.py"
+  else if fileExists(xlsAdapterPath(""))
+    then xlsAdapterPath("")
+  else match assetPath("sunholo/ailang_parse", "xls_backends/adapter.py") {
+    Ok(p) => p,
+    Err(_) => xlsAdapterPath("")
+  }
+
+pure func decodeXlsSheet(j: Json) -> Block {
+  let name = getOrElse(getString(j, "name"), "Sheet");
+  let hdrs = map(\h. simpleCell(getOrElse(asString(h), "")), getOrElse(getArray(j, "headers"), []));
+  let rows = map(\rowJ.
+    map(\cellJ. simpleCell(getOrElse(asString(cellJ), "")),
+        getOrElse(asArray(rowJ), [])),
+    getOrElse(getArray(j, "rows"), []));
+  mkNamedSection("sheet", name, [mkTable(rows, hdrs)])
+}
+
+pure func decodeXlsDoc(doc: Json) -> XlsExternalResult {
+  let sheets = getOrElse(getArray(doc, "sheets"), []);
+  let blocks = map(decodeXlsSheet, sheets);
+  let metaJ = getOr(doc, "metadata", doc);
+  let meta = {
+    title: getOrElse(getString(metaJ, "title"), ""),
+    author: getOrElse(getString(metaJ, "author"), ""),
+    created: getOrElse(getString(metaJ, "created"), ""),
+    modified: getOrElse(getString(metaJ, "modified"), ""),
+    pageCount: getOrElse(getInt(metaJ, "pageCount"), listLength(blocks))
+  };
+  { metadata: meta, blocks: blocks }
+}
+
+export func parseXlsViaBackend(filepath: string, projectRoot: string)
+    -> Result[XlsExternalResult, string] ! {FS, Process} = {
+  let adapter = resolveXlsAdapter(projectRoot);
+  match runJson("uv", ["run", "--no-project", "--with", "xlrd==2.0.2", "python", adapter, filepath]) {
+    Err(e) => Err(formatError(e)),
+    Ok(doc) => {
+      let res = decodeXlsDoc(doc);
+      if listLength(res.blocks) == 0
+      then Err("legacy .xls adapter extracted 0 sheets from ${filepath}")
+      else Ok(res)
+    }
+  }
+}
