@@ -49,7 +49,37 @@ pure func texJoinPath(dir: string, sub: string) -> string {
   else "${dir}/${sub}"
 }
 
--- --- Visited-set membership (simple linear scan) -----------------------------
+-- True when an unescaped '%' appears on the same line before `pos`.
+export pure func texIsCommentedOut(content: string, pos: int) -> bool
+  tests [
+    (("%\\input{old}", 1), true),
+    (("  % \\input{old}", 4), true),
+    (("\\input{new}", 0), false),
+    (("50\\% \\input{new}", 5), false),
+    (("line1\n%\\input{old}", 7), true),
+    (("line1\n\\input{new}", 6), false)
+  ]
+{
+  let prefix = substring(content, 0, if pos < 0 then 0 else if pos > length(content) then length(content) else pos);
+  let lastNl = texLastIndexOf(prefix, "\n");
+  let lineBefore = if lastNl < 0 then prefix else substring(prefix, lastNl + 1, length(prefix));
+  texLineHasUnescapedPercent(lineBefore, 0)
+}
+
+pure func texLineHasUnescapedPercent(s: string, start: int) -> bool {
+  if start >= length(s) then false
+  else {
+    let rest = substring(s, start, length(s));
+    let hit = find(rest, "%");
+    if hit < 0 then false
+    else {
+      let abs = start + hit;
+      if abs > 0 && substring(s, abs - 1, abs) == "\\"
+      then texLineHasUnescapedPercent(s, abs + 1)
+      else true
+    }
+  }
+}
 
 pure func texVisited(visited: [string], path: string) -> bool =
   foldl(\acc p. if acc then true else p == path, false, visited)
@@ -95,14 +125,17 @@ func expandScan(rootDir: string, curDir: string, content: string, fromIdx: int, 
       if closeRel < 0 then content
       else
         let argEnd = argStart + closeRel in
-        let arg = substring(content, argStart, argEnd) in
-        let before = substring(content, 0, absoluteIdx) in
-        let after = substring(content, argEnd + 1, length(content)) in
-        -- Standard LaTeX resolves nested \input paths relative to main.tex's
-        -- rootDir; fall back to curDir if not found at root.
-        let resolvedRoot = resolveTexPath(rootDir, arg) in
-        let resolved = if length(resolvedRoot) > 0 then resolvedRoot else resolveTexPath(curDir, arg) in
-        expandOne(rootDir, curDir, before, after, arg, resolved, depth, visited, absoluteIdx)
+        if texIsCommentedOut(content, absoluteIdx) then
+          expandScan(rootDir, curDir, content, argEnd + 1, depth, visited)
+        else
+          let arg = substring(content, argStart, argEnd) in
+          let before = substring(content, 0, absoluteIdx) in
+          let after = substring(content, argEnd + 1, length(content)) in
+          -- Standard LaTeX resolves nested \input paths relative to main.tex's
+          -- rootDir; fall back to curDir if not found at root.
+          let resolvedRoot = resolveTexPath(rootDir, arg) in
+          let resolved = if length(resolvedRoot) > 0 then resolvedRoot else resolveTexPath(curDir, arg) in
+          expandOne(rootDir, curDir, before, after, arg, resolved, depth, visited, absoluteIdx)
 }
 
 pure func pickEarliest(a: int, b: int) -> {idx: int, marker: string} {

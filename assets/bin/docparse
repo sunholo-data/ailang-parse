@@ -554,6 +554,7 @@ RECURSIVE=false
 PDF_BACKEND="${DOCPARSE_PDF_BACKEND:-}"
 PAGES_SPEC="${DOCPARSE_PAGES:-}"
 MAX_TABLE_ROWS="${DOCPARSE_MAX_TABLE_ROWS:-}"
+IMAGE_BACKEND="${DOCPARSE_IMAGE_BACKEND:-}"
 AI_RESOLUTION="${DOCPARSE_AI_RESOLUTION:-}"
 EXTRA_FLAGS=()
 DEEP_REQUESTED=false
@@ -782,6 +783,21 @@ while [ $# -gt 0 ]; do
       MAX_TABLE_ROWS="$2"
       shift 2
       ;;
+    --image-backend)
+      if [ $# -lt 2 ]; then
+        echo "Error: --image-backend requires ai or local" >&2
+        exit 2
+      fi
+      IMAGE_BACKEND="$2"
+      case "$IMAGE_BACKEND" in
+        ai|local) ;;
+        *)
+          echo "Error: --image-backend must be ai or local (got: $IMAGE_BACKEND)" >&2
+          exit 2
+          ;;
+      esac
+      shift 2
+      ;;
     --ai-resolution)
       if [ $# -lt 2 ]; then
         echo "Error: --ai-resolution requires low, medium, or high" >&2
@@ -981,8 +997,15 @@ for f in "${RESOLVED_FILES[@]}"; do
         NEEDS_PROCESS=true
       fi
       ;;
-    xls)
+    xls|dwg)
       NEEDS_PROCESS=true
+      ;;
+    png|jpg|jpeg|gif|bmp|webp|tiff)
+      if [ "$IMAGE_BACKEND" = "local" ]; then
+        NEEDS_PROCESS=true
+      else
+        NEEDS_AI=true
+      fi
       ;;
     eml|mbox)
       # --deep resolves PDF attachments, which shells out to the PDF backend.
@@ -1144,6 +1167,9 @@ if [ -n "$PAGES_SPEC" ]; then
 fi
 if [ -n "$MAX_TABLE_ROWS" ]; then
   ENV_PREFIX+=(DOCPARSE_MAX_TABLE_ROWS="$MAX_TABLE_ROWS")
+fi
+if [ -n "$IMAGE_BACKEND" ]; then
+  ENV_PREFIX+=(DOCPARSE_IMAGE_BACKEND="$IMAGE_BACKEND")
 fi
 if [ -n "$AI_RESOLUTION" ]; then
   ENV_PREFIX+=(DOCPARSE_AI_RESOLUTION="$AI_RESOLUTION")

@@ -35,16 +35,104 @@ import docparse/types/document (mkHeading, mkList, mkText, Block, HeadingBlock, 
 export pure func parseLatex(content: string) -> [Block]
   ensures { length(content) > 0 || listLength(result) == 0 }
 {
+  let macros = texCollectSimpleMacros(content);
   let body = texExtractDocumentBody(content);
   let stripped = texStripComments(body);
+  let expanded = texExpandSimpleMacros(stripped, macros);
   -- Normalize paragraph and env markers so each starts a fresh virtual line.
   -- This lets mid-line `\par`, `\begin{X}`, and `\end{X}` produce their own
   -- block boundaries without a full mid-line tokenizer.
-  let normalized = texNormalizeMarkers(stripped);
+  let normalized = texNormalizeMarkers(expanded);
   let lines = split(normalized, "\n");
   let state = foldl(texProcessLine, texEmptyState(), lines);
   reverse(texFlushState(state))
 }
+
+-- ============================================================================
+-- Zero-argument preamble macro collection & expansion (v0.67.0)
+-- ============================================================================
+
+-- Collect simple zero-argument \newcommand{\foo}{bar}, \newcommand*{\foo}{bar},
+-- \renewcommand{\foo}{bar}, and \def\foo{bar} definitions from the preamble.
+pure func texCollectSimpleMacros(content: string) -> [(string, string)] {
+  let beginIdx = find(content, "\\begin{document}");
+  let preamble = if beginIdx > 0 then substring(content, 0, beginIdx) else content;
+  let lines = split(texStripComments(preamble), "\n");
+  reverse(foldl(texCollectMacroLine, [], lines))
+}
+
+pure func texCleanMacroReplacement(raw: string) -> string {
+  let r1 = replaceMany(raw, [("\\xspace", ""), ("\\ensuremath{", ""), ("\\,", " ")]);
+  trim(r1)
+}
+
+pure func texIsMacroNameChar(c: string) -> bool =
+  (c >= "a" && c <= "z") || (c >= "A" && c <= "Z")
+
+pure func texCollectMacroLine(acc: [(string, string)], rawLine: string) -> [(string, string)] {
+  let t = trim(rawLine);
+  let prefix =
+    if startsWith(t, "\\newcommand*{\\") then "\\newcommand*{\\"
+    else if startsWith(t, "\\newcommand{\\") then "\\newcommand{\\"
+    else if startsWith(t, "\\renewcommand*{\\") then "\\renewcommand*{\\"
+    else if startsWith(t, "\\renewcommand{\\") then "\\renewcommand{\\"
+    else "";
+  if length(prefix) > 0 then {
+    let nameStart = length(prefix);
+    let closeName = find(substring(t, nameStart, length(t)), "}");
+    if closeName <= 0 then acc
+    else {
+      let name = substring(t, nameStart, nameStart + closeName);
+      let afterName = trim(substring(t, nameStart + closeName + 1, length(t)));
+      -- Skip parameterized macros like [1]{...}, allow [0]{...} or direct {...}
+      let bodyPart = if startsWith(afterName, "[0]") then trim(substring(afterName, 3, length(afterName)))
+        else afterName;
+      if startsWith(bodyPart, "{") then {
+        let repl = texCleanMacroReplacement(texExtractBalancedBrace(bodyPart, 0));
+        if length(name) > 0 && length(repl) > 0 && length(repl) <= 120
+        then (name, repl) :: acc
+        else acc
+      }
+      else acc
+    }
+  }
+  else if startsWith(t, "\\def\\") then {
+    let rest = substring(t, 5, length(t));
+    let openB = find(rest, "{");
+    if openB <= 0 then acc
+    else {
+      let name = trim(substring(rest, 0, openB));
+      if contains(name, "#") || contains(name, " ") then acc
+      else {
+        let bodyPart = substring(rest, openB, length(rest));
+        let repl = texCleanMacroReplacement(texExtractBalancedBrace(bodyPart, 0));
+        if length(name) > 0 && length(repl) > 0 && length(repl) <= 120
+        then (name, repl) :: acc
+        else acc
+      }
+    }
+  }
+  else acc
+}
+
+pure func texExpandOneMacro(text: string, pair: (string, string)) -> string =
+  match pair {
+    (name, repl) =>
+      replaceMany(text, [
+        ("\\${name}{}", repl),
+        ("\\${name}\\ ", "${repl} "),
+        ("\\${name} ", "${repl} "),
+        ("\\${name},", "${repl},"),
+        ("\\${name}.", "${repl}."),
+        ("\\${name}:", "${repl}:"),
+        ("\\${name};", "${repl};"),
+        ("\\${name})", "${repl})"),
+        ("\\${name}}", "${repl}}")
+      ])
+  }
+
+pure func texExpandSimpleMacros(text: string, macros: [(string, string)]) -> string =
+  foldl(texExpandOneMacro, text, macros)
 
 -- Insert newlines before \par, \begin{...}, and \end{...} markers so the
 -- line-oriented parser sees each as a fresh line. Also handles the common
@@ -66,9 +154,16 @@ export pure func parseLatexMetadata(content: string) -> {title: string, author: 
     length(result.author) <= length(content)
   }
 {
-  let title = texExtractBraceArg(content, "\\title");
-  let author = texExtractBraceArg(content, "\\author");
-  { title: texCleanInline(title), author: texCleanInline(author) }
+  let macros = texCollectSimpleMacros(content);
+  let rawTitle = texExtractBraceArg(content, "\\title");
+  let rawAuthor = texExtractBraceArg(content, "\\author");
+  let cleanTitle = texCleanInline(texExpandSimpleMacros(rawTitle, macros));
+  let cleanAuthor = texCleanInline(texExpandSimpleMacros(rawAuthor, macros));
+  let n = length(content);
+  {
+    title: if length(cleanTitle) > n then substring(cleanTitle, 0, n) else cleanTitle,
+    author: if length(cleanAuthor) > n then substring(cleanAuthor, 0, n) else cleanAuthor
+  }
 }
 
 -- ============================================================================
@@ -176,12 +271,21 @@ pure func texProcessLine(state: TexState, line: string) -> TexState {
   -- Inside verbatim/equation/etc: look only for matching \end{...}
   if state.mode == "equation" then texHandleEquationLine(state, line, t)
   else if state.mode == "verbatim" then texHandleVerbatimLine(state, line, t)
+  else if state.mode == "tikz" then texHandleTikzLine(state, t)
   else if state.mode == "itemize" || state.mode == "enumerate" then texHandleListLine(state, line, t)
   else if state.mode == "tabular" then texHandleTabularLine(state, line, t)
   else if state.mode == "figure" then texHandleFigureLine(state, line, t)
   else if state.mode == "abstract" then texHandleAbstractLine(state, line, t)
   else if state.mode == "biblio" then texHandleBiblioLine(state, line, t)
   else texHandleTopLevelLine(state, t)
+}
+
+-- Ignore TikZ / PGF drawing primitives until matching \end{tikzpicture} / \end{pgfpicture}.
+pure func texHandleTikzLine(state: TexState, t: string) -> TexState {
+  let endTag = "\\end{${state.envName}}";
+  if contains(t, endTag) then
+    { state | mode: "none", envName: "", buf: [] }
+  else state
 }
 
 -- ---------------------------------------------------------------------------
@@ -225,6 +329,10 @@ pure func texHandleTopLevelLine(state: TexState, t: string) -> TexState {
   -- Display equation shortcuts: $$...$$ and \[...\] on their own line
   else if startsWith(t, "$$") then texEnterEquation(state, "$$", t)
   else if startsWith(t, "\\[") then texEnterEquation(state, "\\[", t)
+
+  -- Skip color/box setup boilerplate that leaks into prose
+  else if startsWith(t, "\\definecolor{") || startsWith(t, "\\colorlet{") ||
+          startsWith(t, "\\pgfmathsetmacro") || startsWith(t, "\\tikzset{") then state
 
   -- Environment openers
   else if startsWith(t, "\\begin{") then texHandleBeginEnv(state, t)
@@ -285,6 +393,7 @@ pure func texHandleBeginEnv(state: TexState, t: string) -> TexState {
   else if envName == "abstract" then texEnterEnvMode(flushed, "abstract", envName)
   else if envName == "thebibliography" then texEnterEnvMode(flushed, "biblio", envName)
   else if envName == "verbatim" || envName == "lstlisting" then texEnterEnvMode(flushed, "verbatim", envName)
+  else if envName == "tikzpicture" || envName == "pgfpicture" then texEnterEnvMode(flushed, "tikz", envName)
   -- Theorem-like envs: emit a labelled heading, then continue accumulating
   -- the body as regular text. Content between \begin and \end is not given a
   -- dedicated mode — the heading alone preserves the structural landmark.

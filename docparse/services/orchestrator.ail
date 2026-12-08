@@ -49,13 +49,14 @@ import std/string (length, toLower, startsWith, endsWith, substring, join, conta
 import std/list (concat, map, filter, take, any, length as listLength)
 import std/env (getEnvOr)
 import std/fs (readFile, readFileBase64, fileExists, writeFileBytes, removeFile)
+import std/process (exec)
 import std/bytes (fromBase64)
 import std/option (Some, None)
 import std/io (println)
 import std/result (Ok, Err)
 import std/ai (AIError)
 
-import docparse/types/document (mkText, Block, TextBlock, SectionBlock, ParsedDocument, DocMetadata, emptyMetadata, countBlocks, filterImages, mkSection, mkNamedSection, ImageBlock, mkImage, mkImageFull)
+import docparse/types/document (mkText, mkHeading, mkTable, simpleCell, Block, TextBlock, SectionBlock, ParsedDocument, DocMetadata, emptyMetadata, countBlocks, filterImages, mkSection, mkNamedSection, ImageBlock, mkImage, mkImageFull)
 import docparse/services/format_router (detectFormat, getExtension, officeType, resolveFormat)
 
 -- Deterministic parsers (all ! {FS} or pure)
@@ -70,7 +71,7 @@ import docparse/services/odp_parser (parseOdp, parseOdpMetadata)
 import docparse/services/ods_parser (parseOds, parseOdsMetadata)
 import docparse/services/epub_parser (parseEpub, parseEpubMetadata)
 import docparse/services/zip_extract (resolveBlockImages, findSlideEntries, findSheetEntries)
-import std/zip (listEntries)
+import std/zip (listEntries, readEntryBytes)
 import docparse/services/html_parser (parseHtmlDoc)
 import docparse/services/markdown_parser (parseMarkdown, parseMarkdownMeta)
 import docparse/services/csv_parser (parseCsv, parseCsvBounded)
@@ -93,7 +94,8 @@ import docparse/services/xls_backend_external (parseXlsViaBackend)
 import docparse/services/tex_parser (parseLatex, parseLatexMetadata)
 import docparse/services/tex_input_resolver (expandInputs, texDirname)
 import docparse/services/tex_archive_extract (isTarGz, extractArxivBundle)
-import docparse/services/pdf_backend_external (parsePdfChecked, parsePdfLadder, parsePdfWithFallback, parsePdfPagesViaBackend, fetchPdfWords, pdfTextLayerPartialWarning, pdfPageRanges, PdfTextLayer)
+import docparse/services/pdf_backend_external (parsePdfChecked, parsePdfLadder, parsePdfWithFallback, parsePdfViaBackend, parsePdfPagesViaBackend, fetchPdfWords, pdfTextLayerPartialWarning, pdfPageRanges, PdfTextLayer)
+import docparse/services/image_size (imagePixelSize)
 import docparse/services/pdf_router (pdfAuditsFromTextLayer, pdfAuditsWithWords, pdfRoutePages, pdfPagesForEngine, pdfParsePageSpec, pdfFilterBlockPages)
 import docparse/services/pdf_furniture (pdfFurnitureApply)
 import docparse/services/pdf_annotations (scanAnnotations, scanAnnotationsDetailed, annotationsAsBlocks, annotationsAsBlocksAnchored)
@@ -209,6 +211,7 @@ export func parseDocumentPure(filepath: string, opts: ParseOptions)
   else if format == "sec" then orchSec(filepath)
   else if format == "ics" then orchIcs(filepath)
   else if format == "ies" then orchIes(filepath)
+  else if format == "zip" then orchZipManifest(filepath)
   else if format == "doc-legacy" then Err("legacy binary .doc (Word 97-2003 OLE2) is not supported; convert to .docx or .rtf")
   else if format == "text" then Ok(orchText(filepath))
   else Err(orchPureRefusal(format))
@@ -351,6 +354,7 @@ pure func orchDeterministicFormat(format: string) -> bool
     ("sec", true),
     ("ics", true),
     ("ies", true),
+    ("zip", true),
     ("text", true),
     ("pdf", false),
     ("unknown", false)
@@ -358,7 +362,7 @@ pure func orchDeterministicFormat(format: string) -> bool
 {
   format == "zip-office" || format == "zip-odf" || format == "epub"
   || format == "html" || format == "markdown" || format == "csv"
-  || format == "email" || format == "rtf" || format == "dxf" || format == "ply" || format == "idf" || format == "ifc" || format == "step" || format == "fcstd" || format == "xml" || format == "sec" || format == "ics" || format == "ies" || format == "text"
+  || format == "email" || format == "rtf" || format == "dxf" || format == "ply" || format == "idf" || format == "ifc" || format == "step" || format == "fcstd" || format == "xml" || format == "sec" || format == "ics" || format == "ies" || format == "zip" || format == "text"
 }
 
 -- --- DOCX / PPTX / XLSX ---
@@ -803,6 +807,115 @@ func orchXls(filepath: string, opts: ParseOptions) -> Result[ParseOutcome, AIErr
     Err(msg) => Err(orchParseError("parse_failed", "${filepath}: XLS parse failed: ${msg}"))
   }
 
+func orchZipManifest(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
+  match listEntries(filepath) {
+    Err(e) => Err("ZIP read failed: ${e}"),
+    Ok(entries) => {
+      let files = filter(\e. not endsWith(e, "/") && not startsWith(e, "__MACOSX/"), entries);
+      let rows = map(\e. [simpleCell(e), simpleCell(detectFormat(getExtension(e)))], take(200, files));
+      let sec = mkSection("zip-manifest", [
+        mkHeading("ZIP Archive Contents", 2),
+        mkTable(rows, [simpleCell("Entry"), simpleCell("Detected Format")])
+      ]);
+      Ok(mkOutcome("zip", filepath, { emptyMetadata() | pageCount: 1 }, [sec],
+        ["Listed ZIP archive: ${show(listLength(files))} file(s) (pass --deep to extract and parse supported inner files)"], [], 0))
+    }
+  }
+
+func orchZipDeepEntries(filepath: string, entries: [string], idx: int, opts: ParseOptions) -> [Block] ! {FS} =
+  match entries {
+    [] => [],
+    entry :: rest => {
+      let ext = toLower(getExtension(entry));
+      let fmt = detectFormat(ext);
+      -- Only extract deterministic inner files (never nested zip to avoid zip-bombs)
+      if fmt == "zip" || not orchDeterministicFormat(fmt) then
+        orchZipDeepEntries(filepath, rest, idx + 1, opts)
+      else match readEntryBytes(filepath, entry) {
+        Err(_) => orchZipDeepEntries(filepath, rest, idx + 1, opts),
+        Ok(b64) => match fromBase64(b64) {
+          None => orchZipDeepEntries(filepath, rest, idx + 1, opts),
+          Some(raw) => {
+            let tmp = "/tmp/docparse-zip-${show(idx)}.${ext}";
+            writeFileBytes(tmp, raw);
+            let parsed = parseDocumentPure(tmp, { opts | deep: false });
+            let _ = if fileExists(tmp) then removeFile(tmp) else ();
+            let tail = orchZipDeepEntries(filepath, rest, idx + 1, opts);
+            match parsed {
+              Ok(inner) => mkNamedSection("archive-entry", entry, inner.document.blocks) :: tail,
+              Err(_) => tail
+            }
+          }
+        }
+      }
+    }
+  }
+
+func orchZipDeep(filepath: string, opts: ParseOptions) -> Result[ParseOutcome, AIError] ! {FS} =
+  match listEntries(filepath) {
+    Err(e) => Err(orchParseError("parse_failed", "${filepath}: ZIP read failed: ${e}")),
+    Ok(entries) => {
+      let files = filter(\e. not endsWith(e, "/") && not startsWith(e, "__MACOSX/"), entries);
+      let manifestRows = map(\e. [simpleCell(e), simpleCell(detectFormat(getExtension(e)))], take(200, files));
+      let manifest = mkSection("zip-manifest", [
+        mkHeading("ZIP Archive Contents", 2),
+        mkTable(manifestRows, [simpleCell("Entry"), simpleCell("Detected Format")])
+      ]);
+      let innerSections = orchZipDeepEntries(filepath, take(50, files), 0, opts);
+      let allBlocks = manifest :: innerSections;
+      Ok(mkOutcome("zip", filepath, { emptyMetadata() | pageCount: 1 }, allBlocks,
+        ["Parsed ZIP archive (--deep): ${show(listLength(innerSections))}/${show(listLength(files))} inner file(s) extracted"], [], 0))
+    }
+  }
+
+func orchDwg(filepath: string) -> Result[ParseOutcome, AIError] ! {FS, Process} = {
+  let tmpDxf = "/tmp/docparse-dwg-conv.dxf";
+  match exec("dwg2dxf", ["-o", tmpDxf, filepath]) {
+    Ok(out) =>
+      if out.exitCode == 0 && fileExists(tmpDxf) then {
+        let parsed = parseDxf(readFile(tmpDxf));
+        let _ = removeFile(tmpDxf);
+        match parsed {
+          Ok(res) => Ok(mkOutcome("dwg", filepath, res.metadata, res.blocks,
+            ["Converted DWG via dwg2dxf and parsed DXF: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+          Err(msg) => Err(orchParseError("parse_failed", "${filepath}: dwg2dxf output failed DXF parse: ${msg}"))
+        }
+      }
+      else {
+        let _ = if fileExists(tmpDxf) then removeFile(tmpDxf) else ();
+        Err(orchParseError("parse_refused", "${filepath}: DWG is a proprietary binary format; install LibreDWG (dwg2dxf) or convert to ASCII DXF first"))
+      },
+    Err(_) =>
+      Err(orchParseError("parse_refused", "${filepath}: DWG is a proprietary binary format; install LibreDWG (dwg2dxf) or convert to ASCII DXF first"))
+  }
+}
+
+func orchImageLocal(filepath: string, ext: string, opts: ParseOptions) -> Result[ParseOutcome, AIError] ! {FS, Process} = {
+  let mime = orchImageMime(ext);
+  let dims = match readFileBase64(filepath) {
+    Ok(b64) => imagePixelSize(b64, mime),
+    Err(_) => { w: 0, h: 0 }
+  };
+  let dimTable = mkSection("image-metadata", [
+    mkHeading("Image Metadata", 2),
+    mkTable([
+      [simpleCell("MIME Type"), simpleCell(mime)],
+      [simpleCell("Dimensions"), simpleCell("${show(dims.w)} × ${show(dims.h)} px")]
+    ], [simpleCell("Property"), simpleCell("Value")])
+  ]);
+  match parsePdfViaBackend("docling-image", filepath, opts.projectRoot) {
+    Ok(res) => {
+      let blocks = dimTable :: res.blocks;
+      Ok(mkOutcome("image", filepath, { emptyMetadata() | pageCount: 1 }, blocks,
+        ["Parsed image (local/docling): ${show(countBlocks(blocks))} blocks (${show(dims.w)}×${show(dims.h)})"], [], 0))
+    },
+    Err(_) =>
+      Ok(mkOutcome("image", filepath, { emptyMetadata() | pageCount: 1 }, [dimTable],
+        ["Parsed image metadata only (${show(dims.w)}×${show(dims.h)})"],
+        ["Local docling OCR not installed or found no text (run: docparse --install-backends); emitted image dimensions only"], 0))
+  }
+}
+
 func orchText(filepath: string) -> ParseOutcome ! {FS} = {
   let content = readFile(filepath);
   mkOutcome("text", filepath, emptyMetadata(),
@@ -833,7 +946,12 @@ export func parseDocument(filepath: string, opts: ParseOptions)
     Ok(orchCsvBounded(filepath, ext, maxRows))
   }
   else if format == "latex" then Ok(orchEnrich(filepath, orchLatex(filepath), opts))
-  else if format == "image" then Ok(orchMedia(filepath, "image", parseDocumentImage(filepath, orchImageMime(ext))))
+  else if format == "dwg" then orchDwg(filepath)
+  else if format == "zip" && opts.deep then orchZipDeep(filepath, opts)
+  else if format == "image" then
+    if getEnvOr("DOCPARSE_IMAGE_BACKEND", "ai") == "local"
+    then orchImageLocal(filepath, ext, opts)
+    else Ok(orchMedia(filepath, "image", parseDocumentImage(filepath, orchImageMime(ext))))
   else if format == "audio" then Ok(orchMedia(filepath, "audio", parseAudio(filepath, orchAudioMime(ext))))
   else if format == "video" then Ok(orchMedia(filepath, "video", parseVideo(filepath, orchVideoMime(ext))))
   else match parseDocumentPure(filepath, opts) {
