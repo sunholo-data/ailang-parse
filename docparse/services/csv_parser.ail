@@ -1,9 +1,9 @@
 module docparse/services/csv_parser
 
-import std/string (split, trim, length, contains, foldChars, join, startsWith, substring)
-import std/list (map, filter, reverse, length as listLength)
+import std/string (split, trim, length, contains, foldChars, join, startsWith, substring, toLower, compare, stringToInt, stringToFloat)
+import std/list (map, filter, reverse, foldl, take, drop, concat, length as listLength)
 import std/option (Some, None)
-import docparse/types/document (Block, TableBlock, TableCell, simpleCell, mkTable)
+import docparse/types/document (Block, TableBlock, TableCell, simpleCell, mkTable, mkTableFull, mkText)
 
 -- CSV/TSV Parser — converts delimited text files to Block ADT.
 -- Pure AILANG implementation, no external dependencies.
@@ -44,6 +44,196 @@ export pure func parseCsv(content: string, delimiter: string) -> [Block]
         [mkTable(map(\row. map(simpleCell, row), dataRows), map(simpleCell, headerCells))]
     }
   }
+}
+
+-- =====================================================================
+-- Bounded CSV/TSV schema-profile mode (v0.64.0 M4)
+-- =====================================================================
+
+-- Number of leading sample rows when capping a large table at maxRows.
+export pure func csvHeadCount(maxRows: int) -> int
+  requires { maxRows >= 0 }
+  ensures { result >= 0 && result <= maxRows }
+  tests [(0, 0), (1, 1), (40, 20), (41, 21)]
+{
+  (maxRows + 1) / 2
+}
+
+-- Number of trailing sample rows when capping a large table at maxRows.
+export pure func csvTailCount(maxRows: int) -> int
+  requires { maxRows >= 0 }
+  ensures { result >= 0 && result <= maxRows && csvHeadCount(maxRows) + result == maxRows }
+  tests [(0, 0), (1, 0), (40, 20), (41, 20)]
+{
+  maxRows / 2
+}
+
+-- Type lattice for CSV column inference:
+--   empty < integer < float < string
+--   empty < boolean < string
+export pure func csvMergeColType(cur: string, valType: string) -> string
+  tests [
+    (("empty", "integer"), "integer"),
+    (("integer", "float"), "float"),
+    (("float", "integer"), "float"),
+    (("integer", "boolean"), "string"),
+    (("boolean", "boolean"), "boolean"),
+    (("string", "integer"), "string"),
+    (("integer", "empty"), "integer")
+  ]
+{
+  if cur == "empty" then valType
+  else if valType == "empty" || cur == valType then cur
+  else if (cur == "integer" && valType == "float") || (cur == "float" && valType == "integer") then "float"
+  else "string"
+}
+
+pure func csvClassifyVal(raw: string) -> string {
+  let s = trim(raw);
+  if length(s) == 0 then "empty"
+  else {
+    let low = toLower(s);
+    if low == "true" || low == "false" then "boolean"
+    else match stringToInt(s) {
+      Some(_) => "integer",
+      None => match stringToFloat(s) {
+        Some(_) => "float",
+        None => "string"
+      }
+    }
+  }
+}
+
+type CsvColProfile = {
+  name: string,
+  colType: string,
+  nonNull: int,
+  hasMinMax: bool,
+  minNum: float,
+  maxNum: float,
+  minStr: string,
+  maxStr: string,
+  sample: string
+}
+
+pure func csvInitProfile(name: string) -> CsvColProfile = {
+  name: name, colType: "empty", nonNull: 0, hasMinMax: false,
+  minNum: 0.0, maxNum: 0.0, minStr: "", maxStr: "", sample: ""
+}
+
+pure func csvUpdateOneCol(p: CsvColProfile, raw: string) -> CsvColProfile {
+  let s = trim(raw);
+  if length(s) == 0 then p
+  else {
+    let vt = csvClassifyVal(s);
+    let nextType = csvMergeColType(p.colType, vt);
+    let nextSample = if length(p.sample) == 0 then s else p.sample;
+    let numOpt = stringToFloat(s);
+    if not p.hasMinMax then {
+      let nv = match numOpt { Some(f) => f, None => 0.0 };
+      { p | colType: nextType, nonNull: p.nonNull + 1, hasMinMax: true,
+            minNum: nv, maxNum: nv, minStr: s, maxStr: s, sample: nextSample }
+    }
+    else {
+      let nextMinStr = if compare(s, p.minStr) < 0 then s else p.minStr;
+      let nextMaxStr = if compare(s, p.maxStr) > 0 then s else p.maxStr;
+      match numOpt {
+        Some(f) => {
+          let nextMinNum = if f < p.minNum then f else p.minNum;
+          let nextMaxNum = if f > p.maxNum then f else p.maxNum;
+          { p | colType: nextType, nonNull: p.nonNull + 1,
+                minNum: nextMinNum, maxNum: nextMaxNum,
+                minStr: nextMinStr, maxStr: nextMaxStr, sample: nextSample }
+        },
+        None =>
+          { p | colType: nextType, nonNull: p.nonNull + 1,
+                minStr: nextMinStr, maxStr: nextMaxStr, sample: nextSample }
+      }
+    }
+  }
+}
+
+pure func csvUpdateRowProfiles(profiles: [CsvColProfile], row: [string]) -> [CsvColProfile] =
+  match profiles {
+    [] => [],
+    p :: prest => match row {
+      [] => p :: csvUpdateRowProfiles(prest, []),
+      c :: crest => csvUpdateOneCol(p, c) :: csvUpdateRowProfiles(prest, crest)
+    }
+  }
+
+pure func csvProfileRow(p: CsvColProfile, totalRows: int) -> [TableCell] {
+  let isNum = p.colType == "integer" || p.colType == "float";
+  let minVal = if not p.hasMinMax then "" else if isNum then show(p.minNum) else p.minStr;
+  let maxVal = if not p.hasMinMax then "" else if isNum then show(p.maxNum) else p.maxStr;
+  [
+    simpleCell(p.name),
+    simpleCell(p.colType),
+    simpleCell("${show(p.nonNull)} / ${show(totalRows)}"),
+    simpleCell(minVal),
+    simpleCell(maxVal),
+    simpleCell(p.sample)
+  ]
+}
+
+-- Parse CSV/TSV with an optional row cap. When maxRows == 0 or total data rows
+-- <= maxRows, returns the exact same single TableBlock as parseCsv. Otherwise
+-- returns 3 blocks: summary banner, per-column schema/stats table, and head+tail
+-- sample rows table.
+export pure func parseCsvBounded(content: string, delimiter: string, maxRows: int) -> [Block]
+  requires { maxRows >= 0 }
+  ensures { listLength(result) <= 3 }
+{
+  let debommed = if startsWith(content, "\u{FEFF}")
+    then substring(content, 1, length(content))
+    else content;
+  let trimmed = trim(debommed);
+  if length(trimmed) == 0 then []
+  else {
+    let allRows = if contains(trimmed, "\"")
+      then csvParseQuoted(trimmed, delimiter)
+      else csvParseSimple(trimmed, delimiter);
+    match allRows {
+      [] => [],
+      headerCells :: dataRows => {
+        let totalRows = listLength(dataRows);
+        if maxRows == 0 || totalRows <= maxRows then
+          [mkTable(map(\row. map(simpleCell, row), dataRows), map(simpleCell, headerCells))]
+        else {
+          let numCols = listLength(headerCells);
+          let headN = csvHeadCount(maxRows);
+          let tailN = csvTailCount(maxRows);
+          let initProfs = map(csvInitProfile, headerCells);
+          let finalProfs = foldl(csvUpdateRowProfiles, initProfs, dataRows);
+          let banner = mkText(
+            "CSV table summary: ${show(totalRows)} data rows × ${show(numCols)} columns (showing schema profile + first ${show(headN)} and last ${show(tailN)} rows; pass --max-table-rows 0 for full table).",
+            "normal", 0
+          );
+          let schemaHdrs = [
+            simpleCell("Column"), simpleCell("Type"), simpleCell("Non-Null"),
+            simpleCell("Min"), simpleCell("Max"), simpleCell("Sample")
+          ];
+          let schemaRows = map(\p. csvProfileRow(p, totalRows), finalProfs);
+          let schemaTable = mkTableFull(schemaRows, schemaHdrs, "Column Schema & Summary");
+          let headRows = take(headN, dataRows);
+          let tailRows = if tailN > 0 then drop(totalRows - tailN, dataRows) else [];
+          let sampleRows = map(\row. map(simpleCell, row), concat(headRows, tailRows));
+          let sampleCap = "Sample Rows (1..${show(headN)} and ${show(totalRows - tailN + 1)}..${show(totalRows)})";
+          let sampleTable = mkTableFull(sampleRows, map(simpleCell, headerCells), sampleCap);
+          [banner, schemaTable, sampleTable]
+        }
+      }
+    }
+  }
+}
+
+pure func testParseCsvBoundedShape() -> bool
+  tests [((), true)]
+{
+  let csv = "id,temp,flag\n1,20.5,true\n2,21.0,false\n3,19.5,true\n4,22.0,false\n5,23.5,true\n";
+  listLength(parseCsvBounded(csv, ",", 0)) == 1 &&
+  listLength(parseCsvBounded(csv, ",", 10)) == 1 &&
+  listLength(parseCsvBounded(csv, ",", 2)) == 3
 }
 
 -- === Unquoted fast path ==================================================

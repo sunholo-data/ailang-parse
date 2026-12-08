@@ -1,0 +1,162 @@
+module docparse/services/ply_parser
+
+-- Deterministic Polygon File Format (.ply) Header Parser (pure AILANG, {FS}).
+--
+-- Reads ONLY up to `end_header`, so even multi-MB ASCII or binary .ply point
+-- clouds / meshes parse their schema in milliseconds without touching binary
+-- vertex/face payload bytes.
+
+import std/string (
+  length, substring, find, trim, split, join, startsWith, endsWith, contains, words
+)
+import std/list (map, filter, foldl, reverse, concat, nth, length as listLength)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import docparse/types/document (
+  Block, DocMetadata, emptyMetadata, simpleCell, mkHeading, mkTable, mkTableFull,
+  mkPara, mkSection
+)
+
+export type PlyParseResult = {
+  metadata: DocMetadata,
+  blocks: [Block],
+  warnings: [string]
+}
+
+-- Z3-verified bounded header cut index: clamps to [0, totalLen].
+export pure func plyHeaderCutIndex(endHeaderPos: int, totalLen: int) -> int
+  requires { totalLen >= 0 }
+  ensures { result >= 0 && result <= totalLen }
+  tests [((42, 100), 42), ((-1, 100), 0), ((150, 100), 100), ((0, 0), 0)]
+{
+  if endHeaderPos <= 0 then 0
+  else if endHeaderPos > totalLen then totalLen
+  else endHeaderPos
+}
+
+-- Recognized PLY format tokens.
+export pure func plyIsKnownFormat(fmt: string) -> bool
+  tests [
+    ("ascii", true),
+    ("binary_little_endian", true),
+    ("binary_big_endian", true),
+    ("unknown", false)
+  ]
+{
+  fmt == "ascii" || fmt == "binary_little_endian" || fmt == "binary_big_endian"
+}
+
+type PlyElement = {
+  name: string,
+  count: string,
+  props: [string]
+}
+
+type PlyHeader = {
+  format: string,
+  comments: [string],
+  elements: [PlyElement]
+}
+
+pure func stripCr(s: string) -> string =
+  if endsWith(s, "\r") then substring(s, 0, length(s) - 1) else s
+
+pure func nthStr(xs: [string], idx: int) -> string =
+  match nth(xs, idx) {
+    Some(s) => s,
+    None => ""
+  }
+
+pure func stepPlyLine(st: PlyHeader, rawLine: string) -> PlyHeader {
+  let line = trim(stripCr(rawLine));
+  if length(line) == 0 || line == "ply" || line == "end_header" then st
+  else if startsWith(line, "format ") then
+    { st | format: trim(substring(line, 7, length(line))) }
+  else if startsWith(line, "comment ") then
+    { st | comments: trim(substring(line, 8, length(line))) :: st.comments }
+  else if startsWith(line, "element ") then {
+    let toks = words(line);
+    let el = { name: nthStr(toks, 1), count: nthStr(toks, 2), props: [] };
+    { st | elements: el :: st.elements }
+  }
+  else if startsWith(line, "property ") then {
+    let propDesc = trim(substring(line, 9, length(line)));
+    match st.elements {
+      [] => st,
+      el :: rest => { st | elements: { el | props: propDesc :: el.props } :: rest }
+    }
+  }
+  else st
+}
+
+export pure func parsePly(content: string) -> Result[PlyParseResult, string] {
+  if length(trim(content)) == 0 then Err("empty PLY file")
+  else if not (startsWith(content, "ply\n") || startsWith(content, "ply\r\n") || trim(content) == "ply") then
+    Err("malformed PLY: file does not start with 'ply' magic line")
+  else {
+    let endPos = find(content, "end_header");
+    if endPos < 0 then Err("malformed PLY: missing 'end_header' marker")
+    else {
+      let cut = plyHeaderCutIndex(endPos, length(content));
+      let headerText = substring(content, 0, cut);
+      let init = { format: "", comments: [], elements: [] };
+      let parsed = foldl(stepPlyLine, init, split(headerText, "\n"));
+      let elements = map(\e. { e | props: reverse(e.props) }, reverse(parsed.elements));
+      let comments = reverse(parsed.comments);
+
+      let metaHdrs = [simpleCell("Property"), simpleCell("Value")];
+      let metaRows = [
+        [simpleCell("PLY Format"), simpleCell(if length(parsed.format) > 0 then parsed.format else "unspecified")],
+        [simpleCell("Element Groups"), simpleCell(show(listLength(elements)))],
+        [simpleCell("Comments"), simpleCell(show(listLength(comments)))]
+      ];
+
+      let elemHdrs = [simpleCell("Element"), simpleCell("Count"), simpleCell("Properties")];
+      let elemRows = map(\e. [
+        simpleCell(e.name),
+        simpleCell(e.count),
+        simpleCell(join("; ", e.props))
+      ], elements);
+
+      let commentBlocks = match comments {
+        [] => [],
+        _ => [mkHeading("Header Comments", 3), mkPara(join("\n", comments))]
+      };
+      let elemBlocks = match elemRows {
+        [] => [],
+        _ => [mkTableFull(elemRows, elemHdrs, "PLY Elements & Properties")]
+      };
+      let section = mkSection("ply-header",
+        concat([mkHeading("PLY Point Cloud / Mesh Header", 2), mkTable(metaRows, metaHdrs)],
+               concat(elemBlocks, commentBlocks)));
+      Ok({ metadata: emptyMetadata(), blocks: [section], warnings: [] })
+    }
+  }
+}
+
+pure func testParsePlyHeader() -> bool
+  tests [((), true)]
+{
+  let sample = join("\n", [
+    "ply",
+    "format binary_little_endian 1.0",
+    "comment generated by LiDAR scan",
+    "element vertex 125000",
+    "property float x",
+    "property float y",
+    "property float z",
+    "element face 0",
+    "property list uchar int vertex_indices",
+    "end_header",
+    "BINARY_PAYLOAD_IGNORED"
+  ]);
+  let okValid = match parsePly(sample) {
+    Ok(res) => listLength(res.blocks) == 1,
+    Err(_) => false
+  };
+  let okBad = match parsePly("not a ply file") {
+    Err(_) => true,
+    Ok(_) => false
+  };
+  okValid && okBad
+}

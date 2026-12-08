@@ -67,6 +67,8 @@ export pure func detectFormat(ext: string) -> string
     ("rtf", "rtf"),
     ("dxf", "dxf"),
     ("dwg", "dwg"),
+    ("ply", "ply"),
+    ("idf", "idf"),
     ("txt", "text"),
     ("xml", "text"),
     ("foo", "unknown")
@@ -92,6 +94,8 @@ export pure func detectFormat(ext: string) -> string
   else if ext == "dxf" then "dxf"
   else if ext == "dxf-binary" then "dxf-binary"
   else if ext == "dwg" then "dwg"
+  else if ext == "ply" then "ply"
+  else if ext == "idf" then "idf"
   else if ext == "txt" || ext == "xml" || ext == "json" then "text"
   else "unknown"
 }
@@ -151,11 +155,13 @@ export pure func needsAI(format: string) -> bool
     ("rtf", false),
     ("dxf", false),
     ("dwg", false),
+    ("ply", false),
+    ("idf", false),
     ("text", false),
     ("unknown", true)
   ]
 {
-  if format == "zip-office" || format == "text" || format == "csv" || format == "markdown" || format == "html" || format == "epub" || format == "zip-odf" || format == "email" || format == "latex" || format == "rtf" || format == "dxf" || format == "dwg" || format == "dxf-binary" then false
+  if format == "zip-office" || format == "text" || format == "csv" || format == "markdown" || format == "html" || format == "epub" || format == "zip-odf" || format == "email" || format == "latex" || format == "rtf" || format == "dxf" || format == "dwg" || format == "dxf-binary" || format == "ply" || format == "idf" then false
   else true
 }
 
@@ -179,6 +185,8 @@ export pure func strategyDescription(format: string) -> string
     ("latex", "LaTeX structural parsing (pure AILANG, deterministic)"),
     ("rtf", "RTF tokenizer + CP1252/Unicode decoder (pure AILANG)"),
     ("dxf", "ASCII DXF CAD structural & annotation parser (pure AILANG)"),
+    ("ply", "PLY point-cloud/mesh header parser (pure AILANG)"),
+    ("idf", "EnergyPlus IDF building model parser (pure AILANG)"),
     ("text", "Direct text reading"),
     ("unknown", "AI multimodal extraction (best effort)")
   ]
@@ -198,6 +206,8 @@ export pure func strategyDescription(format: string) -> string
   else if format == "rtf" then "RTF tokenizer + CP1252/Unicode decoder (pure AILANG)"
   else if format == "dxf" then "ASCII DXF CAD structural & annotation parser (pure AILANG)"
   else if format == "dwg" || format == "dxf-binary" then "Unsupported binary CAD format (convert to ASCII DXF)"
+  else if format == "ply" then "PLY point-cloud/mesh header parser (pure AILANG)"
+  else if format == "idf" then "EnergyPlus IDF building model parser (pure AILANG)"
   else if format == "text" then "Direct text reading"
   else "AI multimodal extraction (best effort)"
 }
@@ -323,6 +333,7 @@ pure func sniffTextFormat(b64: string) -> string {
   let head = sniffHeadText(b64);
   if sniffLooksLikeRfc5322(head, truncated) then "eml"
   else if sniffLooksLikeAsciiDxf(head) then "dxf"
+  else if startsWith(head, "ply\n") || startsWith(head, "ply\r\n") then "ply"
   else "unknown"
 }
 

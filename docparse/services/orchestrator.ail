@@ -73,13 +73,15 @@ import docparse/services/zip_extract (resolveBlockImages, findSlideEntries, find
 import std/zip (listEntries)
 import docparse/services/html_parser (parseHtmlDoc)
 import docparse/services/markdown_parser (parseMarkdown, parseMarkdownMeta)
-import docparse/services/csv_parser (parseCsv)
+import docparse/services/csv_parser (parseCsv, parseCsvBounded)
 import docparse/services/eml_parser (
   parseEml, parseMbox, parseMboxThreaded, parseEmlMetadata, parseMboxMetadata
 )
 
 import docparse/services/rtf_parser (parseRtf)
 import docparse/services/dxf_parser (parseDxf)
+import docparse/services/ply_parser (parsePly)
+import docparse/services/idf_parser (parseIdf)
 
 -- Full-ladder only
 import docparse/services/tex_parser (parseLatex, parseLatexMetadata)
@@ -192,6 +194,8 @@ export func parseDocumentPure(filepath: string, opts: ParseOptions)
   else if format == "dxf" then orchDxf(filepath)
   else if format == "dxf-binary" then Err("binary DXF is not supported; re-export as ASCII DXF")
   else if format == "dwg" then Err("DWG is a proprietary binary format; convert to ASCII DXF first")
+  else if format == "ply" then orchPly(filepath)
+  else if format == "idf" then orchIdf(filepath)
   else if format == "text" then Ok(orchText(filepath))
   else Err(orchPureRefusal(format))
 }
@@ -322,6 +326,8 @@ pure func orchDeterministicFormat(format: string) -> bool
     ("email", true),
     ("rtf", true),
     ("dxf", true),
+    ("ply", true),
+    ("idf", true),
     ("text", true),
     ("pdf", false),
     ("unknown", false)
@@ -329,7 +335,7 @@ pure func orchDeterministicFormat(format: string) -> bool
 {
   format == "zip-office" || format == "zip-odf" || format == "epub"
   || format == "html" || format == "markdown" || format == "csv"
-  || format == "email" || format == "rtf" || format == "dxf" || format == "text"
+  || format == "email" || format == "rtf" || format == "dxf" || format == "ply" || format == "idf" || format == "text"
 }
 
 -- --- DOCX / PPTX / XLSX ---
@@ -513,9 +519,15 @@ func orchResolveMdImage(block: Block, baseDir: string) -> Block ! {FS} =
 
 -- `ext` is "csv" or "tsv" — detectFormat routes both here because they share a
 -- parsing strategy, but the reported format must stay the one the user gave us.
-func orchCsv(filepath: string, ext: string) -> ParseOutcome ! {FS} = {
+func orchCsv(filepath: string, ext: string) -> ParseOutcome ! {FS} =
+  orchCsvBounded(filepath, ext, 0)
+
+func orchCsvBounded(filepath: string, ext: string, maxRows: int) -> ParseOutcome ! {FS} = {
   let delim = if ext == "tsv" then "\t" else ",";
-  let blocks = parseCsv(readFile(filepath), delim);
+  let safeMax = if maxRows < 0 then 0 else maxRows;
+  let blocks = if safeMax > 0
+    then parseCsvBounded(readFile(filepath), delim, safeMax)
+    else parseCsv(readFile(filepath), delim);
   mkOutcome(ext, filepath, emptyMetadata(), blocks,
     ["Parsed ${ext}: ${show(countBlocks(blocks))} blocks"], [], 0)
 }
@@ -698,6 +710,20 @@ func orchDxf(filepath: string) -> Result[ParseOutcome, string] ! {FS} = {
   }
 }
 
+func orchPly(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
+  match parsePly(readFile(filepath)) {
+    Ok(res) => Ok(mkOutcome("ply", filepath, res.metadata, res.blocks,
+      ["Parsed PLY: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+    Err(msg) => Err("PLY parse failed: ${msg}")
+  }
+
+func orchIdf(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
+  match parseIdf(readFile(filepath)) {
+    Ok(res) => Ok(mkOutcome("idf", filepath, res.metadata, res.blocks,
+      ["Parsed IDF: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+    Err(msg) => Err("IDF parse failed: ${msg}")
+  }
+
 func orchText(filepath: string) -> ParseOutcome ! {FS} = {
   let content = readFile(filepath);
   mkOutcome("text", filepath, emptyMetadata(),
@@ -719,6 +745,13 @@ export func parseDocument(filepath: string, opts: ParseOptions)
   -- bundles must be recognised by full filename before format detection.
   let format = if isTarGz(filepath) then "latex" else detectFormat(ext);
   if format == "pdf" then orchPdf(filepath, opts)
+  else if format == "csv" then {
+    let maxRows = match stringToInt(getEnvOr("DOCPARSE_MAX_TABLE_ROWS", "0")) {
+      Some(n) => if n > 0 then n else 0,
+      None => 0
+    };
+    Ok(orchCsvBounded(filepath, ext, maxRows))
+  }
   else if format == "latex" then Ok(orchEnrich(filepath, orchLatex(filepath), opts))
   else if format == "image" then Ok(orchMedia(filepath, "image", parseDocumentImage(filepath, orchImageMime(ext))))
   else if format == "audio" then Ok(orchMedia(filepath, "audio", parseAudio(filepath, orchAudioMime(ext))))
