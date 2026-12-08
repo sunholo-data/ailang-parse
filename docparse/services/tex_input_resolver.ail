@@ -57,15 +57,15 @@ pure func texVisited(visited: [string], path: string) -> bool =
 -- --- Main entry point --------------------------------------------------------
 
 -- Expand all \input and \include directives in `content`, resolving
--- relative to `basedir`. Safe on single-file papers (returns content
--- unchanged when no directives are found).
+-- relative to `basedir` (standard TeX root-document resolution, with fallback
+-- to the current file's directory for relative sub-includes).
 export func expandInputs(basedir: string, content: string) -> string ! {IO, FS} =
-  expandAtDepth(basedir, content, 0, [])
+  expandAtDepth(basedir, basedir, content, 0, [])
 
 -- Internal recursion with depth & visited-set tracking.
-func expandAtDepth(basedir: string, content: string, depth: int, visited: [string]) -> string ! {IO, FS} {
+func expandAtDepth(rootDir: string, curDir: string, content: string, depth: int, visited: [string]) -> string ! {IO, FS} {
   if depth > 10 then depthCapHit(content)
-  else expandScan(basedir, content, 0, depth, visited)
+  else expandScan(rootDir, curDir, content, 0, depth, visited)
 }
 
 -- Helper: log + return content unchanged when we hit the recursion cap.
@@ -77,7 +77,7 @@ func depthCapHit(content: string) -> string ! {IO} {
 -- Scan `content` starting at `fromIdx` for the earliest of \input{ or
 -- \include{.  When found, splice in the resolved file and continue scanning
 -- from just after the insertion.
-func expandScan(basedir: string, content: string, fromIdx: int, depth: int, visited: [string]) -> string ! {IO, FS} {
+func expandScan(rootDir: string, curDir: string, content: string, fromIdx: int, depth: int, visited: [string]) -> string ! {IO, FS} {
   if fromIdx >= length(content) then content
   else
     let tail = substring(content, fromIdx, length(content)) in
@@ -98,8 +98,11 @@ func expandScan(basedir: string, content: string, fromIdx: int, depth: int, visi
         let arg = substring(content, argStart, argEnd) in
         let before = substring(content, 0, absoluteIdx) in
         let after = substring(content, argEnd + 1, length(content)) in
-        let resolved = resolveTexPath(basedir, arg) in
-        expandOne(basedir, before, after, arg, resolved, depth, visited, absoluteIdx)
+        -- Standard LaTeX resolves nested \input paths relative to main.tex's
+        -- rootDir; fall back to curDir if not found at root.
+        let resolvedRoot = resolveTexPath(rootDir, arg) in
+        let resolved = if length(resolvedRoot) > 0 then resolvedRoot else resolveTexPath(curDir, arg) in
+        expandOne(rootDir, curDir, before, after, arg, resolved, depth, visited, absoluteIdx)
 }
 
 pure func pickEarliest(a: int, b: int) -> {idx: int, marker: string} {
@@ -111,32 +114,32 @@ pure func pickEarliest(a: int, b: int) -> {idx: int, marker: string} {
 }
 
 -- Read + recurse the resolved file, then splice and keep scanning.
-func expandOne(basedir: string, before: string, after: string, arg: string,
+func expandOne(rootDir: string, curDir: string, before: string, after: string, arg: string,
                resolved: string, depth: int, visited: [string], insertAt: int) -> string ! {IO, FS} {
   if length(resolved) == 0 then
     -- Unresolved: replace directive with a comment so scan continues cleanly.
     let replacement = "% [input not found: ${arg}]" in
     let patched = "${before}${replacement}${after}" in
-    expandScan(basedir, patched, insertAt + length(replacement), depth, visited)
+    expandScan(rootDir, curDir, patched, insertAt + length(replacement), depth, visited)
   else if texVisited(visited, resolved) then
     let replacement = "% [input cycle: ${arg}]" in
     let patched = "${before}${replacement}${after}" in
-    expandScan(basedir, patched, insertAt + length(replacement), depth, visited)
-  else readAndExpand(basedir, before, after, arg, resolved, depth, visited, insertAt)
+    expandScan(rootDir, curDir, patched, insertAt + length(replacement), depth, visited)
+  else readAndExpand(rootDir, curDir, before, after, arg, resolved, depth, visited, insertAt)
 }
 
 -- Successful-resolution branch split out so the top-level `let`s don't
 -- cross an effectful println inline.
-func readAndExpand(basedir: string, before: string, after: string, arg: string,
+func readAndExpand(rootDir: string, curDir: string, before: string, after: string, arg: string,
                    resolved: string, depth: int, visited: [string], insertAt: int) -> string ! {IO, FS} {
   let inner = readFile(resolved) in
   let _ = println("    [\\input] ${arg} -> ${resolved} (${show(length(inner))} chars)") in
   let newVisited = [resolved] ++ visited in
   let innerDir = texDirname(resolved) in
-  let expanded = expandAtDepth(innerDir, inner, depth + 1, newVisited) in
+  let expanded = expandAtDepth(rootDir, innerDir, inner, depth + 1, newVisited) in
   let replacement = "\n${expanded}\n" in
   let patched = "${before}${replacement}${after}" in
-  expandScan(basedir, patched, insertAt + length(replacement), depth, visited)
+  expandScan(rootDir, curDir, patched, insertAt + length(replacement), depth, visited)
 }
 
 -- Resolve `arg` against `basedir`. Try `basedir/arg.tex`, then `basedir/arg`.
