@@ -78,6 +78,7 @@ func pdfpgFindBytesBack(data: bytes, pat: [int], from: int, floor: int) -> int =
   else pdfpgFindBytesBack(data, pat, from - 1, floor)
 
 pure func pdfpgKwStream() -> [int] = [115, 116, 114, 101, 97, 109]
+pure func pdfpgKwEndstream() -> [int] = [101, 110, 100, 115, 116, 114, 101, 97, 109]
 pure func pdfpgKwEndobj() -> [int] = [101, 110, 100, 111, 98, 106]
 pure func pdfpgKwTrailer() -> [int] = [116, 114, 97, 105, 108, 101, 114]
 pure func pdfpgKwStartxref() -> [int] = [115, 116, 97, 114, 116, 120, 114, 101, 102]
@@ -290,16 +291,100 @@ pure func pdfpgAddUp(row: [int], prev: [int], acc: [int]) -> [int] =
 pure func pdfpgAddSub(row: [int], left: int, acc: [int]) -> [int] =
   match row { [] => reverse(acc), x :: r => { let v = (x + left) % 256; pdfpgAddSub(r, v, v :: acc) } }
 
--- Undo the PNG predictor on rows of 1 + cols bytes. Filters 0 (none), 1 (sub,
--- with one byte per pixel) and 2 (up) are what cross-reference streams use;
--- any other filter byte marks the result bad.
+-- PNG Paeth predictor (RFC 2083 §6.6), Z3-verified byte range [0, 255].
+export pure func pdfpgPaeth(a: int, b: int, c: int) -> int
+  requires { a >= 0 && a < 256 && b >= 0 && b < 256 && c >= 0 && c < 256 }
+  ensures { result >= 0 && result < 256 }
+  tests [
+    ((10, 20, 15), 15),
+    ((100, 200, 150), 150),
+    ((0, 0, 0), 0),
+    ((255, 255, 255), 255),
+    ((10, 250, 20), 250)
+  ]
+{
+  let p = a + b - c;
+  let pa = if p >= a then p - a else a - p;
+  let pb = if p >= b then p - b else b - p;
+  let pc = if p >= c then p - c else c - p;
+  if pa <= pb && pa <= pc then a
+  else if pb <= pc then b
+  else c
+}
+
+-- PNG Average filter (type 3) reconstruction for one byte, Z3-verified.
+export pure func pdfpgAvgByte(raw: int, left: int, up: int) -> int
+  requires { raw >= 0 && raw < 256 && left >= 0 && left < 256 && up >= 0 && up < 256 }
+  ensures { result >= 0 && result < 256 }
+  tests [
+    ((10, 20, 30), 35),
+    ((250, 20, 20), 14),
+    ((0, 0, 0), 0)
+  ]
+{
+  (raw + (left + up) / 2) % 256
+}
+
+-- PNG Paeth filter (type 4) reconstruction for one byte, Z3-verified.
+export pure func pdfpgPaethByte(raw: int, left: int, up: int, upLeft: int) -> int
+  requires { raw >= 0 && raw < 256 && left >= 0 && left < 256 && up >= 0 && up < 256 && upLeft >= 0 && upLeft < 256 }
+  ensures { result >= 0 && result < 256 }
+  tests [
+    ((5, 10, 20, 15), 20),
+    ((250, 10, 20, 15), 9)
+  ]
+{
+  (raw + pdfpgPaeth(left, up, upLeft)) % 256
+}
+
+pure func pdfpgClampByte(x: int) -> int =
+  let m = x % 256 in if m < 0 then m + 256 else m
+
+pure func pdfpgAddAvg(row: [int], prev: [int], left: int, acc: [int]) -> [int] =
+  match row {
+    [] => reverse(acc),
+    x :: r => match prev {
+      [] => {
+        let v = pdfpgAvgByte(pdfpgClampByte(x), pdfpgClampByte(left), 0);
+        pdfpgAddAvg(r, [], v, v :: acc)
+      },
+      p :: pr => {
+        let v = pdfpgAvgByte(pdfpgClampByte(x), pdfpgClampByte(left), pdfpgClampByte(p));
+        pdfpgAddAvg(r, pr, v, v :: acc)
+      }
+    }
+  }
+
+pure func pdfpgAddPaeth(row: [int], prev: [int], left: int, upLeft: int, acc: [int]) -> [int] =
+  match row {
+    [] => reverse(acc),
+    x :: r => match prev {
+      [] => {
+        let v = pdfpgPaethByte(pdfpgClampByte(x), pdfpgClampByte(left), 0, pdfpgClampByte(upLeft));
+        pdfpgAddPaeth(r, [], v, 0, v :: acc)
+      },
+      p :: pr => {
+        let up = pdfpgClampByte(p);
+        let v = pdfpgPaethByte(pdfpgClampByte(x), pdfpgClampByte(left), up, pdfpgClampByte(upLeft));
+        pdfpgAddPaeth(r, pr, v, up, v :: acc)
+      }
+    }
+  }
+
+-- Undo the PNG predictor on rows of 1 + cols bytes. Supports all 5 PNG filter
+-- types: 0 (None), 1 (Sub), 2 (Up), 3 (Average), 4 (Paeth).
 pure func pdfpgUnpredict(data: [int], cols: int, prev: [int], acc: [[int]], ok: bool) -> { rows: [[int]], ok: bool } =
   match data {
     [] => { rows: reverse(acc), ok: ok },
     ft :: rest => {
       let raw = pdfpgTake(rest, cols, []);
-      let row = if ft == 2 then pdfpgAddUp(raw, prev, []) else if ft == 1 then pdfpgAddSub(raw, 0, []) else raw;
-      pdfpgUnpredict(pdfpgDrop(rest, cols), cols, row, row :: acc, ok && ft >= 0 && ft <= 2)
+      let row =
+        if ft == 2 then pdfpgAddUp(raw, prev, [])
+        else if ft == 1 then pdfpgAddSub(raw, 0, [])
+        else if ft == 3 then pdfpgAddAvg(raw, prev, 0, [])
+        else if ft == 4 then pdfpgAddPaeth(raw, prev, 0, 0, [])
+        else raw;
+      pdfpgUnpredict(pdfpgDrop(rest, cols), cols, row, row :: acc, ok && ft >= 0 && ft <= 4)
     }
   }
 
@@ -330,6 +415,32 @@ func pdfpgStreamBytes(data: bytes, off: int, len: int) -> Option[bytes] {
   else {
     let e = pdfpgEolLen(getOrElse(byteAt(data, s + 6), 0), getOrElse(byteAt(data, s + 7), 0));
     sliceLen(data, s + 6 + e, len)
+  }
+}
+
+-- Fallback stream reader when /Length is an indirect reference (e.g. /Length 42 0 R)
+-- on a cross-reference stream whose xref map is not yet built: scan forward to
+-- `endstream` (bounded to 4 MB) and trim the single trailing EOL before `endstream`.
+func pdfpgStreamBytesUntilEndstream(data: bytes, off: int) -> Option[bytes] {
+  let s = pdfpgStreamKwBytes(data, off, off + 4000000);
+  if s < 0 then None
+  else {
+    let e = pdfpgEolLen(getOrElse(byteAt(data, s + 6), 0), getOrElse(byteAt(data, s + 7), 0));
+    let start = s + 6 + e;
+    let n = blen(data);
+    let lim = if start + 4000000 < n then start + 4000000 else n;
+    let endPos = pdfpgFindBytes(data, pdfpgKwEndstream(), start, lim);
+    if endPos < start then None
+    else {
+      let b1 = getOrElse(byteAt(data, endPos - 1), 0);
+      let b2 = getOrElse(byteAt(data, endPos - 2), 0);
+      let trimEnd =
+        if endPos >= start + 2 && b2 == 13 && b1 == 10 then endPos - 2
+        else if endPos >= start + 1 && (b1 == 10 || b1 == 13) then endPos - 1
+        else endPos;
+      if trimEnd < start then None
+      else sliceLen(data, start, trimEnd - start)
+    }
   }
 }
 
@@ -393,9 +504,10 @@ func pdfpgReadXref(data: bytes, off: int, acc: PdfpgXref, depth: int) -> PdfpgXr
   } else {
     let d = pdfpgDictAt(data, off);
     let w = pdfpgDictIntArray(d, "/W");
-    let len = pdfpgDictInt(d, "/Length");
-    if llen(w) != 3 || len < 0 then pdfpgBad(acc, "no cross-reference data at offset ${intToStr(off)}")
-    else match pdfpgStreamBytes(data, off, len) {
+    let lenRef = pdfpgDictRef(d, "/Length");
+    let len = if lenRef >= 0 then -1 else pdfpgDictInt(d, "/Length");
+    if llen(w) != 3 then pdfpgBad(acc, "no cross-reference data at offset ${intToStr(off)}")
+    else match (if len >= 0 then pdfpgStreamBytes(data, off, len) else pdfpgStreamBytesUntilEndstream(data, off)) {
       None => pdfpgBad(acc, "cross-reference stream has no data"),
       Some(raw) => match (if contains(d, "/FlateDecode") then pdfpgInflate(raw) else Some(raw)) {
         None => pdfpgBad(acc, "cross-reference stream would not inflate"),
@@ -511,7 +623,7 @@ type PdfpgOpened = { doc: PdfpgDoc, pages: [int] }
 
 func pdfpgOpen(data: bytes) -> Result[PdfpgOpened, string] {
   let n = blen(data);
-  let sx = pdfpgFindBytesBack(data, pdfpgKwStartxref(), n - 9, if n > 2048 then n - 2048 else 0);
+  let sx = pdfpgFindBytesBack(data, pdfpgKwStartxref(), n - 9, if n > 65536 then n - 65536 else 0);
   if sx < 0 then Err("not a PDF this reader can follow: no startxref")
   else {
     let off = pdfpgIntAt(pdfpgSliceStr(data, sx + 9, sx + 40), 0).v;

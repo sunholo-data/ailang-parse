@@ -55,13 +55,24 @@ export pure func pdfPopplerWordLoss(popplerWords: int, pdftotextWords: int) -> b
 
 -- Route a single page under the chosen policy.
 -- Policies:
---   "hybrid"    -> textless pages to "ai"; word-loss pages to "pdftotext"; else "poppler"
---   "auto-free" -> deterministic-only dual guard: word-loss pages to "pdftotext"; else "poppler"
---   any other   -> explicit engine name verbatim ("poppler", "pdftotext", "ai", "docling", ...)
-export pure func pdfRouteOnePage(audit: PdfPageAudit, policy: string, aiResolution: string) -> PdfPageRoute =
+--   "hybrid"     -> textless pages to "ai"; word-loss pages to "pdftotext"; else "poppler"
+--   "auto-local" -> textless pages to "docling" (local OCR); word-loss pages to "pdftotext"; else "poppler"
+--   "auto-free"  -> deterministic-only dual guard: word-loss pages to "pdftotext"; else "poppler"
+--   any other    -> explicit engine name verbatim ("poppler", "pdftotext", "ai", "docling", ...)
+export pure func pdfRouteOnePage(audit: PdfPageAudit, policy: string, aiResolution: string) -> PdfPageRoute
+  ensures { result.page == audit.page }
+=
   if policy == "hybrid" then
     if audit.textless then
       {page: audit.page, engine: "ai", resolution: aiResolution, reason: "textless_page"}
+    else if audit.popplerWords >= 0 && audit.pdftotextWords > 0
+            && pdfPopplerWordLoss(audit.popplerWords, audit.pdftotextWords) then
+      {page: audit.page, engine: "pdftotext", resolution: "", reason: "poppler_word_loss"}
+    else
+      {page: audit.page, engine: "poppler", resolution: "", reason: "text_layer"}
+  else if policy == "auto-local" then
+    if audit.textless then
+      {page: audit.page, engine: "docling", resolution: "", reason: "textless_page"}
     else if audit.popplerWords >= 0 && audit.pdftotextWords > 0
             && pdfPopplerWordLoss(audit.popplerWords, audit.pdftotextWords) then
       {page: audit.page, engine: "pdftotext", resolution: "", reason: "poppler_word_loss"}
@@ -185,6 +196,18 @@ export pure func pdfRouterTestShape() -> string
     {page: 3, textless: true, popplerWords: 0, pdftotextWords: 0}
   ];
   let routes = pdfRoutePages(audits, "hybrid", "medium");
+  join("|", map(\r. "${intToStr(r.page)}:${r.engine}", routes))
+}
+
+export pure func pdfRouterAutoLocalTestShape() -> string
+  tests [((), "1:poppler|2:pdftotext|3:docling")]
+{
+  let audits = [
+    {page: 1, textless: false, popplerWords: 100, pdftotextWords: 100},
+    {page: 2, textless: false, popplerWords: 20, pdftotextWords: 80},
+    {page: 3, textless: true, popplerWords: 0, pdftotextWords: 0}
+  ];
+  let routes = pdfRoutePages(audits, "auto-local", "");
   join("|", map(\r. "${intToStr(r.page)}:${r.engine}", routes))
 }
 

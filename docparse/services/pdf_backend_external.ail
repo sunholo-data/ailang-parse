@@ -111,7 +111,7 @@ pure func adapterAsset() -> string = "pdf_backends/adapter.py"
 -- Python distributions a backend needs in the ephemeral `--no-project` env.
 -- pdftotext and words shell out to poppler and need only the stdlib.
 pure func backendWithArgs(backend: string) -> [string] =
-  if backend == "docling" then ["--with", "docling"]
+  if backend == "docling" || backend == "docling-pages" then ["--with", "docling"]
   else if backend == "liteparse" then ["--with", "liteparse"]
   else []
 
@@ -596,3 +596,19 @@ func pdfRunBackend(backend: string, filepath: string, projectRoot: string) -> Re
     Ok(doc) => Ok(decodeAdapterDocPages(doc, backend != "pdftotext"))
   }
 }
+
+-- Run a page-scoped local backend (e.g. "docling-pages") on an explicit list of
+-- 1-based page numbers, returning paged blocks ready for orchSplicePdfPages.
+export func parsePdfPagesViaBackend(backend: string, filepath: string, pages: [int], projectRoot: string)
+    -> Result[ExternalDocResult, string] ! {FS, Process} =
+  match pages {
+    [] => Err("no pages specified for '${backend}'"),
+    _ => {
+      let layout = backendLayout(projectRoot, backend);
+      let pagesCsv = join(",", map(\p. show(p), pages));
+      match runJson("uv", layout.uvArgs ++ ["python", layout.adapter, backend, filepath, pagesCsv]) {
+        Err(e) => Err(formatError(e)),
+        Ok(doc) => Ok(decodeAdapterDocPages(doc, true))
+      }
+    }
+  }

@@ -57,6 +57,10 @@ DEFAULT_AI_MODEL="gemini-3.5-flash-lite"
 MODULES=(
   docparse/types/document.ail
   docparse/services/format_router.ail
+  docparse/services/csv_parser.ail
+  docparse/services/dxf_parser.ail
+  docparse/services/ply_parser.ail
+  docparse/services/idf_parser.ail
   docparse/services/zip_extract.ail
   docparse/services/docx_parser.ail
   docparse/services/pptx_parser.ail
@@ -106,6 +110,9 @@ MODULES=(
   docparse/services/browser_csv.ail
   docparse/services/browser_markdown.ail
   docparse/services/browser_rtf.ail
+  docparse/services/browser_dxf.ail
+  docparse/services/browser_ply.ail
+  docparse/services/browser_idf.ail
   docparse/services/browser_tex.ail
   docparse/services/browser_eml.ail
   docparse/services/browser_odf.ail
@@ -140,6 +147,9 @@ MODULES=(
   docparse/services/tex_input_resolver.ail
   docparse/services/tex_archive_extract.ail
   docparse/services/rtf_parser.ail
+  docparse/services/dxf_parser.ail
+  docparse/services/ply_parser.ail
+  docparse/services/idf_parser.ail
   docparse/services/orchestrator.ail
   docparse/services/convert_local.ail
   docparse/services/blocks_loader.ail
@@ -164,6 +174,10 @@ TEST_MODULES=(
   docparse/services/xlsx_hyperlinks.ail
   docparse/services/xlsx_parser.ail
   docparse/services/format_router.ail
+  docparse/services/csv_parser.ail
+  docparse/services/dxf_parser.ail
+  docparse/services/ply_parser.ail
+  docparse/services/idf_parser.ail
   docparse/services/eml_parser.ail
   docparse/services/eml_parser_tests.ail
   docparse/services/zip_extract.ail
@@ -182,6 +196,7 @@ TEST_MODULES=(
   docparse/services/odt_generator.ail
   docparse/services/odp_generator.ail
   docparse/services/ods_generator.ail
+  docparse/services/pdf_pages.ail
   docparse/services/pdf_backend_external.ail
   docparse/services/pdf_router.ail
   docparse/services/pdf_furniture.ail
@@ -526,6 +541,7 @@ RECURSIVE=false
 # pointed users at the paid AI backend.
 PDF_BACKEND="${DOCPARSE_PDF_BACKEND:-}"
 PAGES_SPEC="${DOCPARSE_PAGES:-}"
+MAX_TABLE_ROWS="${DOCPARSE_MAX_TABLE_ROWS:-}"
 AI_RESOLUTION="${DOCPARSE_AI_RESOLUTION:-}"
 EXTRA_FLAGS=()
 DEEP_REQUESTED=false
@@ -730,9 +746,9 @@ while [ $# -gt 0 ]; do
     --pdf-backend)
       PDF_BACKEND="$2"
       case "$PDF_BACKEND" in
-        pdftotext|poppler|auto-free|ai|hybrid|docling|liteparse) ;;
+        pdftotext|poppler|auto-free|auto-local|ai|hybrid|docling|liteparse) ;;
         *)
-          echo "Error: --pdf-backend must be one of: pdftotext, poppler, auto-free, ai, hybrid, docling, liteparse (got: $PDF_BACKEND)" >&2
+          echo "Error: --pdf-backend must be one of: pdftotext, poppler, auto-free, auto-local, ai, hybrid, docling, liteparse (got: $PDF_BACKEND)" >&2
           exit 2
           ;;
       esac
@@ -744,6 +760,14 @@ while [ $# -gt 0 ]; do
         exit 2
       fi
       PAGES_SPEC="$2"
+      shift 2
+      ;;
+    --max-table-rows)
+      if [ $# -lt 2 ] || ! [[ "$2" =~ ^[0-9]+$ ]]; then
+        echo "Error: --max-table-rows requires a non-negative integer (e.g. --max-table-rows 40)" >&2
+        exit 2
+      fi
+      MAX_TABLE_ROWS="$2"
       shift 2
       ;;
     --ai-resolution)
@@ -1102,6 +1126,9 @@ if [ -n "$PDF_BACKEND" ]; then
 fi
 if [ -n "$PAGES_SPEC" ]; then
   ENV_PREFIX+=(DOCPARSE_PAGES="$PAGES_SPEC")
+fi
+if [ -n "$MAX_TABLE_ROWS" ]; then
+  ENV_PREFIX+=(DOCPARSE_MAX_TABLE_ROWS="$MAX_TABLE_ROWS")
 fi
 if [ -n "$AI_RESOLUTION" ]; then
   ENV_PREFIX+=(DOCPARSE_AI_RESOLUTION="$AI_RESOLUTION")

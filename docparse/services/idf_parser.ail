@@ -1,0 +1,174 @@
+module docparse/services/idf_parser
+
+-- Deterministic EnergyPlus Input Data File (.idf) Parser (pure AILANG, {FS}).
+--
+-- Strips `!` comments and parses `;`-terminated comma-separated EnergyPlus
+-- objects into structured summary & object-class inventory tables using the
+-- existing Block ADT (zero AI, zero external dependencies).
+
+import std/string (
+  length, substring, find, trim, split, join, toLower, endsWith, contains
+)
+import std/list (map, filter, foldl, reverse, concat, take, nth, length as listLength)
+import std/option (Some, None)
+import std/result (Result, Ok, Err)
+import docparse/types/document (
+  Block, DocMetadata, emptyMetadata, simpleCell, mkHeading, mkTable, mkTableFull,
+  mkSection
+)
+
+export type IdfParseResult = {
+  metadata: DocMetadata,
+  blocks: [Block],
+  warnings: [string]
+}
+
+-- Z3-verified comment-strip length: returns a safe prefix length in [0, lineLen].
+export pure func idfStripCommentLen(lineLen: int, bangPos: int) -> int
+  requires { lineLen >= 0 }
+  ensures { result >= 0 && result <= lineLen }
+  tests [((20, 5), 5), ((20, -1), 20), ((20, 0), 0), ((10, 25), 10), ((0, 0), 0)]
+{
+  if bangPos < 0 || bangPos > lineLen then lineLen else bangPos
+}
+
+pure func stripCr(s: string) -> string =
+  if endsWith(s, "\r") then substring(s, 0, length(s) - 1) else s
+
+pure func stripIdfComment(line: string) -> string {
+  let clean = stripCr(line);
+  let bang = find(clean, "!");
+  let cut = idfStripCommentLen(length(clean), bang);
+  trim(substring(clean, 0, cut))
+}
+
+type IdfObject = {
+  className: string,
+  fields: [string]
+}
+
+type IdfClassStat = {
+  className: string,
+  count: int,
+  names: [string]
+}
+
+pure func parseIdfObject(rawObj: string) -> IdfObject {
+  let parts = map(trim, split(rawObj, ","));
+  match parts {
+    [] => { className: "", fields: [] },
+    cls :: rest => { className: cls, fields: rest }
+  }
+}
+
+pure func firstField(fields: [string]) -> string =
+  match fields {
+    [] => "",
+    f :: _ => f
+  }
+
+pure func bumpIdfClass(stats: [IdfClassStat], cls: string, instName: string) -> [IdfClassStat] =
+  match stats {
+    [] => [{ className: cls, count: 1, names: if length(instName) > 0 then [instName] else [] }],
+    s :: rest =>
+      if s.className == cls then {
+        let nextNames = if length(instName) > 0 && listLength(s.names) < 8
+          then concat(s.names, [instName])
+          else s.names;
+        { s | count: s.count + 1, names: nextNames } :: rest
+      }
+      else s :: bumpIdfClass(rest, cls, instName)
+  }
+
+pure func findFirstByClass(objs: [IdfObject], targetLower: string) -> [string] =
+  match objs {
+    [] => [],
+    o :: rest =>
+      if toLower(o.className) == targetLower then o.fields
+      else findFirstByClass(rest, targetLower)
+  }
+
+pure func nthOrEmpty(xs: [string], i: int) -> string =
+  match nth(xs, i) {
+    Some(s) => s,
+    None => ""
+  }
+
+export pure func parseIdf(content: string) -> Result[IdfParseResult, string] {
+  if length(trim(content)) == 0 then Err("empty IDF file")
+  else {
+    let cleanedLines = filter(\l. length(l) > 0, map(stripIdfComment, split(content, "\n")));
+    let joined = join(" ", cleanedLines);
+    if not contains(joined, ";") then Err("malformed IDF: no ';'-terminated objects found")
+    else {
+      let rawObjs = filter(\s. length(trim(s)) > 0, split(joined, ";"));
+      let objs = filter(\o. length(o.className) > 0, map(parseIdfObject, rawObjs));
+      if listLength(objs) == 0 then Err("malformed IDF: no EnergyPlus objects found")
+      else {
+        let versionFields = findFirstByClass(objs, "version");
+        let buildingFields = findFirstByClass(objs, "building");
+        let timestepFields = findFirstByClass(objs, "timestep");
+        let runPeriodFields = findFirstByClass(objs, "runperiod");
+
+        let buildingName = nthOrEmpty(buildingFields, 0);
+        let meta = {
+          title: buildingName,
+          author: "", created: "", modified: "", pageCount: 1
+        };
+
+        let summaryHdrs = [simpleCell("Model Property"), simpleCell("Value")];
+        let summaryRows = [
+          [simpleCell("EnergyPlus Version"), simpleCell(nthOrEmpty(versionFields, 0))],
+          [simpleCell("Building"), simpleCell(buildingName)],
+          [simpleCell("Timestep"), simpleCell(nthOrEmpty(timestepFields, 0))],
+          [simpleCell("RunPeriod"), simpleCell(join(", ", take(5, runPeriodFields)))],
+          [simpleCell("Total Objects"), simpleCell(show(listLength(objs)))]
+        ];
+
+        let stats = foldl(\acc o. bumpIdfClass(acc, o.className, firstField(o.fields)), [], objs);
+        let invHdrs = [simpleCell("Object Class"), simpleCell("Count"), simpleCell("Named Instances (up to 8)")];
+        let invRows = map(\s. [
+          simpleCell(s.className),
+          simpleCell(show(s.count)),
+          simpleCell(join(", ", s.names))
+        ], stats);
+
+        let blocks = [
+          mkSection("idf-summary", [
+            mkHeading("EnergyPlus Model Summary", 2),
+            mkTable(summaryRows, summaryHdrs)
+          ]),
+          mkSection("idf-inventory", [
+            mkHeading("Object Class Inventory", 2),
+            mkTableFull(invRows, invHdrs, "EnergyPlus Objects by Class")
+          ])
+        ];
+        Ok({ metadata: meta, blocks: blocks, warnings: [] })
+      }
+    }
+  }
+}
+
+pure func testParseIdfMinimal() -> bool
+  tests [((), true)]
+{
+  let sample = join("\n", [
+    "!- Synthetic EnergyPlus Model",
+    "Version, 24.1;",
+    "Building, Chiller Plant Building, 0.0, City, 0.04, 0.4, FullExterior, 25, 6;",
+    "Timestep, 4;",
+    "RunPeriod, Annual, 1, 1, , 12, 31;",
+    "Zone, Main_Plant_Zone, 0, 0, 0, 0, 1, 1;",
+    "Zone, Office_Zone, 0, 0, 0, 0, 1, 1;",
+    "Chiller:Electric:EIR, Chiller_1, 500000, 5.5;"
+  ]);
+  let okValid = match parseIdf(sample) {
+    Ok(res) => listLength(res.blocks) == 2 && res.metadata.title == "Chiller Plant Building",
+    Err(_) => false
+  };
+  let okBad = match parseIdf("!- only comments\n") {
+    Err(_) => true,
+    Ok(_) => false
+  };
+  okValid && okBad
+}

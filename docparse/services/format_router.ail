@@ -65,6 +65,10 @@ export pure func detectFormat(ext: string) -> string
     ("latex", "latex"),
     ("ltx", "latex"),
     ("rtf", "rtf"),
+    ("dxf", "dxf"),
+    ("dwg", "dwg"),
+    ("ply", "ply"),
+    ("idf", "idf"),
     ("txt", "text"),
     ("xml", "text"),
     ("foo", "unknown")
@@ -87,6 +91,11 @@ export pure func detectFormat(ext: string) -> string
   else if ext == "eml" || ext == "mbox" then "email"
   else if ext == "tex" || ext == "latex" || ext == "ltx" then "latex"
   else if ext == "rtf" then "rtf"
+  else if ext == "dxf" then "dxf"
+  else if ext == "dxf-binary" then "dxf-binary"
+  else if ext == "dwg" then "dwg"
+  else if ext == "ply" then "ply"
+  else if ext == "idf" then "idf"
   else if ext == "txt" || ext == "xml" || ext == "json" then "text"
   else "unknown"
 }
@@ -144,11 +153,15 @@ export pure func needsAI(format: string) -> bool
     ("email", false),
     ("latex", false),
     ("rtf", false),
+    ("dxf", false),
+    ("dwg", false),
+    ("ply", false),
+    ("idf", false),
     ("text", false),
     ("unknown", true)
   ]
 {
-  if format == "zip-office" || format == "text" || format == "csv" || format == "markdown" || format == "html" || format == "epub" || format == "zip-odf" || format == "email" || format == "latex" || format == "rtf" then false
+  if format == "zip-office" || format == "text" || format == "csv" || format == "markdown" || format == "html" || format == "epub" || format == "zip-odf" || format == "email" || format == "latex" || format == "rtf" || format == "dxf" || format == "dwg" || format == "dxf-binary" || format == "ply" || format == "idf" then false
   else true
 }
 
@@ -171,6 +184,9 @@ export pure func strategyDescription(format: string) -> string
     ("email", "RFC 5322 + MIME parsing (pure AILANG)"),
     ("latex", "LaTeX structural parsing (pure AILANG, deterministic)"),
     ("rtf", "RTF tokenizer + CP1252/Unicode decoder (pure AILANG)"),
+    ("dxf", "ASCII DXF CAD structural & annotation parser (pure AILANG)"),
+    ("ply", "PLY point-cloud/mesh header parser (pure AILANG)"),
+    ("idf", "EnergyPlus IDF building model parser (pure AILANG)"),
     ("text", "Direct text reading"),
     ("unknown", "AI multimodal extraction (best effort)")
   ]
@@ -188,6 +204,10 @@ export pure func strategyDescription(format: string) -> string
   else if format == "email" then "RFC 5322 + MIME parsing (pure AILANG)"
   else if format == "latex" then "LaTeX structural parsing (pure AILANG, deterministic)"
   else if format == "rtf" then "RTF tokenizer + CP1252/Unicode decoder (pure AILANG)"
+  else if format == "dxf" then "ASCII DXF CAD structural & annotation parser (pure AILANG)"
+  else if format == "dwg" || format == "dxf-binary" then "Unsupported binary CAD format (convert to ASCII DXF)"
+  else if format == "ply" then "PLY point-cloud/mesh header parser (pure AILANG)"
+  else if format == "idf" then "EnergyPlus IDF building model parser (pure AILANG)"
   else if format == "text" then "Direct text reading"
   else "AI multimodal extraction (best effort)"
 }
@@ -223,6 +243,8 @@ pure func sniffByBase64Prefix(b64: string) -> string {
   else if startsWith(b64, "UEsDB") then "zip"
   else if startsWith(b64, "SUQz") then "mp3"
   else if startsWith(b64, "UklGR") then "riff"
+  else if startsWith(b64, "QXV0b0NBRCBCaW5hcnkgRFhG") then "dxf-binary"
+  else if startsWith(b64, "QUMxM") then "dwg"
   else "unknown"
 }
 
@@ -308,8 +330,57 @@ pure func sniffHeadText(b64: string) -> string {
 -- Text-format sniff for content no binary signature matched.
 pure func sniffTextFormat(b64: string) -> string {
   let truncated = length(b64) > sniffHeadB64Chars();
-  if sniffLooksLikeRfc5322(sniffHeadText(b64), truncated) then "eml"
+  let head = sniffHeadText(b64);
+  if sniffLooksLikeRfc5322(head, truncated) then "eml"
+  else if sniffLooksLikeAsciiDxf(head) then "dxf"
+  else if startsWith(head, "ply\n") || startsWith(head, "ply\r\n") then "ply"
   else "unknown"
+}
+
+-- Does this text start with an ASCII DXF (0, SECTION) pair (allowing leading
+-- 999 comment pairs and CRLF)?
+pure func sniffStripCr(s: string) -> string =
+  if length(s) > 0 && substring(s, length(s) - 1, length(s)) == "\r"
+  then substring(s, 0, length(s) - 1)
+  else s
+
+pure func sniffTrimSpaces(s: string) -> string {
+  let n = length(s);
+  if n == 0 then ""
+  else if substring(s, 0, 1) == " " || substring(s, 0, 1) == "\t"
+    then sniffTrimSpaces(substring(s, 1, n))
+  else if substring(s, n - 1, n) == " " || substring(s, n - 1, n) == "\t"
+    then sniffTrimSpaces(substring(s, 0, n - 1))
+  else s
+}
+
+pure func sniffDxfPairs(lines: [string], remaining: int) -> bool =
+  if remaining <= 0 then false
+  else match lines {
+    [] => false,
+    _ :: [] => false,
+    cLine :: vLine :: rest => {
+      let c = sniffTrimSpaces(sniffStripCr(cLine));
+      let v = sniffTrimSpaces(sniffStripCr(vLine));
+      if c == "0" && v == "SECTION" then true
+      else if c == "999" then sniffDxfPairs(rest, remaining - 1)
+      else if length(c) == 0 then sniffDxfPairs(vLine :: rest, remaining - 1)
+      else false
+    }
+  }
+
+export pure func sniffLooksLikeAsciiDxf(text: string) -> bool {
+  if length(text) == 0 then false
+  else sniffDxfPairs(split(text, "\n"), 32)
+}
+
+export pure func testSniffAsciiDxf() -> bool
+  tests [((), true)]
+{
+  sniffLooksLikeAsciiDxf("  0\nSECTION\n  2\nHEADER\n") &&
+  sniffLooksLikeAsciiDxf("999\nGenerated by CAD\r\n0\r\nSECTION\r\n2\r\nENTITIES\r\n") &&
+  sniffLooksLikeAsciiDxf("Hello world\nSECTION\n") == false &&
+  sniffLooksLikeAsciiDxf("") == false
 }
 
 -- A header field name (RFC 5322 §2.2): one or more printable US-ASCII

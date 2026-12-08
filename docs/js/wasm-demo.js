@@ -120,6 +120,15 @@
     { name: 'docparse/services/rtf_parser', path: 'docparse/services/rtf_parser.ail', formats: ['rtf'] },
     { name: 'docparse/services/browser_rtf', path: 'docparse/services/browser_rtf.ail', formats: ['rtf'],
       binds: ['parseRtfContent'] },
+    { name: 'docparse/services/dxf_parser', path: 'docparse/services/dxf_parser.ail', formats: ['dxf'] },
+    { name: 'docparse/services/browser_dxf', path: 'docparse/services/browser_dxf.ail', formats: ['dxf'],
+      binds: ['parseDxfContent'] },
+    { name: 'docparse/services/ply_parser', path: 'docparse/services/ply_parser.ail', formats: ['ply'] },
+    { name: 'docparse/services/browser_ply', path: 'docparse/services/browser_ply.ail', formats: ['ply'],
+      binds: ['parsePlyContent'] },
+    { name: 'docparse/services/idf_parser', path: 'docparse/services/idf_parser.ail', formats: ['idf'] },
+    { name: 'docparse/services/browser_idf', path: 'docparse/services/browser_idf.ail', formats: ['idf'],
+      binds: ['parseIdfContent'] },
     { name: 'docparse/services/eml_parser', path: 'docparse/services/eml_parser.ail', formats: ['eml'] },
     { name: 'docparse/services/browser_eml', path: 'docparse/services/browser_eml.ail', formats: ['eml'],
       binds: ['parseEmlContent', 'parseEmlMeta', 'parseMboxContent', 'parseMboxMeta', 'parseMboxThreadedContent'] },
@@ -141,7 +150,7 @@
   // File extension -> LAZY_MODULES format key.
   var FORMAT_OF_EXT = {
     docx: 'docx', pptx: 'pptx', xlsx: 'xlsx', odt: 'odf', odp: 'odf', ods: 'odf', epub: 'epub',
-    html: 'html', htm: 'html', csv: 'csv', tsv: 'csv', md: 'md', txt: 'md', rtf: 'rtf',
+    html: 'html', htm: 'html', csv: 'csv', tsv: 'csv', md: 'md', txt: 'md', rtf: 'rtf', dxf: 'dxf', ply: 'ply', idf: 'idf',
     eml: 'eml', mbox: 'eml', tex: 'tex', latex: 'tex', ltx: 'tex'
   };
 
@@ -623,7 +632,7 @@
     lastFileExt = ext;
 
     // Capture buffer upfront so preview works for all file types
-    var textFormats = ['html', 'htm', 'md', 'csv', 'tsv', 'eml', 'mbox', 'tex', 'latex', 'ltx', 'rtf'];
+    var textFormats = ['html', 'htm', 'md', 'csv', 'tsv', 'eml', 'mbox', 'tex', 'latex', 'ltx', 'rtf', 'dxf', 'ply', 'idf'];
     if (textFormats.indexOf(ext) !== -1) {
       lastFileContent = await file.text();
     } else {
@@ -721,6 +730,12 @@
       r = engine.call('parseTexContent', content);
     } else if (ext === 'rtf') {
       r = engine.call('parseRtfContent', content);
+    } else if (ext === 'dxf') {
+      r = engine.call('parseDxfContent', content);
+    } else if (ext === 'ply') {
+      r = engine.call('parsePlyContent', content);
+    } else if (ext === 'idf') {
+      r = engine.call('parseIdfContent', content);
     } else {
       // Fallback for unknown text formats
       var blocks = [{ type: 'text', text: content.substring(0, 10000), style: 'normal' }];
@@ -2526,7 +2541,7 @@
       var ext = file.name.split('.').pop().toLowerCase();
       var sizeKB = parseFloat((file.size / 1024).toFixed(1));
 
-      var textFormats = ['html', 'htm', 'md', 'txt', 'csv', 'tsv', 'eml', 'mbox', 'tex', 'latex', 'ltx', 'rtf'];
+      var textFormats = ['html', 'htm', 'md', 'txt', 'csv', 'tsv', 'eml', 'mbox', 'tex', 'latex', 'ltx', 'rtf', 'dxf', 'ply', 'idf'];
       var zipFormats  = ['docx', 'pptx', 'xlsx', 'odt', 'odp', 'ods', 'epub'];
       // Formats that need an AI vision/multimodal model. WASM still drives
       // the parse — it just delegates the visual extraction step to whichever
@@ -2586,6 +2601,9 @@
         // "Parse failed: no result from engine.call". The homepage demo's own
         // path always had it.
         else if (ext === 'rtf')                     r = engine.call('parseRtfContent', content);
+        else if (ext === 'dxf')                     r = engine.call('parseDxfContent', content);
+        else if (ext === 'ply')                     r = engine.call('parsePlyContent', content);
+        else if (ext === 'idf')                     r = engine.call('parseIdfContent', content);
         if (!r || !r.success) {
           // Surface the full WASM result so callers can inspect it in DevTools.
           var rawErr = r ? r.error : 'no result from engine.call';
@@ -2599,7 +2617,10 @@
                  : ext === 'tsv' ? 'parseCsvContent'
                  : ext === 'md' || ext === 'txt' ? 'parseMarkdownContent'
                  : ext === 'tex' || ext === 'latex' || ext === 'ltx' ? 'parseTexContent'
-                 : ext === 'rtf' ? 'parseRtfContent' : 'unknown',
+                 : ext === 'rtf' ? 'parseRtfContent'
+                 : ext === 'dxf' ? 'parseDxfContent'
+                 : ext === 'ply' ? 'parsePlyContent'
+                 : ext === 'idf' ? 'parseIdfContent' : 'unknown',
             wasmResult: r,
             error: rawErr
           });

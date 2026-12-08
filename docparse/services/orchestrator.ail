@@ -73,21 +73,24 @@ import docparse/services/zip_extract (resolveBlockImages, findSlideEntries, find
 import std/zip (listEntries)
 import docparse/services/html_parser (parseHtmlDoc)
 import docparse/services/markdown_parser (parseMarkdown, parseMarkdownMeta)
-import docparse/services/csv_parser (parseCsv)
+import docparse/services/csv_parser (parseCsv, parseCsvBounded)
 import docparse/services/eml_parser (
   parseEml, parseMbox, parseMboxThreaded, parseEmlMetadata, parseMboxMetadata
 )
 
 import docparse/services/rtf_parser (parseRtf)
+import docparse/services/dxf_parser (parseDxf)
+import docparse/services/ply_parser (parsePly)
+import docparse/services/idf_parser (parseIdf)
 
 -- Full-ladder only
 import docparse/services/tex_parser (parseLatex, parseLatexMetadata)
 import docparse/services/tex_input_resolver (expandInputs, texDirname)
 import docparse/services/tex_archive_extract (isTarGz, extractArxivBundle)
-import docparse/services/pdf_backend_external (parsePdfChecked, parsePdfLadder, parsePdfWithFallback, fetchPdfWords, pdfTextLayerPartialWarning, pdfPageRanges, PdfTextLayer)
+import docparse/services/pdf_backend_external (parsePdfChecked, parsePdfLadder, parsePdfWithFallback, parsePdfPagesViaBackend, fetchPdfWords, pdfTextLayerPartialWarning, pdfPageRanges, PdfTextLayer)
 import docparse/services/pdf_router (pdfAuditsFromTextLayer, pdfAuditsWithWords, pdfRoutePages, pdfPagesForEngine, pdfParsePageSpec, pdfFilterBlockPages)
 import docparse/services/pdf_furniture (pdfFurnitureApply)
-import docparse/services/pdf_annotations (scanAnnotations, annotationsAsBlocks, annotationsAsBlocksAnchored)
+import docparse/services/pdf_annotations (scanAnnotations, scanAnnotationsDetailed, annotationsAsBlocks, annotationsAsBlocksAnchored)
 import docparse/services/pdf_ai_pages (parsePdfPagedResult)
 import docparse/services/direct_ai_parser (
   parsePdfResult, parsePdfMetadata, parsePdfSelectedPagesResult, PageBlocks, parseDocumentImage, parseAudio, parseVideo
@@ -188,6 +191,11 @@ export func parseDocumentPure(filepath: string, opts: ParseOptions)
   else if format == "csv" then Ok(orchCsv(filepath, ext))
   else if format == "email" then Ok(orchNoteDeepUnavailable(orchEmail(filepath, ext, opts), opts))
   else if format == "rtf" then Ok(orchRtf(filepath))
+  else if format == "dxf" then orchDxf(filepath)
+  else if format == "dxf-binary" then Err("binary DXF is not supported; re-export as ASCII DXF")
+  else if format == "dwg" then Err("DWG is a proprietary binary format; convert to ASCII DXF first")
+  else if format == "ply" then orchPly(filepath)
+  else if format == "idf" then orchIdf(filepath)
   else if format == "text" then Ok(orchText(filepath))
   else Err(orchPureRefusal(format))
 }
@@ -317,6 +325,9 @@ pure func orchDeterministicFormat(format: string) -> bool
     ("csv", true),
     ("email", true),
     ("rtf", true),
+    ("dxf", true),
+    ("ply", true),
+    ("idf", true),
     ("text", true),
     ("pdf", false),
     ("unknown", false)
@@ -324,7 +335,7 @@ pure func orchDeterministicFormat(format: string) -> bool
 {
   format == "zip-office" || format == "zip-odf" || format == "epub"
   || format == "html" || format == "markdown" || format == "csv"
-  || format == "email" || format == "rtf" || format == "text"
+  || format == "email" || format == "rtf" || format == "dxf" || format == "ply" || format == "idf" || format == "text"
 }
 
 -- --- DOCX / PPTX / XLSX ---
@@ -508,9 +519,15 @@ func orchResolveMdImage(block: Block, baseDir: string) -> Block ! {FS} =
 
 -- `ext` is "csv" or "tsv" — detectFormat routes both here because they share a
 -- parsing strategy, but the reported format must stay the one the user gave us.
-func orchCsv(filepath: string, ext: string) -> ParseOutcome ! {FS} = {
+func orchCsv(filepath: string, ext: string) -> ParseOutcome ! {FS} =
+  orchCsvBounded(filepath, ext, 0)
+
+func orchCsvBounded(filepath: string, ext: string, maxRows: int) -> ParseOutcome ! {FS} = {
   let delim = if ext == "tsv" then "\t" else ",";
-  let blocks = parseCsv(readFile(filepath), delim);
+  let safeMax = if maxRows < 0 then 0 else maxRows;
+  let blocks = if safeMax > 0
+    then parseCsvBounded(readFile(filepath), delim, safeMax)
+    else parseCsv(readFile(filepath), delim);
   mkOutcome(ext, filepath, emptyMetadata(), blocks,
     ["Parsed ${ext}: ${show(countBlocks(blocks))} blocks"], [], 0)
 }
@@ -675,6 +692,38 @@ func orchRtf(filepath: string) -> ParseOutcome ! {FS} = {
     ["Parsed RTF: ${show(countBlocks(blocks))} blocks"], [], 0)
 }
 
+func orchDxf(filepath: string) -> Result[ParseOutcome, string] ! {FS} = {
+  -- Check binary DXF / DWG magic via base64 prefix before reading as UTF-8 text,
+  -- so binary CAD files with a .dxf extension never choke on UTF-8 decoding.
+  match readFileBase64(filepath) {
+    Ok(b64) =>
+      if startsWith(b64, "QXV0b0NBRCBCaW5hcnkgRFhG") then
+        Err("binary DXF is not supported; re-export as ASCII DXF")
+      else if startsWith(b64, "QUMxM") then
+        Err("DWG is a proprietary binary format; convert to ASCII DXF first")
+      else match parseDxf(readFile(filepath)) {
+        Ok(res) => Ok(mkOutcome("dxf", filepath, res.metadata, res.blocks,
+          ["Parsed DXF: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+        Err(msg) => Err("DXF parse failed: ${msg}")
+      },
+    Err(msg) => Err("DXF read failed: ${msg}")
+  }
+}
+
+func orchPly(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
+  match parsePly(readFile(filepath)) {
+    Ok(res) => Ok(mkOutcome("ply", filepath, res.metadata, res.blocks,
+      ["Parsed PLY: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+    Err(msg) => Err("PLY parse failed: ${msg}")
+  }
+
+func orchIdf(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
+  match parseIdf(readFile(filepath)) {
+    Ok(res) => Ok(mkOutcome("idf", filepath, res.metadata, res.blocks,
+      ["Parsed IDF: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+    Err(msg) => Err("IDF parse failed: ${msg}")
+  }
+
 func orchText(filepath: string) -> ParseOutcome ! {FS} = {
   let content = readFile(filepath);
   mkOutcome("text", filepath, emptyMetadata(),
@@ -696,6 +745,13 @@ export func parseDocument(filepath: string, opts: ParseOptions)
   -- bundles must be recognised by full filename before format detection.
   let format = if isTarGz(filepath) then "latex" else detectFormat(ext);
   if format == "pdf" then orchPdf(filepath, opts)
+  else if format == "csv" then {
+    let maxRows = match stringToInt(getEnvOr("DOCPARSE_MAX_TABLE_ROWS", "0")) {
+      Some(n) => if n > 0 then n else 0,
+      None => 0
+    };
+    Ok(orchCsvBounded(filepath, ext, maxRows))
+  }
   else if format == "latex" then Ok(orchEnrich(filepath, orchLatex(filepath), opts))
   else if format == "image" then Ok(orchMedia(filepath, "image", parseDocumentImage(filepath, orchImageMime(ext))))
   else if format == "audio" then Ok(orchMedia(filepath, "audio", parseAudio(filepath, orchAudioMime(ext))))
@@ -889,6 +945,7 @@ func orchPdf(filepath: string, opts: ParseOptions)
     }
   }
   else if backend == "hybrid" then orchPdfHybrid(filepath, opts, pageSpec)
+  else if backend == "auto-local" then orchPdfAutoLocal(filepath, opts, pageSpec)
   else if backend == "auto-free" then orchPdfAutoFree(filepath, opts, pageSpec)
   else
     if explicit then match parsePdfChecked(backend, filepath, opts.projectRoot) {
@@ -926,6 +983,87 @@ func orchPdf(filepath: string, opts: ParseOptions)
           "PDF extraction failed on ${filepath}: ${f.message} You can also retry with --pdf-backend ai (external, paid) as a last resort."))
     }
 }
+
+-- Dual-deterministic + page-selective local OCR: poppler by default, falling
+-- back to pdftotext on word-loss pages (<95% word retention) and running local
+-- docling OCR ONLY on textlessPages (scanned diagram/table pages). If docling
+-- is unavailable, degrades gracefully by keeping the digital pages intact and
+-- warning with the install command. Full scans escalate to docling. Zero AI.
+func orchPdfAutoLocal(filepath: string, opts: ParseOptions, pageSpec: string)
+  -> Result[ParseOutcome, AIError] ! {IO, FS, Env, Process} =
+  match parsePdfChecked("poppler", filepath, opts.projectRoot) {
+    Ok(ext) => {
+      let audits = pdfAuditsWithWords(ext.textLayer.pages, ext.textLayer.textlessPages,
+                                      ext.textLayer.popplerPageWords, ext.textLayer.pdftotextPageWords);
+      let routes = pdfRoutePages(audits, "auto-local", "");
+      let fallbackPages = pdfPagesForEngine(routes, "pdftotext");
+      let baseBlocks = orchSplicePdftotextFallback(filepath, opts.projectRoot, ext.blocks, fallbackPages);
+      let selected = pdfParsePageSpec(pageSpec, ext.metadata.pageCount);
+      let rawDoclingPages = pdfPagesForEngine(routes, "docling");
+      let doclingPages = match selected {
+        [] => rawDoclingPages,
+        _ => filter(\p. any(\s. s == p, selected), rawDoclingPages)
+      };
+      match doclingPages {
+        [] => {
+          let kept = pdfFilterBlockPages(baseBlocks, selected);
+          let ann = orchPdfAnnotations(filepath, opts.projectRoot);
+          let blocks = orchPdfFurniture("poppler", kept, ext.metadata.pageCount);
+          let note = match fallbackPages {
+            [] => "Parsed PDF (auto-local/poppler): ${show(countBlocks(blocks))} blocks",
+            _ => "Parsed PDF (auto-local): poppler + pdftotext guard on page(s) ${pdfPageRanges(fallbackPages)} (${show(countBlocks(blocks))} blocks)"
+          };
+          Ok(mkOutcome("pdf", filepath, ext.metadata,
+            concat(blocks, ann.blocks),
+            concat([note], ann.notes),
+            ann.warnings, 0))
+        },
+        _ => match parsePdfPagesViaBackend("docling-pages", filepath, doclingPages, opts.projectRoot) {
+          Ok(ocrDoc) => {
+            let ocrPages = orchExtractPageBlocks(ocrDoc.blocks, doclingPages);
+            let merged = orchSplicePdfPages(baseBlocks, ocrPages);
+            let kept = pdfFilterBlockPages(merged, selected);
+            let ann = orchPdfAnnotations(filepath, opts.projectRoot);
+            let blocks = orchPdfFurniture("poppler", kept, ext.metadata.pageCount);
+            Ok(mkOutcome("pdf", filepath, ext.metadata,
+              concat(blocks, ann.blocks),
+              concat(["Parsed PDF (auto-local): poppler + docling OCR on page(s) ${pdfPageRanges(doclingPages)} (${show(countBlocks(blocks))} blocks)"], ann.notes),
+              ann.warnings, 0))
+          },
+          Err(ocrErr) => {
+            -- Graceful degradation: never fail the good digital pages when local
+            -- docling is missing or cannot OCR the scanned pages.
+            let kept = pdfFilterBlockPages(baseBlocks, selected);
+            let ann = orchPdfAnnotations(filepath, opts.projectRoot);
+            let blocks = orchPdfFurniture("poppler", kept, ext.metadata.pageCount);
+            let tlWarns = orchPdfTextLayerWarnings(ext.textLayer);
+            let installHint = "Local docling OCR unavailable for page(s) ${pdfPageRanges(doclingPages)} (${ocrErr}). Install local OCR with: docparse --install-backends";
+            Ok(mkOutcome("pdf", filepath, ext.metadata,
+              concat(blocks, ann.blocks),
+              concat(["Parsed PDF (auto-local/poppler, OCR skipped): ${show(countBlocks(blocks))} blocks"], ann.notes),
+              concat(tlWarns, concat([installHint], ann.warnings)), 0))
+          }
+        }
+      }
+    },
+    Err(f) =>
+      if f.code == "pdf_text_layer_sparse" then
+        match parsePdfChecked("docling", filepath, opts.projectRoot) {
+          Ok(ocr) => {
+            let selected = pdfParsePageSpec(pageSpec, ocr.metadata.pageCount);
+            let kept = pdfFilterBlockPages(ocr.blocks, selected);
+            let ann = orchPdfAnnotations(filepath, opts.projectRoot);
+            let blocks = orchPdfFurniture("docling", kept, ocr.metadata.pageCount);
+            Ok(mkOutcome("pdf", filepath, ocr.metadata,
+              concat(blocks, ann.blocks),
+              concat(["Parsed PDF (auto-local/docling, full scan): ${show(countBlocks(blocks))} blocks"], ann.notes),
+              ann.warnings, 0))
+          },
+          Err(_) => Err(orchParseError(f.code, f.message))
+        }
+      else Err(orchParseError("pdf_backend_failed",
+        "PDF backend 'auto-local' failed on ${filepath}: ${f.message}"))
+  }
 
 -- Dual-deterministic free guard: poppler by default, falling back to pdftotext
 -- on any page where poppler dropped >5% of pdftotext's words. Zero AI cost.
@@ -1139,13 +1277,20 @@ func orchPdfFurniture(backend: string, blocks: [Block], pageCount: int) -> [Bloc
 -- Anchoring is by word CENTRE, not overlap: a highlight drawn slightly wide
 -- clips its neighbour, and any-overlap would claim words the reviewer never
 -- marked. Missing word positions degrade to unanchored rather than dropped.
+pure func orchPdfAnnotationWarning(mayBeIncomplete: bool, reason: string) -> [string] =
+  if not mayBeIncomplete then []
+  else if contains(reason, "encrypted") then
+    ["PDF is encrypted (/Encrypt) — annotations inside compressed object streams could not be read"]
+  else if length(reason) > 0 then
+    ["PDF uses compressed object streams that could not be unpacked (${reason})"]
+  else
+    ["PDF uses compressed object streams — annotations inside them are not visible"]
+
 func orchPdfAnnotations(filepath: string, projectRoot: string)
   -> {blocks: [Block], notes: [string], warnings: [string]} ! {FS, Process} = {
-  let scan = scanAnnotations(filepath);
+  let scan = scanAnnotationsDetailed(filepath);
   let anns = scan.annotations;
-  let warns = if scan.mayBeIncomplete
-    then ["PDF uses compressed object streams — annotations inside them are not visible"]
-    else [];
+  let warns = orchPdfAnnotationWarning(scan.mayBeIncomplete, scan.incompleteReason);
   if listLength(anns) == 0
     then {blocks: [], notes: [], warnings: warns}
     else {
@@ -1422,11 +1567,9 @@ export func parseDocumentAI(filepath: string, opts: ParseOptions)
   if format == "pdf" then match parsePdfResult(filepath) {
     Err(e) => Err(e),
     Ok(rawBlocks) => {
-      let scan = scanAnnotations(filepath);
+      let scan = scanAnnotationsDetailed(filepath);
       let annBlocks = annotationsAsBlocks(scan.annotations);
-      let warns = if scan.mayBeIncomplete
-        then ["PDF uses compressed object streams — annotations inside them are not visible"]
-        else [];
+      let warns = orchPdfAnnotationWarning(scan.mayBeIncomplete, scan.incompleteReason);
       let meta = parsePdfMetadata(filepath);
       let blocks = orchPdfFurniture("ai", rawBlocks, meta.pageCount);
       Ok(mkOutcome("pdf", filepath, meta,

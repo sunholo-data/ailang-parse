@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EnergyPlus IDF Model Parsing — AILANG Parse</title>
+<link rel="icon" type="image/svg+xml" href="img/docparse-logo.svg">
+<meta name="description" content="Parse EnergyPlus (.idf) building energy simulation models deterministically in pure AILANG: Version, Building, Timestep, RunPeriod, and full object-class inventories for zones, surfaces, chillers, pumps, and schedules.">
+<meta property="og:title" content="EnergyPlus IDF Parsing — AILANG Parse">
+<meta property="og:description" content="Deterministic EnergyPlus .idf parser in pure AILANG with Z3-verified comment stripping. Extracts building metadata and HVAC/zone inventories offline and in WebAssembly.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://www.sunholo.com/ailang-parse/idf-parsing.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/design-system.css">
+<link rel="stylesheet" href="css/docparse.css">
+<link rel="stylesheet" href="css/prism.css">
+<link rel="stylesheet" href="css/docs-layout.css">
+<link rel="stylesheet" href="css/components.css">
+<!-- nav:ld -->
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "AILANG Parse", "item": "https://www.sunholo.com/ailang-parse/"}, {"@type": "ListItem", "position": 2, "name": "Docs", "item": "https://www.sunholo.com/ailang-parse/docs.html"}, {"@type": "ListItem", "position": 3, "name": "Formats", "item": "https://www.sunholo.com/ailang-parse/docs.html#formats"}, {"@type": "ListItem", "position": 4, "name": "EnergyPlus IDF", "item": "https://www.sunholo.com/ailang-parse/idf-parsing.html"}]}</script>
+<!-- /nav:ld -->
+</head>
+<body>
+
+<div id="header-mount"></div>
+
+<div class="page">
+
+<!-- nav:crumbs -->
+  <nav class="dp-crumbs" aria-label="Breadcrumb"><a href="docs.html">Docs</a><span aria-hidden="true">&rsaquo;</span><a href="docs.html#formats">Formats</a><span aria-hidden="true">&rsaquo;</span><span aria-current="page">EnergyPlus IDF</span></nav>
+<!-- /nav:crumbs -->
+
+  <section class="hero" style="margin-bottom:32px">
+    <h1 class="reveal"><span class="dp-accent">EnergyPlus IDF</span> building model parsing</h1>
+    <p class="subtitle reveal reveal-delay-1">Turn DOE EnergyPlus <code>.idf</code> simulation decks into structured model summaries and HVAC/zone inventories. Pure AILANG with Z3-verified comment stripping — zero AI, zero external dependencies, runs offline and in WebAssembly.</p>
+  </section>
+
+  <div class="dp-docs-layout">
+
+    <aside class="dp-docs-sidebar reveal">
+      <nav>
+        <a href="#overview" class="active">What Is Extracted</a>
+        <a href="#usage">CLI &amp; Offline Usage</a>
+        <a href="#contracts">Z3-Verified Bounds</a>
+        <a href="#try-it">Try in Workbench</a>
+      </nav>
+    </aside>
+
+    <main class="dp-docs-content">
+
+      <h2 id="overview">What Is Extracted</h2>
+      <p><code>docparse/services/idf_parser.ail</code> strips <code>!</code>/<code>!-</code> comments, parses semicolon-terminated comma-separated EnergyPlus objects, and emits two structured sections:</p>
+      <ul class="dp-list">
+        <li><strong>Model Summary (<code>idf-summary</code>):</strong> <code>Version</code>, <code>Building</code> (also populated into document title metadata), <code>Timestep</code>, <code>RunPeriod</code>, and total object count.</li>
+        <li><strong>Object Class Inventory (<code>idf-inventory</code>):</strong> grouped counts and named instances (up to 8 per class) across <code>Zone</code>, <code>BuildingSurface:Detailed</code>, <code>Chiller:Electric:*</code>, <code>CoolingTower:*</code>, <code>Pump:*</code>, <code>Schedule:*</code>, and every other EnergyPlus class.</li>
+      </ul>
+
+      <h2 id="usage">CLI &amp; Offline Usage</h2>
+      <pre><code class="language-bash"># Parse an EnergyPlus .idf model to Markdown
+docparse plant_model.idf --convert plant_model.md
+
+# Confined offline conversion ({IO, FS} only)
+ailang run --entry main --caps IO,FS \
+  --args-json '{"input":"plant_model.idf","outDir":"out"}' \
+  docparse/services/convert_local.ail</code></pre>
+
+      <h2 id="contracts">Z3-Verified Bounds</h2>
+      <p><code>idfStripCommentLen(lineLen, bangPos)</code> is statically verified with Z3 via <code>./bin/docparse --prove</code> to always return a prefix length within <code>[0, lineLen]</code>.</p>
+
+      <h2 id="try-it">Try in Workbench</h2>
+      <p>Load <code>sample_building.idf</code> in the <a href="workbench.html">online Workbench</a> to inspect live client-side WASM extraction.</p>
+
+<!-- nav:related -->
+      <nav class="dp-format-switch" aria-label="Other formats"><span class="dp-format-switch-label">Other formats</span><a class="dp-chip" href="docx-parsing.html">DOCX</a><a class="dp-chip" href="xlsx-parsing.html">XLSX</a><a class="dp-chip" href="pptx-parsing.html">PPTX</a><a class="dp-chip" href="pdf-parsing.html">PDF</a><a class="dp-chip" href="html-parsing.html">HTML</a><a class="dp-chip" href="email-parsing.html">Email</a><a class="dp-chip" href="odt-parsing.html">ODT</a><a class="dp-chip" href="ods-parsing.html">ODS</a><a class="dp-chip" href="odp-parsing.html">ODP</a><a class="dp-chip" href="epub-parsing.html">EPUB</a><a class="dp-chip" href="latex-parsing.html">LaTeX</a><a class="dp-chip" href="rtf-parsing.html">RTF</a><a class="dp-chip" href="dxf-parsing.html">DXF</a><a class="dp-chip" href="ply-parsing.html">PLY</a><span class="dp-chip dp-chip--here" aria-current="page">IDF</span></nav>
+      <aside class="dp-related" aria-label="Related pages">
+        <h2 id="related">Related pages</h2>
+        <div class="dp-related-grid">
+      <a href="dxf-parsing.html" class="dp-doc-card" data-find="autocad dxf deterministic cad drawings: title blocks, layers, notes, dimensions and bounding boxes. dxf cad autocad drawing title block layers dimensions engineering">
+        <div class="dp-doc-card-body">
+          <div class="dp-doc-card-title">AutoCAD DXF</div>
+          <div class="dp-doc-card-desc">Deterministic CAD drawings: title blocks, layers, notes, dimensions and bounding boxes.</div>
+        </div>
+        <span class="dp-doc-card-arrow">&rarr;</span>
+      </a>
+      <a href="ply-parsing.html" class="dp-doc-card" data-find="ply point clouds ascii and binary 3d mesh and lidar headers parsed in milliseconds. ply point cloud mesh lidar 3d header">
+        <div class="dp-doc-card-body">
+          <div class="dp-doc-card-title">PLY Point Clouds</div>
+          <div class="dp-doc-card-desc">ASCII and binary 3D mesh and LiDAR headers parsed in milliseconds.</div>
+        </div>
+        <span class="dp-doc-card-arrow">&rarr;</span>
+      </a>
+      <a href="workbench.html" class="dp-doc-card" data-find="workbench drop files in your browser and see what comes out. no account. try demo browser wasm playground">
+        <div class="dp-doc-card-body">
+          <div class="dp-doc-card-title">Workbench</div>
+          <div class="dp-doc-card-desc">Drop files in your browser and see what comes out. No account.</div>
+        </div>
+        <span class="dp-doc-card-arrow">&rarr;</span>
+      </a>
+        </div>
+        <p class="dp-related-all"><a href="docs.html">All documentation &rarr;</a></p>
+      </aside>
+<!-- /nav:related -->
+
+    </main>
+  </div>
+
+  <div id="footer-mount"></div>
+
+</div>
+
+<script src="js/site-data.js"></script>
+<script src="js/components.js"></script>
+<script src="js/prism.min.js"></script>
+<script src="js/prism-ailang.js"></script>
+</body>
+</html>
