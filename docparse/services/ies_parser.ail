@@ -1,0 +1,249 @@
+module docparse/services/ies_parser
+
+-- Deterministic IESNA LM-63 Photometric (.ies) Parser (pure AILANG, {FS}).
+--
+-- Extracts luminaire [KEYWORD] metadata, TILT header, 13-value electrical &
+-- photometric header (lamps, lumens, multiplier, angles, units, dimensions,
+-- ballast factor, input watts), peak & nadir candela, and candela distribution.
+
+import std/string (
+  length, substring, trim, split, join, find, contains, startsWith, endsWith,
+  toUpper, words, stringToInt, stringToFloat
+)
+import std/list (map, filter, foldl, reverse, concat, take, drop, nth, length as listLength)
+import std/math (round, floatToInt, absInt, absFloat, intToFloat)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import docparse/types/document (
+  Block, DocMetadata, TableCell, emptyMetadata, simpleCell,
+  mkHeading, mkTable, mkTableFull, mkSection
+)
+
+export type IesParseResult = {
+  metadata: DocMetadata,
+  blocks: [Block],
+  warnings: [string]
+}
+
+-- =====================================================================
+-- Z3-verified & unit-tested pure helpers
+-- =====================================================================
+
+-- Decode IESNA LM-63 photometric type code.
+export pure func iesPhotometricTypeName(code: int) -> string
+  tests [(1, "Type C"), (2, "Type B"), (3, "Type A"), (0, "unknown")]
+{
+  if code == 1 then "Type C"
+  else if code == 2 then "Type B"
+  else if code == 3 then "Type A"
+  else "unknown"
+}
+
+-- Decode IESNA LM-63 dimension units code.
+export pure func iesUnitsName(code: int) -> string
+  tests [(1, "feet"), (2, "meters"), (0, "unknown")]
+{
+  if code == 1 then "feet"
+  else if code == 2 then "meters"
+  else "unknown"
+}
+
+-- Safe candela matrix size bound (Z3-verified non-negative).
+export pure func iesMatrixSize(nVert: int, nHoriz: int) -> int
+  requires { nVert >= 0 && nHoriz >= 0 }
+  ensures { result >= 0 }
+  tests [((3, 5), 15), ((0, 5), 0), ((10, 10), 100)]
+{
+  nVert * nHoriz
+}
+
+pure func stripCr(s: string) -> string =
+  if endsWith(s, "\r") then substring(s, 0, length(s) - 1) else s
+
+pure func fmtF(v: float) -> string {
+  if absFloat(v) > 1000000000.0 then show(v)
+  else {
+    let scaled = floatToInt(round(v * 100.0));
+    let neg = scaled < 0;
+    let a = absInt(scaled);
+    let whole = a / 100;
+    let frac = a % 100;
+    let sign = if neg && (whole > 0 || frac > 0) then "-" else "";
+    if frac == 0 then "${sign}${show(whole)}"
+    else if frac % 10 == 0 then "${sign}${show(whole)}.${show(frac / 10)}"
+    else if frac < 10 then "${sign}${show(whole)}.0${show(frac)}"
+    else "${sign}${show(whole)}.${show(frac)}"
+  }
+}
+
+type IesMetaPair = { key: string, value: string }
+
+type IesSplitSt = {
+  foundTilt: bool,
+  tiltLine: string,
+  headerSpec: string,
+  meta: [IesMetaPair],
+  numLines: [string]
+}
+
+pure func stepIesLine(st: IesSplitSt, raw: string) -> IesSplitSt {
+  let line = trim(stripCr(raw));
+  if length(line) == 0 then st
+  else if st.foundTilt then { st | numLines: line :: st.numLines }
+  else if startsWith(toUpper(line), "TILT=") then
+    { st | foundTilt: true, tiltLine: line }
+  else if startsWith(line, "[") then {
+    let rb = find(line, "]");
+    if rb > 1 then {
+      let k = trim(substring(line, 1, rb));
+      let v = trim(substring(line, rb + 1, length(line)));
+      if toUpper(k) == "MORE" then
+        match st.meta {
+          [] => st,
+          prev :: rest => { st | meta: { prev | value: "${prev.value} ${v}" } :: rest }
+        }
+      else { st | meta: { key: k, value: v } :: st.meta }
+    }
+    else st
+  }
+  else if length(st.headerSpec) == 0 then { st | headerSpec: line }
+  else st
+}
+
+pure func nthF(xs: [float], i: int) -> float =
+  match nth(xs, i) { Some(f) => f, None => 0.0 }
+
+pure func parseFloats(toks: [string]) -> [float] =
+  reverse(foldl(\acc t. match stringToFloat(t) { Some(f) => f :: acc, None => acc }, [], toks))
+
+type PeakSt = { idx: int, peak: float, peakIdx: int }
+
+pure func findPeak(vals: [float]) -> PeakSt =
+  foldl(\st v.
+    if st.idx == 0 || v > st.peak
+    then { idx: st.idx + 1, peak: v, peakIdx: st.idx }
+    else { st | idx: st.idx + 1 },
+    { idx: 0, peak: 0.0, peakIdx: 0 }, vals)
+
+export pure func parseIes(content: string) -> Result[IesParseResult, string] {
+  if length(trim(content)) == 0 then Err("empty IES file")
+  else {
+    let init = { foundTilt: false, tiltLine: "", headerSpec: "", meta: [], numLines: [] };
+    let st = foldl(stepIesLine, init, split(content, "\n"));
+    if not st.foundTilt then Err("malformed IES file: missing TILT= header")
+    else {
+      let bodyText = join(" ", reverse(st.numLines));
+      let allNums = parseFloats(words(bodyText));
+      -- Skip optional TILT=INCLUDE block: 4 lines (geom, nTilt, nTilt angles, nTilt mults)
+      let nums = if toUpper(st.tiltLine) == "TILT=INCLUDE" && listLength(allNums) >= 2 then {
+        let nTilt = floatToInt(nthF(allNums, 1));
+        let skip = if nTilt > 0 then 2 + 2 * nTilt else 2;
+        drop(skip, allNums)
+      } else allNums;
+      if listLength(nums) < 13 then
+        Err("malformed IES file: photometric header requires at least 13 numeric values")
+      else {
+        let numLamps = floatToInt(nthF(nums, 0));
+        let lumensPerLamp = nthF(nums, 1);
+        let mult = nthF(nums, 2);
+        let nVert = floatToInt(nthF(nums, 3));
+        let nHoriz = floatToInt(nthF(nums, 4));
+        let photoType = floatToInt(nthF(nums, 5));
+        let unitsCode = floatToInt(nthF(nums, 6));
+        let width = nthF(nums, 7);
+        let len = nthF(nums, 8);
+        let height = nthF(nums, 9);
+        let ballast = nthF(nums, 10);
+        let inputWatts = nthF(nums, 12);
+
+        let safeVert = if nVert < 0 then 0 else nVert;
+        let safeHoriz = if nHoriz < 0 then 0 else nHoriz;
+        let rest = drop(13, nums);
+        let vertAngles = take(safeVert, rest);
+        let horizAngles = take(safeHoriz, drop(safeVert, rest));
+        let expectedCandela = iesMatrixSize(safeVert, safeHoriz);
+        let candelas = take(expectedCandela, drop(safeVert + safeHoriz, rest));
+
+        let pk = findPeak(candelas);
+        let scaledPeak = pk.peak * mult;
+        let nadir = nthF(candelas, 0) * mult;
+        let totalLumens = intToFloat(numLamps) * lumensPerLamp;
+        let unitStr = iesUnitsName(unitsCode);
+
+        let metaPairs = reverse(st.meta);
+        let findMeta = \k. foldl(\acc p. if length(acc) == 0 && toUpper(p.key) == k then p.value else acc, "", metaPairs);
+        let lumTitle = {
+          let m = findMeta("LUMINAIRE");
+          if length(m) > 0 then m else findMeta("LUMCAT")
+        };
+        let manuf = findMeta("MANUFAC");
+        let docMeta = { title: lumTitle, author: manuf, created: "", modified: "", pageCount: 1 };
+
+        let metaRows = concat(
+          [[simpleCell("IES Standard"), simpleCell(st.headerSpec)], [simpleCell("Tilt"), simpleCell(st.tiltLine)]],
+          map(\p. [simpleCell(p.key), simpleCell(p.value)], metaPairs)
+        );
+        let metaSec = mkSection("ies-metadata", [
+          mkHeading("Luminaire Metadata", 2),
+          mkTable(metaRows, [simpleCell("Keyword"), simpleCell("Value")])
+        ]);
+
+        let photoSec = mkSection("ies-photometry", [
+          mkHeading("Photometric & Electrical Summary", 2),
+          mkTable([
+            [simpleCell("Photometric Type"), simpleCell(iesPhotometricTypeName(photoType))],
+            [simpleCell("Dimension Units"), simpleCell(unitStr)],
+            [simpleCell("Luminous Opening (W × L × H)"), simpleCell("${fmtF(width)} × ${fmtF(len)} × ${fmtF(height)} ${unitStr}")],
+            [simpleCell("Lamps × Lumens/Lamp"), simpleCell("${show(numLamps)} × ${fmtF(lumensPerLamp)} lm (Total: ${fmtF(totalLumens)} lm)")],
+            [simpleCell("Input Watts"), simpleCell("${fmtF(inputWatts)} W")],
+            [simpleCell("Ballast Factor / Candela Multiplier"), simpleCell("${fmtF(ballast)} / ${fmtF(mult)}")],
+            [simpleCell("Grid (Vert × Horiz Angles)"), simpleCell("${show(safeVert)} × ${show(safeHoriz)}")],
+            [simpleCell("Nadir Candela (0°)"), simpleCell("${fmtF(nadir)} cd")],
+            [simpleCell("Peak Candela"), simpleCell("${fmtF(scaledPeak)} cd")]
+          ], [simpleCell("Metric"), simpleCell("Value")])
+        ]);
+
+        let distRows = map(\vi. {
+          let vAng = nthF(vertAngles, vi);
+          let c0 = nthF(candelas, vi) * mult;
+          [simpleCell("${fmtF(vAng)}°"), simpleCell("${fmtF(c0)} cd")]
+        }, take(20, makeRange(0, safeVert)));
+
+        let distBlocks = match distRows {
+          [] => [],
+          _ => [mkSection("ies-distribution", [
+            mkHeading("Candela Distribution (0° Horizontal Plane)", 2),
+            mkTableFull(distRows, [simpleCell("Vertical Angle"), simpleCell("Candela (scaled)")], "Vertical Candela Profile")
+          ])]
+        };
+
+        Ok({ metadata: docMeta, blocks: concat([metaSec, photoSec], distBlocks), warnings: [] })
+      }
+    }
+  }
+}
+
+pure func makeRange(lo: int, hi: int) -> [int] =
+  if lo >= hi then [] else lo :: makeRange(lo + 1, hi)
+
+pure func testIesMinimal() -> bool
+  tests [((), true)]
+{
+  let sample = join("\n", [
+    "IESNA:LM-63-2002",
+    "[TEST] LAB-001",
+    "[MANUFAC] Sunholo Lighting",
+    "[LUMINAIRE] LED High-Bay 58W",
+    "TILT=NONE",
+    "2 3200 1.0 3 2 1 1 1.0 4.0 0.25",
+    "1.0 1.0 58.0",
+    "0 45 90",
+    "0 90",
+    "1800 1400 200",
+    "1750 1350 180"
+  ]);
+  match parseIes(sample) {
+    Ok(r) => r.metadata.title == "LED High-Bay 58W" && listLength(r.blocks) == 3,
+    Err(_) => false
+  }
+}

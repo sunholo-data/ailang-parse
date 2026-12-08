@@ -1,0 +1,296 @@
+module docparse/services/fcstd_parser
+
+-- Deterministic FreeCAD (.FCStd) Parametric Archive Parser (pure XML + {FS} ZIP).
+--
+-- A .FCStd file is a standard ZIP archive containing Document.xml (parametric
+-- object tree, dimensions, placements, formulas/expressions, sketch constraints,
+-- and embedded Spreadsheet::Sheet cells) plus .brp/.stl shape files.
+
+import std/string (
+  length, substring, trim, join, startsWith, endsWith, contains, toUpper, toLower,
+  stringToInt
+)
+import std/list (map, filter, foldl, reverse, concat, take, length as listLength)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/zip (listEntries, readEntry)
+import std/xml (parse, findAll, findFirst, getText, getAttr, getChildren, getTag, XmlNode)
+import docparse/types/document (
+  Block, DocMetadata, TableCell, emptyMetadata, simpleCell,
+  mkHeading, mkTable, mkTableFull, mkSection
+)
+
+export type FcstdParseResult = {
+  metadata: DocMetadata,
+  blocks: [Block],
+  warnings: [string]
+}
+
+-- =====================================================================
+-- Z3-verified & unit-tested pure helpers
+-- =====================================================================
+
+-- Map a spreadsheet column letter ("A".."Z") to 0-based column index, or -1.
+export pure func fcstdColIndex(ch: string) -> int
+  ensures { result >= -1 && result <= 25 }
+  tests [("A", 0), ("B", 1), ("Z", 25), ("0", -1), ("", -1)]
+{
+  if ch == "A" then 0 else if ch == "B" then 1 else if ch == "C" then 2
+  else if ch == "D" then 3 else if ch == "E" then 4 else if ch == "F" then 5
+  else if ch == "G" then 6 else if ch == "H" then 7 else if ch == "I" then 8
+  else if ch == "J" then 9 else if ch == "K" then 10 else if ch == "L" then 11
+  else if ch == "M" then 12 else if ch == "N" then 13 else if ch == "O" then 14
+  else if ch == "P" then 15 else if ch == "Q" then 16 else if ch == "R" then 17
+  else if ch == "S" then 18 else if ch == "T" then 19 else if ch == "U" then 20
+  else if ch == "V" then 21 else if ch == "W" then 22 else if ch == "X" then 23
+  else if ch == "Y" then 24 else if ch == "Z" then 25
+  else -1
+}
+
+-- Clamp FreeCAD document object count to non-negative (Z3-verified).
+export pure func fcstdObjectCountNonNeg(n: int) -> int
+  ensures { result >= 0 }
+  tests [(0, 0), (12, 12), (-3, 0)]
+{
+  if n < 0 then 0 else n
+}
+
+pure func attrOr(node: XmlNode, key: string, def: string) -> string =
+  getOrElse(getAttr(node, key), def)
+
+-- Extract value string from a FreeCAD <Property name="..." type="..."> child node.
+pure func extractPropValue(prop: XmlNode) -> string {
+  let ptype = attrOr(prop, "type", "");
+  let kids = getChildren(prop);
+  if ptype == "App::PropertyPlacement" then
+    match findFirst(prop, "PropertyPlacement") {
+      Some(pl) => {
+        let px = attrOr(pl, "Px", "0");
+        let py = attrOr(pl, "Py", "0");
+        let pz = attrOr(pl, "Pz", "0");
+        let q0 = attrOr(pl, "Q0", "0");
+        let q1 = attrOr(pl, "Q1", "0");
+        let q2 = attrOr(pl, "Q2", "0");
+        let q3 = attrOr(pl, "Q3", "1");
+        "Pos(${px}, ${py}, ${pz}) Rot(${q0}, ${q1}, ${q2}, ${q3})"
+      },
+      None => ""
+    }
+  else if ptype == "App::PropertyExpressionEngine" then {
+    let exprs = findAll(prop, "Expression");
+    join("; ", map(\ex. "${attrOr(ex, "path", "")} = ${attrOr(ex, "expression", "")}", exprs))
+  }
+  else if ptype == "Sketcher::PropertyConstraintList" then {
+    let cons = findAll(prop, "Constrain");
+    let named = filter(\c. length(attrOr(c, "Name", "")) > 0 || length(attrOr(c, "Value", "")) > 0, cons);
+    join("; ", map(\c. {
+      let nm = attrOr(c, "Name", "");
+      let ty = attrOr(c, "Type", "");
+      let vl = attrOr(c, "Value", "");
+      if length(nm) > 0 then "${nm}=${vl}" else "Type${ty}=${vl}"
+    }, take(20, named)))
+  }
+  else if ptype == "App::PropertyLink" then
+    match findFirst(prop, "Link") {
+      Some(l) => attrOr(l, "value", ""),
+      None => ""
+    }
+  else if ptype == "App::PropertyLinkList" then {
+    let ls = findAll(prop, "Link");
+    join(", ", map(\l. attrOr(l, "value", ""), ls))
+  }
+  else
+    -- Scalar properties: <String value="..."/>, <Float value="..."/>, <Integer value="..."/>, <Bool value="..."/>
+    foldl(\acc ch.
+      if length(acc) > 0 then acc
+      else {
+        let v = attrOr(ch, "value", "");
+        if length(v) > 0 then v else acc
+      }, "", kids)
+}
+
+pure func isInterestingProp(name: string, ptype: string) -> bool =
+  name != "Label" && name != "Proxy" && name != "Shape" && name != "Visibility" &&
+  name != "MapPathParameter" && name != "AttachmentOffset" &&
+  (contains(ptype, "Length") || contains(ptype, "Distance") || contains(ptype, "Angle") ||
+   contains(ptype, "Area") || contains(ptype, "Volume") || contains(ptype, "Float") ||
+   contains(ptype, "Integer") || contains(ptype, "Quantity") || contains(ptype, "String") ||
+   contains(ptype, "Bool") || contains(ptype, "Enumeration") ||
+   ptype == "App::PropertyPlacement" || ptype == "App::PropertyExpressionEngine" ||
+   ptype == "Sketcher::PropertyConstraintList")
+
+pure func findObjLabel(objData: XmlNode) -> string =
+  foldl(\acc prop.
+    if length(acc) > 0 then acc
+    else if attrOr(prop, "name", "") == "Label" then extractPropValue(prop)
+    else acc, "", findAll(objData, "Property"))
+
+pure func findObjLinks(objData: XmlNode) -> string {
+  let links = foldl(\acc prop. {
+    let pt = attrOr(prop, "type", "");
+    if pt == "App::PropertyLink" || pt == "App::PropertyLinkList" then {
+      let v = extractPropValue(prop);
+      if length(v) > 0 then "${attrOr(prop, "name", "")}=${v}" :: acc else acc
+    }
+    else acc
+  }, [], findAll(objData, "Property"));
+  join("; ", reverse(links))
+}
+
+pure func extractSpreadsheetSection(objName: string, objLabel: string, objData: XmlNode) -> [Block] {
+  let cells = findAll(objData, "Cell");
+  match cells {
+    [] => [],
+    _ => {
+      let rows = map(\c. {
+        let addr = attrOr(c, "address", "");
+        let content = attrOr(c, "content", "");
+        let alias = attrOr(c, "alias", "");
+        let display = if length(alias) > 0 then "${content} [${alias}]" else content;
+        [simpleCell(addr), simpleCell(display), simpleCell(alias)]
+      }, cells);
+      let label = if length(objLabel) > 0 then objLabel else objName;
+      [mkSection("fcstd-spreadsheets", [
+        mkHeading("Spreadsheet — ${label}", 3),
+        mkTableFull(rows, [simpleCell("Cell"), simpleCell("Content / Formula"), simpleCell("Alias")], label)
+      ])]
+    }
+  }
+}
+
+-- Pure XML parser for FreeCAD Document.xml (shared by CLI, convert_local, and tests).
+export pure func parseFcstdDocumentXml(xmlContent: string, shapeEntries: [string]) -> Result[FcstdParseResult, string] {
+  if length(trim(xmlContent)) == 0 then Err("invalid FreeCAD .FCStd archive: empty Document.xml")
+  else match parse(xmlContent) {
+    Err(e) => Err("invalid FreeCAD .FCStd archive: malformed Document.xml (${e})"),
+    Ok(doc) => {
+      if getTag(doc) != "Document" then
+        Err("invalid FreeCAD .FCStd archive: root element is '${getTag(doc)}', expected 'Document'")
+      else {
+        let schemaVer = attrOr(doc, "SchemaVersion", "");
+        let progVer = attrOr(doc, "ProgramVersion", "");
+        -- Document-level properties live under direct <Properties> child
+        let docProps = match findFirst(doc, "Properties") {
+          Some(ps) => findAll(ps, "Property"),
+          None => []
+        };
+        let getDocProp = \k. foldl(\acc p.
+          if length(acc) > 0 then acc
+          else if attrOr(p, "name", "") == k then extractPropValue(p)
+          else acc, "", docProps);
+
+        let title = getDocProp("Label");
+        let author = getDocProp("CreatedBy");
+        let created = getDocProp("CreationDate");
+        let modified = getDocProp("LastModifiedDate");
+        let company = getDocProp("Company");
+        let comment = getDocProp("Comment");
+        let meta = { title: title, author: author, created: created, modified: modified, pageCount: 1 };
+
+        -- <Objects> catalog
+        let objDecls = match findFirst(doc, "Objects") {
+          Some(os) => findAll(os, "Object"),
+          None => []
+        };
+        let objDatas = match findFirst(doc, "ObjectData") {
+          Some(od) => findAll(od, "Object"),
+          None => []
+        };
+        let findData = \nm. foldl(\acc o.
+          match acc {
+            Some(_) => acc,
+            None => if attrOr(o, "name", "") == nm then Some(o) else None
+          }, None, objDatas);
+
+        let headerSec = mkSection("fcstd-header", [
+          mkHeading("FreeCAD Document Metadata", 2),
+          mkTable([
+            [simpleCell("Label"), simpleCell(title)],
+            [simpleCell("Program Version"), simpleCell(progVer)],
+            [simpleCell("Schema Version"), simpleCell(schemaVer)],
+            [simpleCell("Created By"), simpleCell(author)],
+            [simpleCell("Company"), simpleCell(company)],
+            [simpleCell("Creation Date"), simpleCell(created)],
+            [simpleCell("Comment"), simpleCell(comment)],
+            [simpleCell("Parametric Objects"), simpleCell(show(fcstdObjectCountNonNeg(listLength(objDecls))))],
+            [simpleCell("Shape Streams (.brp/.stl)"), simpleCell(join(", ", shapeEntries))]
+          ], [simpleCell("Property"), simpleCell("Value")])
+        ]);
+
+        let objRows = map(\decl. {
+          let nm = attrOr(decl, "name", "");
+          let ty = attrOr(decl, "type", "");
+          let dataOpt = findData(nm);
+          let lbl = match dataOpt { Some(d) => findObjLabel(d), None => "" };
+          let lnks = match dataOpt { Some(d) => findObjLinks(d), None => "" };
+          [simpleCell(nm), simpleCell(lbl), simpleCell(ty), simpleCell(lnks)]
+        }, objDecls);
+
+        let objBlocks = match objRows {
+          [] => [],
+          _ => [mkSection("fcstd-objects", [
+            mkHeading("Parametric Object Tree", 2),
+            mkTable(objRows, [simpleCell("Internal Name"), simpleCell("Label"), simpleCell("FreeCAD Type"), simpleCell("Linked References")])
+          ])]
+        };
+
+        let propRows = foldl(\acc o. {
+          let nm = attrOr(o, "name", "");
+          let lbl = findObjLabel(o);
+          let objDisp = if length(lbl) > 0 then lbl else nm;
+          foldl(\rows p. {
+            let pn = attrOr(p, "name", "");
+            let pt = attrOr(p, "type", "");
+            if isInterestingProp(pn, pt) then {
+              let v = extractPropValue(p);
+              if length(v) > 0
+              then concat(rows, [[simpleCell(objDisp), simpleCell(pn), simpleCell(pt), simpleCell(v)]])
+              else rows
+            }
+            else rows
+          }, acc, findAll(o, "Property"))
+        }, [], objDatas);
+
+        let propBlocks = match propRows {
+          [] => [],
+          _ => [mkSection("fcstd-properties", [
+            mkHeading("Parametric Dimensions, Placements & Expressions", 2),
+            mkTable(propRows, [simpleCell("Object"), simpleCell("Property"), simpleCell("Type"), simpleCell("Value")])
+          ])]
+        };
+
+        let sheetBlocks = foldl(\acc o. {
+          let nm = attrOr(o, "name", "");
+          let lbl = findObjLabel(o);
+          concat(acc, extractSpreadsheetSection(nm, lbl, o))
+        }, [], objDatas);
+
+        let blocks = concat([headerSec], concat(objBlocks, concat(propBlocks, sheetBlocks)));
+        Ok({ metadata: meta, blocks: blocks, warnings: [] })
+      }
+    }
+  }
+}
+
+-- Parse a .FCStd ZIP file from disk (! {FS}).
+export func parseFcstd(filepath: string) -> Result[FcstdParseResult, string] ! {FS} =
+  match listEntries(filepath) {
+    Err(e) => Err("invalid FreeCAD .FCStd archive: not a readable ZIP (${e})"),
+    Ok(entries) => {
+      let shapes = filter(\e. endsWith(toLower(e), ".brp") || endsWith(toLower(e), ".stl"), entries);
+      match readEntry(filepath, "Document.xml") {
+        Err(_) => Err("invalid FreeCAD .FCStd archive: missing Document.xml"),
+        Ok(xmlContent) => parseFcstdDocumentXml(xmlContent, shapes)
+      }
+    }
+  }
+
+pure func testFcstdXmlParse() -> bool
+  tests [((), true)]
+{
+  let sampleXml = "<Document SchemaVersion=\"4\" ProgramVersion=\"0.21.2\"><Properties><Property name=\"Label\" type=\"App::PropertyString\"><String value=\"BracketAssembly\"/></Property><Property name=\"CreatedBy\" type=\"App::PropertyString\"><String value=\"J. Engineer\"/></Property></Properties><Objects><Object type=\"PartDesign::Pad\" name=\"Pad\" id=\"1\"/><Object type=\"Spreadsheet::Sheet\" name=\"Spreadsheet\" id=\"2\"/></Objects><ObjectData><Object name=\"Pad\"><Properties><Property name=\"Label\" type=\"App::PropertyString\"><String value=\"MainPad\"/></Property><Property name=\"Length\" type=\"App::PropertyLength\"><Float value=\"45.0\"/></Property><Property name=\"ExpressionEngine\" type=\"App::PropertyExpressionEngine\"><ExpressionEngine count=\"1\"><Expression path=\"Length\" expression=\"Spreadsheet.B1 * 1.5\"/></ExpressionEngine></Property></Properties></Object><Object name=\"Spreadsheet\"><Properties><Property name=\"Label\" type=\"App::PropertyString\"><String value=\"Params\"/></Property><Property name=\"cells\" type=\"Spreadsheet::PropertySheet\"><Cells count=\"1\"><Cell address=\"B1\" content=\"30\" alias=\"base_len\"/></Cells></Property></Properties></Object></ObjectData></Document>";
+  match parseFcstdDocumentXml(sampleXml, ["PartShape.brp"]) {
+    Ok(r) => r.metadata.title == "BracketAssembly" && listLength(r.blocks) == 4,
+    Err(_) => false
+  }
+}

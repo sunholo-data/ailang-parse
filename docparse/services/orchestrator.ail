@@ -82,6 +82,12 @@ import docparse/services/rtf_parser (parseRtf)
 import docparse/services/dxf_parser (parseDxf)
 import docparse/services/ply_parser (parsePly)
 import docparse/services/idf_parser (parseIdf)
+import docparse/services/step_ifc_parser (parseIfc, parseStep)
+import docparse/services/fcstd_parser (parseFcstd)
+import docparse/services/xml_spec_parser (parseXmlSpec, parseSec)
+import docparse/services/ics_parser (parseIcs)
+import docparse/services/ies_parser (parseIes)
+import docparse/services/xls_backend_external (parseXlsViaBackend)
 
 -- Full-ladder only
 import docparse/services/tex_parser (parseLatex, parseLatexMetadata)
@@ -196,6 +202,14 @@ export func parseDocumentPure(filepath: string, opts: ParseOptions)
   else if format == "dwg" then Err("DWG is a proprietary binary format; convert to ASCII DXF first")
   else if format == "ply" then orchPly(filepath)
   else if format == "idf" then orchIdf(filepath)
+  else if format == "ifc" then orchIfc(filepath)
+  else if format == "step" then orchStep(filepath)
+  else if format == "fcstd" then orchFcstd(filepath)
+  else if format == "xml" then orchXmlSpec(filepath)
+  else if format == "sec" then orchSec(filepath)
+  else if format == "ics" then orchIcs(filepath)
+  else if format == "ies" then orchIes(filepath)
+  else if format == "doc-legacy" then Err("legacy binary .doc (Word 97-2003 OLE2) is not supported; convert to .docx or .rtf")
   else if format == "text" then Ok(orchText(filepath))
   else Err(orchPureRefusal(format))
 }
@@ -225,6 +239,8 @@ pure func orchPureRefusal(format: string) -> string =
     "pdf requires parseDocument: backends shell out (Process) and the AI fallback needs {AI, Net}"
   else if format == "latex" then
     "latex requires parseDocument: \\input expansion needs {IO, FS}; parsing without it silently drops every fragment"
+  else if format == "xls" then
+    "xls requires parseDocument (OLE2/BIFF8 external adapter needs Process)"
   else if format == "image" || format == "audio" || format == "video" then
     "${format} is AI-only; use parseDocument"
   else
@@ -328,6 +344,13 @@ pure func orchDeterministicFormat(format: string) -> bool
     ("dxf", true),
     ("ply", true),
     ("idf", true),
+    ("ifc", true),
+    ("step", true),
+    ("fcstd", true),
+    ("xml", true),
+    ("sec", true),
+    ("ics", true),
+    ("ies", true),
     ("text", true),
     ("pdf", false),
     ("unknown", false)
@@ -335,7 +358,7 @@ pure func orchDeterministicFormat(format: string) -> bool
 {
   format == "zip-office" || format == "zip-odf" || format == "epub"
   || format == "html" || format == "markdown" || format == "csv"
-  || format == "email" || format == "rtf" || format == "dxf" || format == "ply" || format == "idf" || format == "text"
+  || format == "email" || format == "rtf" || format == "dxf" || format == "ply" || format == "idf" || format == "ifc" || format == "step" || format == "fcstd" || format == "xml" || format == "sec" || format == "ics" || format == "ies" || format == "text"
 }
 
 -- --- DOCX / PPTX / XLSX ---
@@ -724,6 +747,62 @@ func orchIdf(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
     Err(msg) => Err("IDF parse failed: ${msg}")
   }
 
+func orchIfc(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
+  match parseIfc(readFile(filepath)) {
+    Ok(res) => Ok(mkOutcome("ifc", filepath, res.metadata, res.blocks,
+      ["Parsed IFC: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+    Err(msg) => Err("IFC parse failed: ${msg}")
+  }
+
+func orchStep(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
+  match parseStep(readFile(filepath)) {
+    Ok(res) => Ok(mkOutcome("step", filepath, res.metadata, res.blocks,
+      ["Parsed STEP: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+    Err(msg) => Err("STEP parse failed: ${msg}")
+  }
+
+func orchFcstd(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
+  match parseFcstd(filepath) {
+    Ok(res) => Ok(mkOutcome("fcstd", filepath, res.metadata, res.blocks,
+      ["Parsed FCStd: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+    Err(msg) => Err("FCStd parse failed: ${msg}")
+  }
+
+func orchXmlSpec(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
+  match parseXmlSpec(readFile(filepath)) {
+    Ok(res) => Ok(mkOutcome(res.format, filepath, res.metadata, res.blocks,
+      ["Parsed XML: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+    Err(msg) => Err("XML parse failed: ${msg}")
+  }
+
+func orchSec(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
+  match parseSec(readFile(filepath)) {
+    Ok(res) => Ok(mkOutcome("sec", filepath, res.metadata, res.blocks,
+      ["Parsed UFGS SEC: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+    Err(msg) => Err("UFGS SEC parse failed: ${msg}")
+  }
+
+func orchIcs(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
+  match parseIcs(readFile(filepath)) {
+    Ok(res) => Ok(mkOutcome("ics", filepath, res.metadata, res.blocks,
+      ["Parsed ICS: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+    Err(msg) => Err("ICS parse failed: ${msg}")
+  }
+
+func orchIes(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
+  match parseIes(readFile(filepath)) {
+    Ok(res) => Ok(mkOutcome("ies", filepath, res.metadata, res.blocks,
+      ["Parsed IES: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+    Err(msg) => Err("IES parse failed: ${msg}")
+  }
+
+func orchXls(filepath: string, opts: ParseOptions) -> Result[ParseOutcome, AIError] ! {FS, Process} =
+  match parseXlsViaBackend(filepath, opts.projectRoot) {
+    Ok(res) => Ok(mkOutcome("xls", filepath, res.metadata, res.blocks,
+      ["Parsed XLS: ${show(countBlocks(res.blocks))} sheets"], [], 0)),
+    Err(msg) => Err(orchParseError("parse_failed", "${filepath}: XLS parse failed: ${msg}"))
+  }
+
 func orchText(filepath: string) -> ParseOutcome ! {FS} = {
   let content = readFile(filepath);
   mkOutcome("text", filepath, emptyMetadata(),
@@ -745,6 +824,7 @@ export func parseDocument(filepath: string, opts: ParseOptions)
   -- bundles must be recognised by full filename before format detection.
   let format = if isTarGz(filepath) then "latex" else detectFormat(ext);
   if format == "pdf" then orchPdf(filepath, opts)
+  else if format == "xls" then orchXls(filepath, opts)
   else if format == "csv" then {
     let maxRows = match stringToInt(getEnvOr("DOCPARSE_MAX_TABLE_ROWS", "0")) {
       Some(n) => if n > 0 then n else 0,

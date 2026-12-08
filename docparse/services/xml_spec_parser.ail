@@ -1,0 +1,271 @@
+module docparse/services/xml_spec_parser
+
+-- Structured Regulatory XML (.xml: eCFR/USLM & generic XML) and
+-- UFGS SpecsIntact Construction Specifications (.sec) parser.
+--
+-- Pure AILANG ({FS} via orchestrator), zero AI, zero subprocesses.
+
+import std/string (
+  length, substring, trim, split, join, find, contains, startsWith, endsWith,
+  toUpper, toLower, replace
+)
+import std/list (map, filter, foldl, reverse, concat, take, length as listLength)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/xml (parse, parseLenient, findAll, findFirst, getText, getAttr, getChildren, getTag, XmlNode)
+import docparse/types/document (
+  Block, DocMetadata, TableCell, emptyMetadata, simpleCell,
+  mkHeading, mkPara, mkText, mkList, mkTable, mkSection
+)
+
+export type XmlSpecParseResult = {
+  format: string,
+  metadata: DocMetadata,
+  blocks: [Block],
+  warnings: [string]
+}
+
+-- =====================================================================
+-- Z3-verified & unit-tested pure helpers
+-- =====================================================================
+
+-- Clamp XML/eCFR heading depth to valid Markdown heading levels [1, 6].
+export pure func xmlClampHeadingLevel(lvl: int) -> int
+  ensures { result >= 1 && result <= 6 }
+  tests [(-1, 1), (0, 1), (1, 1), (3, 3), (6, 6), (9, 6)]
+{
+  if lvl < 1 then 1 else if lvl > 6 then 6 else lvl
+}
+
+-- Map eCFR DIV1..DIV9 tag name to a heading level [1, 6].
+export pure func ecfrDivLevel(tag: string) -> int
+  ensures { result >= 1 && result <= 6 }
+  tests [("DIV1", 1), ("DIV5", 2), ("DIV8", 4), ("DIV9", 5), ("OTHER", 3)]
+{
+  let t = toUpper(tag);
+  if t == "DIV1" || t == "DIV2" then 1
+  else if t == "DIV3" || t == "DIV4" || t == "DIV5" then 2
+  else if t == "DIV6" || t == "DIV7" then 3
+  else if t == "DIV8" then 4
+  else if t == "DIV9" then 5
+  else 3
+}
+
+pure func cleanSpace(s: string) -> string {
+  let noCr = replace(s, "\r", " ");
+  let noNl = replace(noCr, "\n", " ");
+  let noTab = replace(noNl, "\t", " ");
+  let parts = filter(\w. length(w) > 0, split(noTab, " "));
+  join(" ", parts)
+}
+
+pure func nodeText(n: XmlNode) -> string = cleanSpace(getText(n))
+
+pure func attrOr(n: XmlNode, key: string, def: string) -> string =
+  getOrElse(getAttr(n, key), def)
+
+pure func directChildByTag(n: XmlNode, wantUpper: string) -> Option[XmlNode] =
+  foldl(\acc ch.
+    match acc {
+      Some(_) => acc,
+      None => if toUpper(getTag(ch)) == wantUpper then Some(ch) else None
+    }, None, getChildren(n))
+
+-- =====================================================================
+-- UFGS SpecsIntact (.sec) projection
+-- =====================================================================
+
+pure func secRenderTable(tab: XmlNode) -> [Block] {
+  let rows = findAll(tab, "ROW");
+  match rows {
+    [] => [],
+    first :: rest => {
+      let getCells = \r. {
+        let cels = findAll(r, "CEL");
+        let ents = match cels { [] => findAll(r, "ENT"), _ => cels };
+        map(\c. simpleCell(nodeText(c)), ents)
+      };
+      let hdrs = getCells(first);
+      let body = map(getCells, rest);
+      if listLength(hdrs) == 0 then [] else [mkTable(body, hdrs)]
+    }
+  }
+}
+
+pure func secWalkNode(n: XmlNode, depth: int) -> [Block] {
+  if depth > 40 then []
+  else {
+    let t = toUpper(getTag(n));
+    if t == "PRT" then {
+      let ttl = match directChildByTag(n, "TTL") { Some(x) => nodeText(x), None => "" };
+      let head = if length(ttl) > 0 then [mkHeading(ttl, 2)] else [];
+      let rest = foldl(\acc ch.
+        if toUpper(getTag(ch)) == "TTL" then acc else concat(acc, secWalkNode(ch, depth + 1)),
+        [], getChildren(n));
+      concat(head, rest)
+    }
+    else if t == "SPT" then {
+      let ttl = match directChildByTag(n, "TTL") { Some(x) => nodeText(x), None => "" };
+      let head = if length(ttl) > 0 then [mkHeading(ttl, 3)] else [];
+      let rest = foldl(\acc ch.
+        if toUpper(getTag(ch)) == "TTL" then acc else concat(acc, secWalkNode(ch, depth + 1)),
+        [], getChildren(n));
+      concat(head, rest)
+    }
+    else if t == "SPS" then {
+      let ttl = match directChildByTag(n, "TTL") { Some(x) => nodeText(x), None => "" };
+      let head = if length(ttl) > 0 then [mkHeading(ttl, 4)] else [];
+      let rest = foldl(\acc ch.
+        if toUpper(getTag(ch)) == "TTL" then acc else concat(acc, secWalkNode(ch, depth + 1)),
+        [], getChildren(n));
+      concat(head, rest)
+    }
+    else if t == "TXT" || t == "NAR" || t == "SCP" then {
+      let txt = nodeText(n);
+      if length(txt) > 0 then [mkPara(txt)] else []
+    }
+    else if t == "NTE" then {
+      let txt = nodeText(n);
+      if length(txt) > 0 then [mkPara("Note: ${txt}")] else []
+    }
+    else if t == "LST" then {
+      let items = filter(\s. length(s) > 0, map(nodeText, findAll(n, "ITM")));
+      match items { [] => [], _ => [mkList(items, false)] }
+    }
+    else if t == "TAB" then secRenderTable(n)
+    else if t == "SCN" || t == "STL" || t == "DTE" || t == "PRP" || t == "TTL" then []
+    else foldl(\acc ch. concat(acc, secWalkNode(ch, depth + 1)), [], getChildren(n))
+  }
+}
+
+export pure func parseSec(content: string) -> Result[XmlSpecParseResult, string] {
+  if length(trim(content)) == 0 then Err("empty UFGS .sec file")
+  else if not (contains(toUpper(content), "<SEC")) then
+    Err("malformed UFGS .sec file: missing <SEC> root element")
+  else {
+    let parsed = match parse(content) {
+      Ok(doc) => Ok(doc),
+      Err(_) => parseLenient(content)
+    };
+    match parsed {
+      Err(e) => Err("UFGS .sec parse error: ${e}"),
+      Ok(doc) => {
+        let scn = match findFirst(doc, "SCN") { Some(x) => nodeText(x), None => "" };
+        let stl = match findFirst(doc, "STL") { Some(x) => nodeText(x), None => "" };
+        let dte = match findFirst(doc, "DTE") { Some(x) => nodeText(x), None => "" };
+        let prp = match findFirst(doc, "PRP") { Some(x) => nodeText(x), None => "" };
+        let title = if length(scn) > 0 && length(stl) > 0 then "${scn} — ${stl}"
+          else if length(stl) > 0 then stl
+          else scn;
+        let meta = { title: title, author: prp, created: dte, modified: "", pageCount: 1 };
+        let h1 = if length(title) > 0 then [mkHeading(title, 1)] else [];
+        let body = foldl(\acc ch. concat(acc, secWalkNode(ch, 0)), [], getChildren(doc));
+        let blocks = concat(h1, body);
+        if listLength(blocks) == 0 then Err("UFGS .sec file contains no extractable content")
+        else Ok({ format: "sec", metadata: meta, blocks: blocks, warnings: [] })
+      }
+    }
+  }
+}
+
+-- =====================================================================
+-- Structured XML (.xml: eCFR / USLM + generic XML)
+-- =====================================================================
+
+pure func isEcfrDoc(doc: XmlNode) -> bool {
+  let root = toUpper(getTag(doc));
+  root == "ECFR" || root == "DLPSTEXTCLASS" || root == "CFRDOC" || root == "USLM" ||
+  startsWith(root, "DIV")
+}
+
+pure func ecfrRenderTable(tbl: XmlNode) -> [Block] {
+  let hdrs = map(\c. simpleCell(nodeText(c)), findAll(tbl, "CHED"));
+  let rowNodes = findAll(tbl, "ROW");
+  let rows = map(\r. map(\e. simpleCell(nodeText(e)), findAll(r, "ENT")), rowNodes);
+  let nonEmptyRows = filter(\r. listLength(r) > 0, rows);
+  if listLength(hdrs) == 0 && listLength(nonEmptyRows) == 0 then []
+  else if listLength(hdrs) > 0 then [mkTable(nonEmptyRows, hdrs)]
+  else match nonEmptyRows {
+    [] => [],
+    first :: rest => [mkTable(rest, first)]
+  }
+}
+
+pure func ecfrWalkNode(n: XmlNode, depth: int) -> [Block] {
+  if depth > 40 then []
+  else {
+    let t = toUpper(getTag(n));
+    if startsWith(t, "DIV") then {
+      let lvl = ecfrDivLevel(t);
+      let headTxt = match directChildByTag(n, "HEAD") { Some(h) => nodeText(h), None => "" };
+      let hBlock = if length(headTxt) > 0 then [mkHeading(headTxt, lvl)] else [];
+      let rest = foldl(\acc ch.
+        if toUpper(getTag(ch)) == "HEAD" then acc else concat(acc, ecfrWalkNode(ch, depth + 1)),
+        [], getChildren(n));
+      concat(hBlock, rest)
+    }
+    else if t == "HEAD" then {
+      let txt = nodeText(n);
+      if length(txt) > 0 then [mkHeading(txt, xmlClampHeadingLevel(depth + 1))] else []
+    }
+    else if t == "GPOTABLE" || t == "TABLE" then ecfrRenderTable(n)
+    else if t == "P" || t == "FP" || t == "NOTE" || t == "EXTRACT" ||
+            t == "AUTH" || t == "SOURCE" || t == "CITA" then {
+      let txt = nodeText(n);
+      if length(txt) > 0 then [mkPara(txt)] else []
+    }
+    else foldl(\acc ch. concat(acc, ecfrWalkNode(ch, depth + 1)), [], getChildren(n))
+  }
+}
+
+pure func genericWalkNode(n: XmlNode, depth: int) -> [Block] {
+  if depth > 24 then []
+  else {
+    let tag = getTag(n);
+    if length(tag) == 0 then []
+    else {
+      let kids = getChildren(n);
+      let elemKids = filter(\k. length(getTag(k)) > 0, kids);
+      if listLength(elemKids) == 0 then {
+        let txt = nodeText(n);
+        if length(txt) > 0 then [mkPara("${tag}: ${txt}")] else []
+      }
+      else {
+        let heading = [mkHeading(tag, xmlClampHeadingLevel(depth + 1))];
+        let childBlocks = foldl(\acc ch. concat(acc, genericWalkNode(ch, depth + 1)), [], elemKids);
+        concat(heading, childBlocks)
+      }
+    }
+  }
+}
+
+export pure func parseXmlSpec(content: string) -> Result[XmlSpecParseResult, string] {
+  if length(trim(content)) == 0 then Err("empty XML file")
+  else match parse(content) {
+    Err(e) => Err("XML parse error: ${e}"),
+    Ok(doc) =>
+      if toUpper(getTag(doc)) == "SEC" then parseSec(content)
+      else if isEcfrDoc(doc) then {
+        let blocks = ecfrWalkNode(doc, 0);
+        let firstHead = match findFirst(doc, "HEAD") { Some(h) => nodeText(h), None => "" };
+        let meta = { title: firstHead, author: "", created: "", modified: "", pageCount: 1 };
+        Ok({ format: "xml", metadata: meta, blocks: blocks, warnings: [] })
+      }
+      else {
+        let blocks = genericWalkNode(doc, 0);
+        let meta = { title: getTag(doc), author: "", created: "", modified: "", pageCount: 1 };
+        Ok({ format: "xml", metadata: meta, blocks: blocks, warnings: [] })
+      }
+  }
+}
+
+pure func testXmlSpecMinimal() -> bool
+  tests [((), true)]
+{
+  let sec = "<SEC><SCN>26 05 19.00 10</SCN><STL>INSULATED WIRE</STL><PRT><TTL>PART 1 GENERAL</TTL><SPT><TTL>1.1 REFERENCES</TTL><TXT>Comply with <RID>NFPA 70</RID> for <MET>50 mm</MET> (<ENG>2 in</ENG>) conduit.</TXT></SPT></PRT></SEC>";
+  let ecfr = "<ECFR><DIV5 N=\"431\"><HEAD>10 CFR Part 431</HEAD><DIV8 N=\"431.196\"><HEAD>§ 431.196 Efficiency</HEAD><GPOTABLE><BOXHD><CHED>kVA</CHED><CHED>Efficiency</CHED></BOXHD><ROW><ENT>15</ENT><ENT>97.70</ENT></ROW></GPOTABLE></DIV8></DIV5></ECFR>";
+  let okSec = match parseSec(sec) { Ok(r) => r.metadata.title == "26 05 19.00 10 — INSULATED WIRE" && listLength(r.blocks) == 4, Err(_) => false };
+  let okEcfr = match parseXmlSpec(ecfr) { Ok(r) => listLength(r.blocks) == 3, Err(_) => false };
+  let okBad = match parseXmlSpec("<ECFR><unclosed>") { Err(_) => true, Ok(_) => false };
+  okSec && okEcfr && okBad
+}

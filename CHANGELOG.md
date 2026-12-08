@@ -9,6 +9,19 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.66.0](https://github.com/sunholo-data/ailang-parse/compare/v0.65.0...v0.66.0) — 2026-12-08
+
+**Requires AILANG >= 0.61.0** (unchanged). Full engineering benchmark format coverage: shared ISO-10303-21 `.ifc`/`.step` parser, FreeCAD `.fcstd` ZIP+XML parser, structured eCFR `.xml` & UFGS `.sec` specification parser, RFC 5545 `.ics` calendar parser, IESNA LM-63 `.ies` photometric parser + OpenFOAM `FoamFile` sniffing, legacy `.xls` BIFF8 adapter + OLE2 `.doc` refusal, and online website pages + WASM Workbench demos.
+
+### Added: BIM/CAD (`.ifc`, `.step`, `.fcstd`), Specs (`.xml`, `.sec`), Schedules (`.ics`), Photometry (`.ies`) & Legacy `.xls`
+- **ISO-10303-21 `.ifc` & `.step`/`.stp` (`step_ifc_parser.ail`, pure `{FS}`):** single-pass selective fold with O(1)-memory 3D `CARTESIAN_POINT` bounding boxes, BIM spatial hierarchies/elements/property sets/quantities, STEP product BOM trees, and Z3-verified `stepDecodeHexDigit` & `stepEntityCountNonNeg`.
+- **FreeCAD `.fcstd` (`fcstd_parser.ail`, `{FS}`):** ZIP+XML extraction of metadata, object tree, parametric dimensions/placements/expressions, sketch constraints, and embedded spreadsheets; Z3-verified `fcstdColIndex` & `fcstdObjectCountNonNeg`.
+- **Structured `.xml` (eCFR/USLM) & UFGS `.sec` (`xml_spec_parser.ail`, pure `{FS}`):** hierarchical headings, clean prose, lists, and `GPOTABLE` tables; Z3-verified `xmlClampHeadingLevel` & `ecfrDivLevel`.
+- **RFC 5545 `.ics` (`ics_parser.ail`, pure `{FS}`):** line unfolding, text unescaping, chronological `VEVENT`/`VTODO` tables; Z3-verified `icsUnfoldCount`.
+- **IESNA LM-63 `.ies` (`ies_parser.ail`, pure `{FS}`) & OpenFOAM sniffing:** luminaire metadata, wattage, lumens, nadir/peak candela (Z3-verified `iesMatrixSize`) + `FoamFile` header sniffing for extensionless CFD decks.
+- **Legacy `.xls` (`xls_backend_external.ail` + `assets/xls_backends/adapter.py`, `{FS, Process}`):** BIFF8 worksheet extraction via `xlrd` + explicit OLE2 `.doc` refusal; Z3-verified `xlsAdapterPath`.
+- **Website & WASM Workbench:** added `ifc-step-parsing.html`, `fcstd-parsing.html`, `xml-sec-parsing.html`, `ics-parsing.html`, `ies-parsing.html`, client-side WASM bridges (`browser_step_ifc`, `browser_xml_spec`, `browser_ics`, `browser_ies`), and synthetic Workbench demos.
+
 ## [v0.65.0](https://github.com/sunholo-data/ailang-parse/compare/v0.64.0...v0.65.0) — 2026-12-08
 
 **Requires AILANG >= 0.61.0** (unchanged). Engineering, CAD (`.dxf`), scientific (`.ply`, `.idf`), mixed-scan PDF OCR (`auto-local`), PDF `/ObjStm` PNG predictors 3/4 + indirect xref `/Length`, and bounded CSV schema summaries (`--max-table-rows N`). New exported modules: `docparse/services/dxf_parser`, `docparse/services/ply_parser`, `docparse/services/idf_parser`.

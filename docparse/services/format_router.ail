@@ -1,6 +1,6 @@
 module docparse/services/format_router
 
-import std/string (length, substring, find, split, join, toLower, startsWith, contains)
+import std/string (length, substring, find, split, join, toLower, toUpper, startsWith, contains)
 import std/list (last, foldl, filter, reverse, length as listLength)
 import std/option (Option, Some, None)
 import std/bytes (fromBase64, toString as bytesToString, fromString as bytesFromString, toInts)
@@ -69,8 +69,17 @@ export pure func detectFormat(ext: string) -> string
     ("dwg", "dwg"),
     ("ply", "ply"),
     ("idf", "idf"),
+    ("ifc", "ifc"),
+    ("step", "step"),
+    ("stp", "step"),
+    ("fcstd", "fcstd"),
+    ("sec", "sec"),
+    ("ics", "ics"),
+    ("ies", "ies"),
+    ("xls", "xls"),
+    ("doc", "doc-legacy"),
     ("txt", "text"),
-    ("xml", "text"),
+    ("xml", "xml"),
     ("foo", "unknown")
   ]
 {
@@ -96,7 +105,16 @@ export pure func detectFormat(ext: string) -> string
   else if ext == "dwg" then "dwg"
   else if ext == "ply" then "ply"
   else if ext == "idf" then "idf"
-  else if ext == "txt" || ext == "xml" || ext == "json" then "text"
+  else if ext == "ifc" then "ifc"
+  else if ext == "step" || ext == "stp" || ext == "p21" then "step"
+  else if ext == "fcstd" then "fcstd"
+  else if ext == "xml" then "xml"
+  else if ext == "sec" then "sec"
+  else if ext == "ics" then "ics"
+  else if ext == "ies" then "ies"
+  else if ext == "xls" then "xls"
+  else if ext == "doc" || ext == "doc-legacy" then "doc-legacy"
+  else if ext == "txt" || ext == "json" then "text"
   else "unknown"
 }
 
@@ -157,11 +175,20 @@ export pure func needsAI(format: string) -> bool
     ("dwg", false),
     ("ply", false),
     ("idf", false),
+    ("ifc", false),
+    ("step", false),
+    ("fcstd", false),
+    ("xml", false),
+    ("sec", false),
+    ("ics", false),
+    ("ies", false),
+    ("xls", false),
+    ("doc-legacy", false),
     ("text", false),
     ("unknown", true)
   ]
 {
-  if format == "zip-office" || format == "text" || format == "csv" || format == "markdown" || format == "html" || format == "epub" || format == "zip-odf" || format == "email" || format == "latex" || format == "rtf" || format == "dxf" || format == "dwg" || format == "dxf-binary" || format == "ply" || format == "idf" then false
+  if format == "zip-office" || format == "text" || format == "csv" || format == "markdown" || format == "html" || format == "epub" || format == "zip-odf" || format == "email" || format == "latex" || format == "rtf" || format == "dxf" || format == "dwg" || format == "dxf-binary" || format == "ply" || format == "idf" || format == "ifc" || format == "step" || format == "fcstd" || format == "xml" || format == "sec" || format == "ics" || format == "ies" || format == "xls" || format == "doc-legacy" then false
   else true
 }
 
@@ -187,6 +214,14 @@ export pure func strategyDescription(format: string) -> string
     ("dxf", "ASCII DXF CAD structural & annotation parser (pure AILANG)"),
     ("ply", "PLY point-cloud/mesh header parser (pure AILANG)"),
     ("idf", "EnergyPlus IDF building model parser (pure AILANG)"),
+    ("ifc", "ISO-10303-21 IFC BIM parser (pure AILANG)"),
+    ("step", "ISO-10303-21 STEP 3D CAD parser (pure AILANG)"),
+    ("fcstd", "FreeCAD ZIP+XML parametric CAD parser (pure AILANG)"),
+    ("xml", "Structured XML / eCFR regulatory parser (pure AILANG)"),
+    ("sec", "UFGS SpecsIntact construction specification parser (pure AILANG)"),
+    ("ics", "RFC 5545 iCalendar schedule parser (pure AILANG)"),
+    ("ies", "IESNA LM-63 photometric parser (pure AILANG)"),
+    ("xls", "Legacy Excel 97-2003 BIFF8 adapter (xlrd)"),
     ("text", "Direct text reading"),
     ("unknown", "AI multimodal extraction (best effort)")
   ]
@@ -208,6 +243,15 @@ export pure func strategyDescription(format: string) -> string
   else if format == "dwg" || format == "dxf-binary" then "Unsupported binary CAD format (convert to ASCII DXF)"
   else if format == "ply" then "PLY point-cloud/mesh header parser (pure AILANG)"
   else if format == "idf" then "EnergyPlus IDF building model parser (pure AILANG)"
+  else if format == "ifc" then "ISO-10303-21 IFC BIM parser (pure AILANG)"
+  else if format == "step" then "ISO-10303-21 STEP 3D CAD parser (pure AILANG)"
+  else if format == "fcstd" then "FreeCAD ZIP+XML parametric CAD parser (pure AILANG)"
+  else if format == "xml" then "Structured XML / eCFR regulatory parser (pure AILANG)"
+  else if format == "sec" then "UFGS SpecsIntact construction specification parser (pure AILANG)"
+  else if format == "ics" then "RFC 5545 iCalendar schedule parser (pure AILANG)"
+  else if format == "ies" then "IESNA LM-63 photometric parser (pure AILANG)"
+  else if format == "xls" then "Legacy Excel 97-2003 BIFF8 adapter (xlrd)"
+  else if format == "doc-legacy" then "Unsupported legacy binary .doc (convert to .docx or .rtf)"
   else if format == "text" then "Direct text reading"
   else "AI multimodal extraction (best effort)"
 }
@@ -245,6 +289,7 @@ pure func sniffByBase64Prefix(b64: string) -> string {
   else if startsWith(b64, "UklGR") then "riff"
   else if startsWith(b64, "QXV0b0NBRCBCaW5hcnkgRFhG") then "dxf-binary"
   else if startsWith(b64, "QUMxM") then "dwg"
+  else if startsWith(b64, "0M8R4KGxGuE") then "doc-legacy"
   else "unknown"
 }
 
@@ -292,7 +337,14 @@ func sniffOoxmlSubtype(filepath: string) -> string ! {FS} {
       else if contains(content, "presentationml.presentation.main") then "pptx"
       else if contains(content, "spreadsheetml.sheet.main") then "xlsx"
       else "zip",
-    Err(_) => "zip"
+    Err(_) =>
+      -- Check for FreeCAD .FCStd (Document.xml with <Document ... SchemaVersion=...)
+      match readEntry(filepath, "Document.xml") {
+        Ok(docXml) =>
+          if contains(docXml, "<Document") && contains(docXml, "SchemaVersion") then "fcstd"
+          else "zip",
+        Err(_) => "zip"
+      }
   }
 }
 
@@ -334,6 +386,11 @@ pure func sniffTextFormat(b64: string) -> string {
   if sniffLooksLikeRfc5322(head, truncated) then "eml"
   else if sniffLooksLikeAsciiDxf(head) then "dxf"
   else if startsWith(head, "ply\n") || startsWith(head, "ply\r\n") then "ply"
+  else if contains(head, "ISO-10303-21;") then
+    if contains(toUpper(head), "'IFC") then "ifc" else "step"
+  else if contains(toUpper(head), "BEGIN:VCALENDAR") then "ics"
+  else if startsWith(head, "IESNA") then "ies"
+  else if contains(head, "FoamFile") && contains(head, "{") && contains(head, "object") then "txt"
   else "unknown"
 }
 

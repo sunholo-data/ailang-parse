@@ -1,0 +1,854 @@
+module docparse/services/step_ifc_parser
+
+-- Shared ISO-10303-21 (STEP Physical File) parser for:
+--   - BIM models (.ifc: IFC2X3, IFC4, IFC4X3)
+--   - 3D Mechanical CAD (.step / .stp / .p21: AP203, AP214, AP242)
+--
+-- Pure AILANG ({FS} via orchestrator), zero AI, zero subprocesses, zero external deps.
+-- Uses a single-pass selective fold: CARTESIAN_POINT / IFCCARTESIANPOINT update
+-- the running 3D bounding box in O(1) memory and are discarded immediately.
+
+import std/string (
+  length, substring, trim, split, join, find, contains, startsWith, endsWith,
+  toUpper, toLower, replace, stringToInt, stringToFloat, foldChars, charCode
+)
+import std/list (map, filter, foldl, reverse, concat, take, nth, length as listLength)
+import std/map (fromList, lookup as mapLookup, insert as mapInsert)
+import std/math (round, floatToInt, absInt, absFloat)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import docparse/types/document (
+  Block, DocMetadata, TableCell, emptyMetadata, simpleCell,
+  mkHeading, mkTable, mkTableFull, mkSection
+)
+
+export type StepIfcParseResult = {
+  format: string,   -- "ifc" | "step"
+  metadata: DocMetadata,
+  blocks: [Block],
+  warnings: [string]
+}
+
+-- =====================================================================
+-- Z3-verified & unit-tested pure helpers
+-- =====================================================================
+
+-- Classify an ISO-10303-21 FILE_SCHEMA identifier as IFC BIM vs STEP CAD.
+export pure func isIfcSchema(schema: string) -> bool
+  tests [
+    ("IFC4", true),
+    ("IFC2X3", true),
+    ("ifc4x3_add2", true),
+    ("AUTOMOTIVE_DESIGN", false),
+    ("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF", false),
+    ("", false)
+  ]
+{
+  startsWith(toUpper(trim(schema)), "IFC")
+}
+
+-- Decode an IFC/STEP SI prefix enum token (e.g. ".MILLI." -> "milli").
+export pure func ifcSiPrefixName(prefix: string) -> string
+  tests [
+    (".MILLI.", "milli"),
+    (".CENTI.", "centi"),
+    (".DECI.", "deci"),
+    (".KILO.", "kilo"),
+    (".MICRO.", "micro"),
+    (".MEGA.", "mega"),
+    ("$", ""),
+    ("", "")
+  ]
+{
+  let p = toUpper(trim(prefix));
+  if p == ".EXA." then "exa"
+  else if p == ".PETA." then "peta"
+  else if p == ".TERA." then "tera"
+  else if p == ".GIGA." then "giga"
+  else if p == ".MEGA." then "mega"
+  else if p == ".KILO." then "kilo"
+  else if p == ".HECTO." then "hecto"
+  else if p == ".DECA." then "deca"
+  else if p == ".DECI." then "deci"
+  else if p == ".CENTI." then "centi"
+  else if p == ".MILLI." then "milli"
+  else if p == ".MICRO." then "micro"
+  else if p == ".NANO." then "nano"
+  else ""
+}
+
+-- Clamp entity counts to non-negative integers (Z3-verified).
+export pure func stepEntityCountNonNeg(total: int) -> int
+  ensures { result >= 0 }
+  tests [(0, 0), (42, 42), (-5, 0)]
+{
+  if total < 0 then 0 else total
+}
+
+-- Decode a single hexadecimal character to 0..15, or -1 if invalid (Z3-verified).
+export pure func stepDecodeHexDigit(c: string) -> int
+  ensures { result >= -1 && result <= 15 }
+  tests [("0", 0), ("9", 9), ("A", 10), ("f", 15), ("z", -1)]
+{
+  if c == "0" then 0 else if c == "1" then 1 else if c == "2" then 2
+  else if c == "3" then 3 else if c == "4" then 4 else if c == "5" then 5
+  else if c == "6" then 6 else if c == "7" then 7 else if c == "8" then 8
+  else if c == "9" then 9
+  else if c == "A" || c == "a" then 10 else if c == "B" || c == "b" then 11
+  else if c == "C" || c == "c" then 12 else if c == "D" || c == "d" then 13
+  else if c == "E" || c == "e" then 14 else if c == "F" || c == "f" then 15
+  else -1
+}
+
+-- =====================================================================
+-- ISO-10303-21 string decoder & argument splitter
+-- =====================================================================
+
+export pure func decodeStepString(raw: string) -> string
+  tests [
+    ("'Level 1'", "Level 1"),
+    ("'Owner''s Suite'", "Owner's Suite"),
+    ("'45\\X\\B0 bend \\X\\D8250'", "45° bend Ø250"),
+    ("$", "")
+  ]
+{
+  let t = trim(raw);
+  if t == "$" || t == "*" || length(t) == 0 then ""
+  else {
+    let inner = if length(t) >= 2 && startsWith(t, "'") && endsWith(t, "'")
+      then substring(t, 1, length(t) - 1)
+      else t;
+    let unq = replace(inner, "''", "'");
+    let u1 = replace(unq, "\\X\\B0", "°");
+    let u2 = replace(u1, "\\X\\b0", "°");
+    let u3 = replace(u2, "\\X\\D8", "Ø");
+    let u4 = replace(u3, "\\X\\d8", "Ø");
+    let u5 = replace(u4, "\\X\\B1", "±");
+    let u6 = replace(u5, "\\X\\B2", "²");
+    let u7 = replace(u6, "\\X\\B3", "³");
+    let u8 = replace(u7, "\\\\", "\\");
+    u8
+  }
+}
+
+-- Split a STEP statement stream into `;`-delimited statements, ignoring
+-- `/* ... */` comments outside `'...'` string literals.
+type LexSt = {
+  inStr: bool,
+  commentDepth: int,
+  prev: string,
+  buf: [string],
+  stmts: [string]
+}
+
+pure func stepLexChar(st: LexSt, c: string) -> LexSt =
+  if st.commentDepth > 0 then
+    if st.prev == "*" && c == "/" then
+      { st | commentDepth: st.commentDepth - 1, prev: "" }
+    else if st.prev == "/" && c == "*" then
+      { st | commentDepth: st.commentDepth + 1, prev: "" }
+    else
+      { st | prev: c }
+  else if st.inStr then
+    if c == "'" then { st | inStr: false, prev: c, buf: c :: st.buf }
+    else { st | prev: c, buf: c :: st.buf }
+  else
+    if st.prev == "/" && c == "*" then {
+      -- Drop the '/' we pushed on the previous character
+      let buf2 = match st.buf { _ :: r => r, [] => [] };
+      { st | commentDepth: 1, prev: "", buf: buf2 }
+    }
+    else if c == "'" then { st | inStr: true, prev: c, buf: c :: st.buf }
+    else if c == ";" then {
+      let s = trim(join("", reverse(st.buf)));
+      let nextStmts = if length(s) > 0 then s :: st.stmts else st.stmts;
+      { st | prev: "", buf: [], stmts: nextStmts }
+    }
+    else if c == "\r" || c == "\n" then { st | prev: " ", buf: " " :: st.buf }
+    else { st | prev: c, buf: c :: st.buf }
+
+pure func stepExtractStatements(content: string) -> [string] {
+  let init = { inStr: false, commentDepth: 0, prev: "", buf: [], stmts: [] };
+  let fin = foldChars(stepLexChar, init, content);
+  reverse(fin.stmts)
+}
+
+-- Split top-level comma-separated STEP arguments respecting `'...'` and `(...)`.
+type ArgSplitSt = {
+  inStr: bool,
+  depth: int,
+  buf: [string],
+  args: [string]
+}
+
+pure func stepArgChar(st: ArgSplitSt, c: string) -> ArgSplitSt =
+  if st.inStr then
+    if c == "'" then { st | inStr: false, buf: c :: st.buf }
+    else { st | buf: c :: st.buf }
+  else if c == "'" then { st | inStr: true, buf: c :: st.buf }
+  else if c == "(" then { st | depth: st.depth + 1, buf: c :: st.buf }
+  else if c == ")" then { st | depth: if st.depth > 0 then st.depth - 1 else 0, buf: c :: st.buf }
+  else if c == "," && st.depth == 0 then {
+    let item = trim(join("", reverse(st.buf)));
+    { st | buf: [], args: item :: st.args }
+  }
+  else { st | buf: c :: st.buf }
+
+pure func stepSplitArgs(argStr: string) -> [string] {
+  let trimmed = trim(argStr);
+  if length(trimmed) == 0 then []
+  else {
+    let fin = foldChars(stepArgChar, { inStr: false, depth: 0, buf: [], args: [] }, trimmed);
+    let lastItem = trim(join("", reverse(fin.buf)));
+    reverse(lastItem :: fin.args)
+  }
+}
+
+pure func stripParens(s: string) -> string {
+  let t = trim(s);
+  if length(t) >= 2 && startsWith(t, "(") && endsWith(t, ")")
+  then substring(t, 1, length(t) - 1)
+  else t
+}
+
+pure func nthStr(xs: [string], idx: int) -> string =
+  match nth(xs, idx) { Some(s) => s, None => "" }
+
+-- Parse "#123" -> Some(123)
+pure func parseRefId(tok: string) -> Option[int] {
+  let t = trim(tok);
+  if startsWith(t, "#") then stringToInt(substring(t, 1, length(t)))
+  else None
+}
+
+-- Parse "(#1, #2, #3)" -> [1, 2, 3]
+pure func parseRefList(tok: string) -> [int] {
+  let inner = stripParens(tok);
+  let items = stepSplitArgs(inner);
+  reverse(foldl(\acc it. match parseRefId(it) { Some(id) => id :: acc, None => acc }, [], items))
+}
+
+-- Unwrap typed IFC value like IFCLABEL('W14X30') or IFCREAL(350.0) or IFCBOOLEAN(.T.)
+pure func unwrapStepTypedValue(raw: string) -> string {
+  let t = trim(raw);
+  if t == "$" || t == "*" || length(t) == 0 then ""
+  else {
+    let lp = find(t, "(");
+    if lp > 0 && endsWith(t, ")") then {
+      let inner = trim(substring(t, lp + 1, length(t) - 1));
+      if startsWith(inner, "'") then decodeStepString(inner)
+      else if inner == ".T." then "true"
+      else if inner == ".F." then "false"
+      else inner
+    }
+    else if startsWith(t, "'") then decodeStepString(t)
+    else t
+  }
+}
+
+-- =====================================================================
+-- Single-pass streaming entity accumulator
+-- =====================================================================
+
+type StepEntity = {
+  id: int,
+  kind: string,
+  args: [string]
+}
+
+type KindCount = {
+  kind: string,
+  count: int
+}
+
+type StepState = {
+  -- HEADER
+  fileDesc: string,
+  fileName: string,
+  timestamp: string,
+  author: string,
+  org: string,
+  app: string,
+  schema: string,
+  -- DATA
+  inData: bool,
+  totalEntities: int,
+  counts: Map[string, int],
+  countOrder: [string],
+  entities: Map[int, StepEntity],
+  entityIds: [int],
+  -- 3D Bounding Box from CARTESIAN_POINT / IFCCARTESIANPOINT
+  hasBbox: bool,
+  minX: float,
+  minY: float,
+  minZ: float,
+  maxX: float,
+  maxY: float,
+  maxZ: float
+}
+
+pure func emptyStepState() -> StepState = {
+  fileDesc: "", fileName: "", timestamp: "", author: "", org: "", app: "", schema: "",
+  inData: false, totalEntities: 0,
+  counts: fromList([]), countOrder: [],
+  entities: fromList([]), entityIds: [],
+  hasBbox: false,
+  minX: 0.0, minY: 0.0, minZ: 0.0,
+  maxX: 0.0, maxY: 0.0, maxZ: 0.0
+}
+
+pure func minF(a: float, b: float) -> float = if a < b then a else b
+pure func maxF(a: float, b: float) -> float = if a > b then a else b
+
+pure func updateBbox3(st: StepState, x: float, y: float, z: float) -> StepState =
+  if st.hasBbox then
+    { st | minX: minF(st.minX, x), minY: minF(st.minY, y), minZ: minF(st.minZ, z),
+           maxX: maxF(st.maxX, x), maxY: maxF(st.maxY, y), maxZ: maxF(st.maxZ, z) }
+  else
+    { st | hasBbox: true, minX: x, minY: y, minZ: z, maxX: x, maxY: y, maxZ: z }
+
+pure func parsePointCoords(st: StepState, args: [string]) -> StepState {
+  -- Both CARTESIAN_POINT('name', (x, y, z)) and IFCCARTESIANPOINT((x, y, z))
+  let coordArg = if listLength(args) >= 2 && startsWith(trim(nthStr(args, 1)), "(")
+    then nthStr(args, 1)
+    else nthStr(args, 0);
+  let nums = stepSplitArgs(stripParens(coordArg));
+  match (stringToFloat(trim(nthStr(nums, 0))), stringToFloat(trim(nthStr(nums, 1)))) {
+    (Some(x), Some(y)) => {
+      let z = match stringToFloat(trim(nthStr(nums, 2))) { Some(zv) => zv, None => 0.0 };
+      updateBbox3(st, x, y, z)
+    },
+    _ => st
+  }
+}
+
+-- Entities retained in the semantic index (skipping high-volume geometric noise).
+pure func shouldRetainEntity(kind: string, args: [string]) -> bool =
+  if kind == "IFCCARTESIANPOINT" || kind == "CARTESIAN_POINT" ||
+     kind == "IFCDIRECTION" || kind == "DIRECTION" ||
+     kind == "IFCAXIS2PLACEMENT3D" || kind == "AXIS2_PLACEMENT_3D" ||
+     kind == "IFCLOCALPLACEMENT" || kind == "IFCPOLYLINE" ||
+     kind == "IFCFACE" || kind == "IFCFACEOUTERBOUND" || kind == "IFCPOLYLOOP" ||
+     kind == "IFCEXTRUDEDAREASOLID" || kind == "IFCSHAPEREPRESENTATION" ||
+     kind == "IFCPRODUCTDEFINITIONSHAPE" || kind == "VERTEX_POINT" ||
+     kind == "EDGE_CURVE" || kind == "ORIENTED_EDGE" || kind == "EDGE_LOOP" ||
+     kind == "FACE_OUTER_BOUND" || kind == "ADVANCED_FACE" || kind == "LINE" ||
+     kind == "VECTOR" || kind == "PLANE" || kind == "CIRCLE"
+  then false
+  else
+    startsWith(kind, "IFCPROJECT") || startsWith(kind, "IFCSITE") ||
+    startsWith(kind, "IFCBUILDING") || startsWith(kind, "IFCSPACE") ||
+    startsWith(kind, "IFCUNIT") || startsWith(kind, "IFCSIUNIT") ||
+    startsWith(kind, "IFCCONVERSIONBASEDUNIT") || startsWith(kind, "IFCREL") ||
+    startsWith(kind, "IFCPROPERTY") || startsWith(kind, "IFCQUANTITY") ||
+    startsWith(kind, "IFCELEMENTQUANTITY") || startsWith(kind, "IFCMATERIAL") ||
+    kind == "PRODUCT" || startsWith(kind, "PRODUCT_DEFINITION") ||
+    kind == "NEXT_ASSEMBLY_USAGE_OCCURRENCE" ||
+    kind == "SI_UNIT" || kind == "CONVERSION_BASED_UNIT" ||
+    kind == "UNCERTAINTY_MEASURE_WITH_UNIT" ||
+    -- Retain IFC building/MEP elements (carry a GlobalId string as arg 0)
+    (startsWith(kind, "IFC") && listLength(args) >= 3 && startsWith(trim(nthStr(args, 0)), "'"))
+
+pure func bumpCount(st: StepState, kind: string) -> StepState =
+  match mapLookup(st.counts, kind) {
+    Some(n) => { st | counts: mapInsert(st.counts, kind, n + 1) },
+    None => { st | counts: mapInsert(st.counts, kind, 1), countOrder: kind :: st.countOrder }
+  }
+
+pure func parseHeaderStmt(st: StepState, stmt: string) -> StepState {
+  let lp = find(stmt, "(");
+  if lp <= 0 || not endsWith(stmt, ")") then st
+  else {
+    let head = toUpper(trim(substring(stmt, 0, lp)));
+    let args = stepSplitArgs(substring(stmt, lp + 1, length(stmt) - 1));
+    if head == "FILE_DESCRIPTION" then {
+      let descs = stepSplitArgs(stripParens(nthStr(args, 0)));
+      { st | fileDesc: join("; ", map(decodeStepString, descs)) }
+    }
+    else if head == "FILE_NAME" then {
+      let fn = decodeStepString(nthStr(args, 0));
+      let ts = decodeStepString(nthStr(args, 1));
+      let authors = stepSplitArgs(stripParens(nthStr(args, 2)));
+      let orgs = stepSplitArgs(stripParens(nthStr(args, 3)));
+      let app = decodeStepString(nthStr(args, 5));
+      let app2 = if length(app) > 0 then app else decodeStepString(nthStr(args, 4));
+      { st | fileName: fn, timestamp: ts,
+             author: join(", ", filter(\s. length(s) > 0, map(decodeStepString, authors))),
+             org: join(", ", filter(\s. length(s) > 0, map(decodeStepString, orgs))),
+             app: app2 }
+    }
+    else if head == "FILE_SCHEMA" then {
+      let schemas = stepSplitArgs(stripParens(nthStr(args, 0)));
+      { st | schema: decodeStepString(nthStr(schemas, 0)) }
+    }
+    else st
+  }
+}
+
+pure func parseDataStmt(st: StepState, stmt: string) -> StepState {
+  if not startsWith(stmt, "#") then st
+  else {
+    let eq = find(stmt, "=");
+    if eq <= 1 then st
+    else match stringToInt(trim(substring(stmt, 1, eq))) {
+      None => st,
+      Some(id) => {
+        let rhs = trim(substring(stmt, eq + 1, length(stmt)));
+        let lp = find(rhs, "(");
+        if lp <= 0 || not endsWith(rhs, ")") then st
+        else {
+          let kind = toUpper(trim(substring(rhs, 0, lp)));
+          let argStr = substring(rhs, lp + 1, length(rhs) - 1);
+          let st1 = bumpCount({ st | totalEntities: st.totalEntities + 1 }, kind);
+          if kind == "IFCCARTESIANPOINT" || kind == "CARTESIAN_POINT" then
+            parsePointCoords(st1, stepSplitArgs(argStr))
+          else {
+            let args = stepSplitArgs(argStr);
+            if shouldRetainEntity(kind, args) then
+              { st1 | entities: mapInsert(st1.entities, id, { id: id, kind: kind, args: args }),
+                      entityIds: id :: st1.entityIds }
+            else st1
+          }
+        }
+      }
+    }
+  }
+}
+
+pure func stepProcessStmt(st: StepState, stmt: string) -> StepState {
+  let up = toUpper(trim(stmt));
+  if up == "DATA" then { st | inData: true }
+  else if up == "ENDSEC" then { st | inData: false }
+  else if st.inData then parseDataStmt(st, stmt)
+  else parseHeaderStmt(st, stmt)
+}
+
+-- =====================================================================
+-- Formatting helpers
+-- =====================================================================
+
+pure func fmtNum(v: float) -> string {
+  if absFloat(v) > 1000000000.0 then show(v)
+  else {
+    let scaled = floatToInt(round(v * 100.0));
+    let neg = scaled < 0;
+    let a = absInt(scaled);
+    let whole = a / 100;
+    let frac = a % 100;
+    let sign = if neg && (whole > 0 || frac > 0) then "-" else "";
+    if frac == 0 then "${sign}${show(whole)}"
+    else if frac % 10 == 0 then "${sign}${show(whole)}.${show(frac / 10)}"
+    else if frac < 10 then "${sign}${show(whole)}.0${show(frac)}"
+    else "${sign}${show(whole)}.${show(frac)}"
+  }
+}
+
+pure func fmtBbox(st: StepState) -> string =
+  if not st.hasBbox then "unspecified"
+  else "X[${fmtNum(st.minX)}..${fmtNum(st.maxX)}], Y[${fmtNum(st.minY)}..${fmtNum(st.maxY)}], Z[${fmtNum(st.minZ)}..${fmtNum(st.maxZ)}]"
+
+pure func fmtSpan(st: StepState) -> string =
+  if not st.hasBbox then "unspecified"
+  else "${fmtNum(st.maxX - st.minX)} × ${fmtNum(st.maxY - st.minY)} × ${fmtNum(st.maxZ - st.minZ)}"
+
+pure func getCount(st: StepState, kind: string) -> int =
+  match mapLookup(st.counts, kind) { Some(n) => n, None => 0 }
+
+-- =====================================================================
+-- IFC Semantic Projection
+-- =====================================================================
+
+pure func decodeSiUnit(e: StepEntity) -> string {
+  -- IFCSIUNIT(*, .LENGTHUNIT., .MILLI., .METRE.)
+  let unitType = trim(nthStr(e.args, 1));
+  let prefix = ifcSiPrefixName(nthStr(e.args, 2));
+  let baseRaw = toLower(replace(trim(nthStr(e.args, 3)), ".", ""));
+  let base = if baseRaw == "metre" then "meter" else baseRaw;
+  let plural = if length(prefix) > 0 && base == "meter" then "${prefix}meters" else "${prefix}${base}";
+  if unitType == ".LENGTHUNIT." then "Length: ${plural}"
+  else if unitType == ".AREAUNIT." then "Area: ${plural}"
+  else if unitType == ".VOLUMEUNIT." then "Volume: ${plural}"
+  else if unitType == ".PLANEANGLEUNIT." then "Angle: ${plural}"
+  else if unitType == ".MASSUNIT." then "Mass: ${plural}"
+  else if unitType == ".POWERUNIT." then "Power: ${plural}"
+  else if unitType == ".THERMODYNAMICTEMPERATUREUNIT." then "Temp: ${plural}"
+  else ""
+}
+
+pure func collectIfcUnits(st: StepState, ents: [StepEntity]) -> string {
+  let parts = foldl(\acc e.
+    if e.kind == "IFCSIUNIT" then {
+      let u = decodeSiUnit(e);
+      if length(u) > 0 then u :: acc else acc
+    }
+    else if e.kind == "IFCCONVERSIONBASEDUNIT" then {
+      let name = decodeStepString(nthStr(e.args, 2));
+      if length(name) > 0 then "Unit: ${name}" :: acc else acc
+    }
+    else acc, [], ents);
+  match reverse(parts) {
+    [] => "unspecified",
+    xs => join("; ", take(8, xs))
+  }
+}
+
+pure func buildContainmentMap(ents: [StepEntity], entMap: Map[int, StepEntity]) -> Map[int, string] =
+  foldl(\acc e.
+    if e.kind == "IFCRELCONTAINEDINSPATIALSTRUCTURE" then {
+      -- arg 4: RelatedElements (#1,#2), arg 5: RelatingStructure #storey
+      let relIds = parseRefList(nthStr(e.args, 4));
+      let containerName = match parseRefId(nthStr(e.args, 5)) {
+        Some(cid) => match mapLookup(entMap, cid) {
+          Some(ce) => decodeStepString(nthStr(ce.args, 2)),
+          None => "#${show(cid)}"
+        },
+        None => ""
+      };
+      foldl(\m rid. mapInsert(m, rid, containerName), acc, relIds)
+    }
+    else acc, fromList([]), ents)
+
+pure func buildMaterialMap(ents: [StepEntity], entMap: Map[int, StepEntity]) -> Map[int, string] =
+  foldl(\acc e.
+    if e.kind == "IFCRELASSOCIATESMATERIAL" then {
+      -- arg 4: RelatedObjects, arg 5: RelatingMaterial
+      let relIds = parseRefList(nthStr(e.args, 4));
+      let matName = match parseRefId(nthStr(e.args, 5)) {
+        Some(mid) => match mapLookup(entMap, mid) {
+          Some(me) => decodeStepString(nthStr(me.args, 0)),
+          None => "#${show(mid)}"
+        },
+        None => ""
+      };
+      foldl(\m rid. mapInsert(m, rid, matName), acc, relIds)
+    }
+    else acc, fromList([]), ents)
+
+pure func isIfcSpatialKind(k: string) -> bool =
+  k == "IFCPROJECT" || k == "IFCSITE" || k == "IFCBUILDING" ||
+  k == "IFCBUILDINGSTOREY" || k == "IFCSPACE"
+
+pure func isIfcElementKind(k: string) -> bool =
+  startsWith(k, "IFC") && not isIfcSpatialKind(k) &&
+  not startsWith(k, "IFCREL") && not startsWith(k, "IFCPROPERTY") &&
+  not startsWith(k, "IFCQUANTITY") && not startsWith(k, "IFCELEMENTQUANTITY") &&
+  not startsWith(k, "IFCMATERIAL") && not startsWith(k, "IFCUNIT") &&
+  not startsWith(k, "IFCSIUNIT") && not startsWith(k, "IFCCONVERSIONBASEDUNIT") &&
+  not startsWith(k, "IFCTYPE") && k != "IFCOWNERHISTORY" && k != "IFCPERSON" &&
+  k != "IFCORGANIZATION" && k != "IFCAPPLICATION" && k != "IFCPERSONANDORGANIZATION" &&
+  k != "IFCGEOMETRICREPRESENTATIONCONTEXT" && k != "IFCGEOMETRICREPRESENTATIONSUBCONTEXT"
+
+pure func extractIfcPropRows(ents: [StepEntity], entMap: Map[int, StepEntity]) -> [[TableCell]] =
+  foldl(\acc e.
+    if e.kind == "IFCRELDEFINESBYPROPERTIES" then {
+      let relIds = parseRefList(nthStr(e.args, 4));
+      let psetOpt = match parseRefId(nthStr(e.args, 5)) {
+        Some(pid) => mapLookup(entMap, pid),
+        None => None
+      };
+      match psetOpt {
+        None => acc,
+        Some(pset) => {
+          let psetName = decodeStepString(nthStr(pset.args, 2));
+          let propIds = if pset.kind == "IFCPROPERTYSET" then parseRefList(nthStr(pset.args, 4))
+            else if pset.kind == "IFCELEMENTQUANTITY" then parseRefList(nthStr(pset.args, 5))
+            else [];
+          let elemNames = map(\rid. match mapLookup(entMap, rid) {
+            Some(el) => {
+              let n = decodeStepString(nthStr(el.args, 2));
+              if length(n) > 0 then n else "${el.kind}#${show(rid)}"
+            },
+            None => "#${show(rid)}"
+          }, take(4, relIds));
+          let elemLabel = join(", ", elemNames);
+          foldl(\rows propId. match mapLookup(entMap, propId) {
+            None => rows,
+            Some(pe) =>
+              if pe.kind == "IFCPROPERTYSINGLEVALUE" then {
+                let pName = decodeStepString(nthStr(pe.args, 0));
+                let pVal = unwrapStepTypedValue(nthStr(pe.args, 2));
+                concat(rows, [[simpleCell(elemLabel), simpleCell(psetName), simpleCell(pName), simpleCell(pVal)]])
+              }
+              else if startsWith(pe.kind, "IFCQUANTITY") then {
+                let qName = decodeStepString(nthStr(pe.args, 0));
+                let qVal = unwrapStepTypedValue(nthStr(pe.args, 3));
+                concat(rows, [[simpleCell(elemLabel), simpleCell(psetName), simpleCell(qName), simpleCell(qVal)]])
+              }
+              else rows
+          }, acc, propIds)
+        }
+      }
+    }
+    else acc, [], ents)
+
+pure func projectIfc(st: StepState) -> StepIfcParseResult {
+  let ids = reverse(st.entityIds);
+  let ents = reverse(foldl(\acc id. match mapLookup(st.entities, id) { Some(e) => e :: acc, None => acc }, [], ids));
+  let projEnt = foldl(\found e. if length(found) == 0 && e.kind == "IFCPROJECT" then decodeStepString(nthStr(e.args, 2)) else found, "", ents);
+  let title = if length(projEnt) > 0 then projEnt else st.fileName;
+  let meta = { title: title, author: st.author, created: st.timestamp, modified: "", pageCount: 1 };
+
+  let units = collectIfcUnits(st, ents);
+  let headerSec = mkSection("ifc-header", [
+    mkHeading("BIM Model Metadata", 2),
+    mkTable([
+      [simpleCell("IFC Schema"), simpleCell(st.schema)],
+      [simpleCell("Project Name"), simpleCell(title)],
+      [simpleCell("Authoring Application"), simpleCell(st.app)],
+      [simpleCell("Timestamp"), simpleCell(st.timestamp)],
+      [simpleCell("Units"), simpleCell(units)],
+      [simpleCell("Total Entities"), simpleCell(show(stepEntityCountNonNeg(st.totalEntities)))]
+    ], [simpleCell("Property"), simpleCell("Value")])
+  ]);
+
+  let spatialEnts = filter(\e. isIfcSpatialKind(e.kind), ents);
+  let spatialBlocks = match spatialEnts {
+    [] => [],
+    _ => {
+      let rows = map(\e. {
+        let elev = if e.kind == "IFCBUILDINGSTOREY" then trim(nthStr(e.args, 9)) else "";
+        let cleanElev = if elev == "$" then "" else elev;
+        [
+          simpleCell(e.kind),
+          simpleCell(decodeStepString(nthStr(e.args, 2))),
+          simpleCell(decodeStepString(nthStr(e.args, 7))),
+          simpleCell(cleanElev)
+        ]
+      }, spatialEnts);
+      [mkSection("ifc-spatial", [
+        mkHeading("Spatial Hierarchy & Storeys", 2),
+        mkTable(rows, [simpleCell("IFC Class"), simpleCell("Name"), simpleCell("LongName"), simpleCell("Elevation")])
+      ])]
+    }
+  };
+
+  let containerMap = buildContainmentMap(ents, st.entities);
+  let matMap = buildMaterialMap(ents, st.entities);
+  let elemEnts = filter(\e. isIfcElementKind(e.kind), ents);
+  let elemBlocks = match elemEnts {
+    [] => [],
+    _ => {
+      let shown = take(500, elemEnts);
+      let rows = map(\e. {
+        let cont = match mapLookup(containerMap, e.id) { Some(c) => c, None => "" };
+        let mat = match mapLookup(matMap, e.id) { Some(m) => m, None => "" };
+        [
+          simpleCell(cont),
+          simpleCell(e.kind),
+          simpleCell(decodeStepString(nthStr(e.args, 0))),
+          simpleCell(decodeStepString(nthStr(e.args, 2))),
+          simpleCell(decodeStepString(nthStr(e.args, 4))),
+          simpleCell(mat)
+        ]
+      }, shown);
+      [mkSection("ifc-elements", [
+        mkHeading("Building & MEP Elements", 2),
+        mkTable(rows, [
+          simpleCell("Storey / Container"), simpleCell("IFC Class"), simpleCell("GlobalId"),
+          simpleCell("Name"), simpleCell("ObjectType"), simpleCell("Material")
+        ])
+      ])]
+    }
+  };
+
+  let propRows = extractIfcPropRows(ents, st.entities);
+  let propBlocks = match propRows {
+    [] => [],
+    _ => [mkSection("ifc-properties", [
+      mkHeading("Property Sets & Quantities", 2),
+      mkTable(take(500, propRows), [
+        simpleCell("Element"), simpleCell("Property / Quantity Set"), simpleCell("Property"), simpleCell("Value")
+      ])
+    ])]
+  };
+
+  let invRows = concat(
+    [[simpleCell("3D Coordinate Bounding Box"), simpleCell(fmtBbox(st))]],
+    map(\k. [simpleCell(k), simpleCell(show(getCount(st, k)))], take(30, reverse(st.countOrder)))
+  );
+  let invSec = mkSection("ifc-inventory", [
+    mkHeading("Entity Class Inventory & Extents", 2),
+    mkTable(invRows, [simpleCell("Entity Class / Metric"), simpleCell("Count / Value")])
+  ]);
+
+  let blocks = concat([headerSec], concat(spatialBlocks, concat(elemBlocks, concat(propBlocks, [invSec]))));
+  { format: "ifc", metadata: meta, blocks: blocks, warnings: [] }
+}
+
+-- =====================================================================
+-- STEP 3D CAD Semantic Projection
+-- =====================================================================
+
+pure func resolveProductName(id: int, entMap: Map[int, StepEntity]) -> string =
+  match mapLookup(entMap, id) {
+    None => "#${show(id)}",
+    Some(e) =>
+      if e.kind == "PRODUCT" then decodeStepString(nthStr(e.args, 1))
+      else if startsWith(e.kind, "PRODUCT_DEFINITION_FORMATION") then
+        match parseRefId(nthStr(e.args, 2)) {
+          Some(pid) => resolveProductName(pid, entMap),
+          None => "#${show(id)}"
+        }
+      else if e.kind == "PRODUCT_DEFINITION" then
+        match parseRefId(nthStr(e.args, 2)) {
+          Some(fid) => resolveProductName(fid, entMap),
+          None => "#${show(id)}"
+        }
+      else "#${show(id)}"
+  }
+
+pure func collectStepUnits(ents: [StepEntity]) -> string {
+  let parts = foldl(\acc e.
+    if e.kind == "SI_UNIT" then {
+      let p = ifcSiPrefixName(nthStr(e.args, 0));
+      let b = toLower(replace(trim(nthStr(e.args, 1)), ".", ""));
+      let name = if length(p) > 0 && b == "metre" then "${p}meters" else "${p}${b}";
+      if length(name) > 0 then name :: acc else acc
+    }
+    else if e.kind == "CONVERSION_BASED_UNIT" then {
+      let n = decodeStepString(nthStr(e.args, 0));
+      if length(n) > 0 then n :: acc else acc
+    }
+    else acc, [], ents);
+  match reverse(parts) {
+    [] => "unspecified",
+    xs => join("; ", take(6, xs))
+  }
+}
+
+pure func projectStep(st: StepState) -> StepIfcParseResult {
+  let ids = reverse(st.entityIds);
+  let ents = reverse(foldl(\acc id. match mapLookup(st.entities, id) { Some(e) => e :: acc, None => acc }, [], ids));
+  let meta = { title: st.fileName, author: st.author, created: st.timestamp, modified: "", pageCount: 1 };
+
+  let units = collectStepUnits(ents);
+  let headerSec = mkSection("step-header", [
+    mkHeading("STEP CAD Metadata", 2),
+    mkTable([
+      [simpleCell("STEP Schema"), simpleCell(st.schema)],
+      [simpleCell("File Name"), simpleCell(st.fileName)],
+      [simpleCell("Originating CAD System"), simpleCell(st.app)],
+      [simpleCell("Author"), simpleCell(st.author)],
+      [simpleCell("Timestamp"), simpleCell(st.timestamp)],
+      [simpleCell("Units"), simpleCell(units)],
+      [simpleCell("Total Entities"), simpleCell(show(stepEntityCountNonNeg(st.totalEntities)))]
+    ], [simpleCell("Property"), simpleCell("Value")])
+  ]);
+
+  let products = filter(\e. e.kind == "PRODUCT", ents);
+  let prodBlocks = match products {
+    [] => [],
+    _ => {
+      let rows = map(\e. [
+        simpleCell(decodeStepString(nthStr(e.args, 0))),
+        simpleCell(decodeStepString(nthStr(e.args, 1))),
+        simpleCell(decodeStepString(nthStr(e.args, 2)))
+      ], products);
+      [mkSection("step-products", [
+        mkHeading("Parts & Products", 2),
+        mkTable(rows, [simpleCell("Product ID"), simpleCell("Name"), simpleCell("Description")])
+      ])]
+    }
+  };
+
+  let nauos = filter(\e. e.kind == "NEXT_ASSEMBLY_USAGE_OCCURRENCE", ents);
+  let asmBlocks = match nauos {
+    [] => [],
+    _ => {
+      let rows = map(\e. {
+        let parent = match parseRefId(nthStr(e.args, 3)) {
+          Some(pid) => resolveProductName(pid, st.entities),
+          None => nthStr(e.args, 3)
+        };
+        let child = match parseRefId(nthStr(e.args, 4)) {
+          Some(cid) => resolveProductName(cid, st.entities),
+          None => nthStr(e.args, 4)
+        };
+        [
+          simpleCell(parent),
+          simpleCell(child),
+          simpleCell(decodeStepString(nthStr(e.args, 0))),
+          simpleCell(decodeStepString(nthStr(e.args, 1)))
+        ]
+      }, nauos);
+      [mkSection("step-assembly", [
+        mkHeading("Assembly Structure", 2),
+        mkTable(rows, [simpleCell("Parent Assembly"), simpleCell("Child Component"), simpleCell("Instance ID"), simpleCell("Reference Name")])
+      ])]
+    }
+  };
+
+  let geomSec = mkSection("step-geometry", [
+    mkHeading("Solid / Surface & Coordinate Summary", 2),
+    mkTable([
+      [simpleCell("3D Bounding Box"), simpleCell(fmtBbox(st))],
+      [simpleCell("Bounding Span (ΔX × ΔY × ΔZ)"), simpleCell(fmtSpan(st))],
+      [simpleCell("MANIFOLD_SOLID_BREP"), simpleCell(show(getCount(st, "MANIFOLD_SOLID_BREP")))],
+      [simpleCell("ADVANCED_FACE"), simpleCell(show(getCount(st, "ADVANCED_FACE")))],
+      [simpleCell("PLANE / CYLINDRICAL / B_SPLINE"), simpleCell("${show(getCount(st, "PLANE"))} / ${show(getCount(st, "CYLINDRICAL_SURFACE"))} / ${show(getCount(st, "B_SPLINE_SURFACE_WITH_KNOTS"))}")],
+      [simpleCell("CARTESIAN_POINT"), simpleCell(show(getCount(st, "CARTESIAN_POINT")))]
+    ], [simpleCell("Metric"), simpleCell("Value")])
+  ]);
+
+  let blocks = concat([headerSec], concat(prodBlocks, concat(asmBlocks, [geomSec])));
+  { format: "step", metadata: meta, blocks: blocks, warnings: [] }
+}
+
+-- =====================================================================
+-- Public entry points
+-- =====================================================================
+
+export pure func parseStepOrIfc(content: string, forceFormat: string) -> Result[StepIfcParseResult, string] {
+  let clean = if startsWith(content, "\u{FEFF}") then substring(content, 1, length(content)) else content;
+  if length(trim(clean)) == 0 then Err("empty ISO-10303-21 file")
+  else if not contains(clean, "ISO-10303-21;") || not contains(clean, "DATA;") then
+    Err("malformed ISO-10303-21 file: missing ISO-10303-21; or DATA; marker")
+  else {
+    let stmts = stepExtractStatements(clean);
+    let st = foldl(stepProcessStmt, emptyStepState(), stmts);
+    if st.totalEntities == 0 then Err("malformed ISO-10303-21 file: DATA section contains 0 entities")
+    else {
+      let asIfc = if forceFormat == "ifc" then true
+        else if forceFormat == "step" then false
+        else isIfcSchema(st.schema);
+      if asIfc then Ok(projectIfc(st)) else Ok(projectStep(st))
+    }
+  }
+}
+
+export pure func parseIfc(content: string) -> Result[StepIfcParseResult, string] =
+  parseStepOrIfc(content, "ifc")
+
+export pure func parseStep(content: string) -> Result[StepIfcParseResult, string] =
+  parseStepOrIfc(content, "step")
+
+pure func testStepIfcMinimal() -> bool
+  tests [((), true)]
+{
+  let sampleIfc = join("\n", [
+    "ISO-10303-21;",
+    "HEADER;",
+    "/* multi-line",
+    "   comment */",
+    "FILE_NAME('model.ifc','2026-12-08T10:00:00',('Engineer'),('Org'),'Pre','Revit','');",
+    "FILE_SCHEMA(('IFC4'));",
+    "ENDSEC;",
+    "DATA;",
+    "#1=IFCPROJECT('0xProj',$,'Office Tower',$,$,$,$,$,#2);",
+    "#2=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);",
+    "#3=IFCBUILDINGSTOREY('0xS1',$,'Level 1',$,$,$,$,'Ground',.ELEMENT.,0.0);",
+    "#4=IFCCARTESIANPOINT((0.0,0.0,0.0));",
+    "#5=IFCCARTESIANPOINT((1000.0,500.0,3000.0));",
+    "ENDSEC;",
+    "END-ISO-10303-21;"
+  ]);
+  let okIfc = match parseIfc(sampleIfc) {
+    Ok(r) => r.format == "ifc" && r.metadata.title == "Office Tower" && listLength(r.blocks) >= 3,
+    Err(_) => false
+  };
+  let okBad = match parseStep("not a step file") {
+    Err(_) => true,
+    Ok(_) => false
+  };
+  okIfc && okBad
+}

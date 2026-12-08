@@ -1,0 +1,278 @@
+module docparse/services/ics_parser
+
+-- Deterministic RFC 5545 iCalendar (.ics) Parser (pure AILANG, {FS}).
+--
+-- Unfolds RFC 5545 line continuations, parses VCALENDAR/VEVENT/VTODO blocks,
+-- unescapes text fields, sorts events chronologically by DTSTART, and emits
+-- structured calendar header, events, and tasks tables.
+
+import std/string (
+  length, substring, trim, split, join, find, contains, startsWith, endsWith,
+  toUpper, replace, compare
+)
+import std/list (map, filter, foldl, reverse, concat, length as listLength)
+import std/result (Result, Ok, Err)
+import docparse/types/document (
+  Block, DocMetadata, emptyMetadata, simpleCell, mkHeading, mkTable, mkSection
+)
+
+export type IcsParseResult = {
+  metadata: DocMetadata,
+  blocks: [Block],
+  warnings: [string]
+}
+
+-- =====================================================================
+-- Z3-verified & unit-tested pure helpers
+-- =====================================================================
+
+-- Logical line count after unfolding RFC 5545 continuation lines (Z3-verified).
+export pure func icsUnfoldCount(rawLines: int, continuations: int) -> int
+  requires { rawLines >= 0 && continuations >= 0 && continuations <= rawLines }
+  ensures { result == rawLines - continuations && result >= 0 }
+  tests [((10, 2), 8), ((5, 0), 5), ((3, 3), 0), ((0, 0), 0)]
+{
+  rawLines - continuations
+}
+
+-- Unescape RFC 5545 TEXT values (\n, \N, \,, \;, \\).
+export pure func icsUnescapeText(s: string) -> string
+  tests [
+    ("Valve\\, Pump\\; Maint\\nLine 2", "Valve, Pump; Maint\nLine 2"),
+    ("A\\\\B", "A\\B"),
+    ("Plain", "Plain")
+  ]
+{
+  let s1 = replace(s, "\\n", "\n");
+  let s2 = replace(s1, "\\N", "\n");
+  let s3 = replace(s2, "\\,", ",");
+  let s4 = replace(s3, "\\;", ";");
+  replace(s4, "\\\\", "\\")
+}
+
+pure func stripCr(s: string) -> string =
+  if endsWith(s, "\r") then substring(s, 0, length(s) - 1) else s
+
+-- Unfold RFC 5545 continuation lines (lines starting with ' ' or '\t' append
+-- to the previous logical line with the leading space/tab removed).
+pure func icsUnfoldLines(rawLines: [string]) -> [string] =
+  reverse(foldl(\acc raw. {
+    let line = stripCr(raw);
+    if length(line) > 0 && (startsWith(line, " ") || startsWith(line, "\t")) then
+      match acc {
+        [] => [substring(line, 1, length(line))],
+        prev :: rest => "${prev}${substring(line, 1, length(line))}" :: rest
+      }
+    else line :: acc
+  }, [], rawLines))
+
+-- Split "PROP;PARAM=\"VAL\":VALUE" into (propNameUpper, value) respecting quotes.
+pure func findUnquotedColon(s: string, i: int, inQ: bool) -> int =
+  if i >= length(s) then -1
+  else {
+    let ch = substring(s, i, i + 1);
+    if ch == "\"" then findUnquotedColon(s, i + 1, not inQ)
+    else if ch == ":" && not inQ then i
+    else findUnquotedColon(s, i + 1, inQ)
+  }
+
+pure func icsSplitProp(line: string) -> { name: string, value: string } {
+  let c = findUnquotedColon(line, 0, false);
+  if c <= 0 then { name: "", value: "" }
+  else {
+    let left = substring(line, 0, c);
+    let val = substring(line, c + 1, length(line));
+    let semi = find(left, ";");
+    let rawName = if semi >= 0 then substring(left, 0, semi) else left;
+    { name: toUpper(trim(rawName)), value: val }
+  }
+}
+
+type IcsItem = {
+  summary: string,
+  dtstart: string,
+  dtend: string,
+  due: string,
+  priority: string,
+  status: string,
+  location: string,
+  organizer: string,
+  attendees: [string],
+  rrule: string,
+  description: string
+}
+
+pure func emptyIcsItem() -> IcsItem = {
+  summary: "", dtstart: "", dtend: "", due: "", priority: "", status: "",
+  location: "", organizer: "", attendees: [], rrule: "", description: ""
+}
+
+type IcsState = {
+  calName: string,
+  timezone: string,
+  prodId: string,
+  inComp: string,   -- "" | "VEVENT" | "VTODO" | "VTIMEZONE"
+  cur: IcsItem,
+  events: [IcsItem],
+  todos: [IcsItem]
+}
+
+pure func emptyIcsState() -> IcsState = {
+  calName: "", timezone: "", prodId: "", inComp: "",
+  cur: emptyIcsItem(), events: [], todos: []
+}
+
+pure func applyItemProp(it: IcsItem, name: string, val: string) -> IcsItem =
+  if name == "SUMMARY" then { it | summary: icsUnescapeText(val) }
+  else if name == "DTSTART" then { it | dtstart: trim(val) }
+  else if name == "DTEND" || name == "DURATION" then { it | dtend: trim(val) }
+  else if name == "DUE" then { it | due: trim(val) }
+  else if name == "PRIORITY" then { it | priority: trim(val) }
+  else if name == "STATUS" then { it | status: trim(val) }
+  else if name == "LOCATION" then { it | location: icsUnescapeText(val) }
+  else if name == "ORGANIZER" then { it | organizer: replace(trim(val), "mailto:", "") }
+  else if name == "ATTENDEE" then { it | attendees: replace(trim(val), "mailto:", "") :: it.attendees }
+  else if name == "RRULE" then { it | rrule: trim(val) }
+  else if name == "DESCRIPTION" then { it | description: icsUnescapeText(val) }
+  else it
+
+pure func stepIcsLine(st: IcsState, line: string) -> IcsState {
+  let p = icsSplitProp(line);
+  if length(p.name) == 0 then st
+  else if p.name == "BEGIN" then {
+    let comp = toUpper(trim(p.value));
+    if comp == "VEVENT" || comp == "VTODO" then { st | inComp: comp, cur: emptyIcsItem() }
+    else if comp == "VTIMEZONE" then { st | inComp: "VTIMEZONE" }
+    else st
+  }
+  else if p.name == "END" then {
+    let comp = toUpper(trim(p.value));
+    if comp == "VEVENT" && st.inComp == "VEVENT" then
+      { st | inComp: "", events: { st.cur | attendees: reverse(st.cur.attendees) } :: st.events, cur: emptyIcsItem() }
+    else if comp == "VTODO" && st.inComp == "VTODO" then
+      { st | inComp: "", todos: { st.cur | attendees: reverse(st.cur.attendees) } :: st.todos, cur: emptyIcsItem() }
+    else if comp == "VTIMEZONE" && st.inComp == "VTIMEZONE" then
+      { st | inComp: "" }
+    else st
+  }
+  else if st.inComp == "VEVENT" || st.inComp == "VTODO" then
+    { st | cur: applyItemProp(st.cur, p.name, p.value) }
+  else if st.inComp == "VTIMEZONE" then
+    if p.name == "TZID" && length(st.timezone) == 0 then { st | timezone: trim(p.value) } else st
+  else
+    if (p.name == "X-WR-CALNAME" || p.name == "NAME") && length(st.calName) == 0 then
+      { st | calName: icsUnescapeText(p.value) }
+    else if p.name == "X-WR-TIMEZONE" && length(st.timezone) == 0 then
+      { st | timezone: trim(p.value) }
+    else if p.name == "PRODID" && length(st.prodId) == 0 then
+      { st | prodId: trim(p.value) }
+    else st
+}
+
+pure func insertEventSorted(ev: IcsItem, sorted: [IcsItem]) -> [IcsItem] =
+  match sorted {
+    [] => [ev],
+    h :: t => if compare(ev.dtstart, h.dtstart) <= 0 then ev :: sorted else h :: insertEventSorted(ev, t)
+  }
+
+export pure func parseIcs(content: string) -> Result[IcsParseResult, string] {
+  let clean = if startsWith(content, "\u{FEFF}") then substring(content, 1, length(content)) else content;
+  if length(trim(clean)) == 0 then Err("empty iCalendar file")
+  else {
+    let up = toUpper(clean);
+    if not (contains(up, "BEGIN:VCALENDAR") && contains(up, "END:VCALENDAR")) then
+      Err("malformed iCalendar file: missing VCALENDAR envelope")
+    else {
+      let unfolded = icsUnfoldLines(split(clean, "\n"));
+      let st = foldl(stepIcsLine, emptyIcsState(), unfolded);
+      let events = foldl(\acc ev. insertEventSorted(ev, acc), [], reverse(st.events));
+      let todos = reverse(st.todos);
+      let meta = { title: st.calName, author: "", created: "", modified: "", pageCount: 1 };
+
+      let hdrSec = mkSection("calendar-header", [
+        mkHeading("Calendar Metadata", 2),
+        mkTable([
+          [simpleCell("Calendar Name"), simpleCell(st.calName)],
+          [simpleCell("Timezone"), simpleCell(st.timezone)],
+          [simpleCell("Product ID"), simpleCell(st.prodId)],
+          [simpleCell("Events"), simpleCell(show(listLength(events)))],
+          [simpleCell("Tasks / Todos"), simpleCell(show(listLength(todos)))]
+        ], [simpleCell("Property"), simpleCell("Value")])
+      ]);
+
+      let evBlocks = match events {
+        [] => [],
+        _ => {
+          let rows = map(\e. {
+            let people = if length(e.organizer) > 0 && listLength(e.attendees) > 0
+              then "${e.organizer}; ${join(", ", e.attendees)}"
+              else if length(e.organizer) > 0 then e.organizer
+              else join(", ", e.attendees);
+            [
+              simpleCell(e.summary), simpleCell(e.dtstart), simpleCell(e.dtend),
+              simpleCell(e.status), simpleCell(e.location), simpleCell(people),
+              simpleCell(e.rrule), simpleCell(e.description)
+            ]
+          }, events);
+          [mkSection("calendar-events", [
+            mkHeading("Events", 2),
+            mkTable(rows, [
+              simpleCell("Summary"), simpleCell("Start"), simpleCell("End / Duration"),
+              simpleCell("Status"), simpleCell("Location"), simpleCell("Organizer / Attendees"),
+              simpleCell("Recurrence"), simpleCell("Description")
+            ])
+          ])]
+        }
+      };
+
+      let todoBlocks = match todos {
+        [] => [],
+        _ => {
+          let rows = map(\t. [
+            simpleCell(t.summary), simpleCell(t.due), simpleCell(t.priority),
+            simpleCell(t.status), simpleCell(t.description)
+          ], todos);
+          [mkSection("calendar-todos", [
+            mkHeading("Tasks / Milestones", 2),
+            mkTable(rows, [
+              simpleCell("Summary"), simpleCell("Due"), simpleCell("Priority"),
+              simpleCell("Status"), simpleCell("Description")
+            ])
+          ])]
+        }
+      };
+
+      let blocks = concat([hdrSec], concat(evBlocks, todoBlocks));
+      Ok({ metadata: meta, blocks: blocks, warnings: [] })
+    }
+  }
+}
+
+pure func testIcsMinimal() -> bool
+  tests [((), true)]
+{
+  let sample = join("\r\n", [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "X-WR-CALNAME:Outage Schedule",
+    "X-WR-TIMEZONE:America/New_York",
+    "BEGIN:VEVENT",
+    "DTSTART:20261210T080000Z",
+    "DTEND:20261210T120000Z",
+    "SUMMARY:Chiller Switchover",
+    "RRULE:FREQ=WEEKLY;COUNT=2",
+    "DESCRIPTION:Verify valve\\, pump",
+    "  and pressure gauge.",
+    "END:VEVENT",
+    "BEGIN:VTODO",
+    "SUMMARY:Sign lockout permit",
+    "DUE:20261209T170000Z",
+    "STATUS:NEEDS-ACTION",
+    "END:VTODO",
+    "END:VCALENDAR"
+  ]);
+  match parseIcs(sample) {
+    Ok(r) => r.metadata.title == "Outage Schedule" && listLength(r.blocks) == 3,
+    Err(_) => false
+  }
+}

@@ -129,6 +129,18 @@
     { name: 'docparse/services/idf_parser', path: 'docparse/services/idf_parser.ail', formats: ['idf'] },
     { name: 'docparse/services/browser_idf', path: 'docparse/services/browser_idf.ail', formats: ['idf'],
       binds: ['parseIdfContent'] },
+    { name: 'docparse/services/step_ifc_parser', path: 'docparse/services/step_ifc_parser.ail', formats: ['ifc', 'step'] },
+    { name: 'docparse/services/browser_step_ifc', path: 'docparse/services/browser_step_ifc.ail', formats: ['ifc', 'step'],
+      binds: ['parseIfcContent', 'parseStepContent'] },
+    { name: 'docparse/services/xml_spec_parser', path: 'docparse/services/xml_spec_parser.ail', formats: ['xml', 'sec'] },
+    { name: 'docparse/services/browser_xml_spec', path: 'docparse/services/browser_xml_spec.ail', formats: ['xml', 'sec'],
+      binds: ['parseXmlSpecContent', 'parseSecContent'] },
+    { name: 'docparse/services/ics_parser', path: 'docparse/services/ics_parser.ail', formats: ['ics'] },
+    { name: 'docparse/services/browser_ics', path: 'docparse/services/browser_ics.ail', formats: ['ics'],
+      binds: ['parseIcsContent'] },
+    { name: 'docparse/services/ies_parser', path: 'docparse/services/ies_parser.ail', formats: ['ies'] },
+    { name: 'docparse/services/browser_ies', path: 'docparse/services/browser_ies.ail', formats: ['ies'],
+      binds: ['parseIesContent'] },
     { name: 'docparse/services/eml_parser', path: 'docparse/services/eml_parser.ail', formats: ['eml'] },
     { name: 'docparse/services/browser_eml', path: 'docparse/services/browser_eml.ail', formats: ['eml'],
       binds: ['parseEmlContent', 'parseEmlMeta', 'parseMboxContent', 'parseMboxMeta', 'parseMboxThreadedContent'] },
@@ -150,7 +162,7 @@
   // File extension -> LAZY_MODULES format key.
   var FORMAT_OF_EXT = {
     docx: 'docx', pptx: 'pptx', xlsx: 'xlsx', odt: 'odf', odp: 'odf', ods: 'odf', epub: 'epub',
-    html: 'html', htm: 'html', csv: 'csv', tsv: 'csv', md: 'md', txt: 'md', rtf: 'rtf', dxf: 'dxf', ply: 'ply', idf: 'idf',
+    html: 'html', htm: 'html', csv: 'csv', tsv: 'csv', md: 'md', txt: 'md', rtf: 'rtf', dxf: 'dxf', ply: 'ply', idf: 'idf', ifc: 'ifc', step: 'step', stp: 'step', p21: 'step', xml: 'xml', sec: 'sec', ics: 'ics', ies: 'ies',
     eml: 'eml', mbox: 'eml', tex: 'tex', latex: 'tex', ltx: 'tex'
   };
 
@@ -632,7 +644,7 @@
     lastFileExt = ext;
 
     // Capture buffer upfront so preview works for all file types
-    var textFormats = ['html', 'htm', 'md', 'csv', 'tsv', 'eml', 'mbox', 'tex', 'latex', 'ltx', 'rtf', 'dxf', 'ply', 'idf'];
+    var textFormats = ['html', 'htm', 'md', 'csv', 'tsv', 'eml', 'mbox', 'tex', 'latex', 'ltx', 'rtf', 'dxf', 'ply', 'idf', 'ifc', 'step', 'stp', 'p21', 'xml', 'sec', 'ics', 'ies'];
     if (textFormats.indexOf(ext) !== -1) {
       lastFileContent = await file.text();
     } else {
@@ -736,6 +748,18 @@
       r = engine.call('parsePlyContent', content);
     } else if (ext === 'idf') {
       r = engine.call('parseIdfContent', content);
+    } else if (ext === 'ifc') {
+      r = engine.call('parseIfcContent', content);
+    } else if (ext === 'step' || ext === 'stp' || ext === 'p21') {
+      r = engine.call('parseStepContent', content);
+    } else if (ext === 'xml') {
+      r = engine.call('parseXmlSpecContent', content);
+    } else if (ext === 'sec') {
+      r = engine.call('parseSecContent', content);
+    } else if (ext === 'ics') {
+      r = engine.call('parseIcsContent', content);
+    } else if (ext === 'ies') {
+      r = engine.call('parseIesContent', content);
     } else {
       // Fallback for unknown text formats
       var blocks = [{ type: 'text', text: content.substring(0, 10000), style: 'normal' }];
@@ -2541,7 +2565,7 @@
       var ext = file.name.split('.').pop().toLowerCase();
       var sizeKB = parseFloat((file.size / 1024).toFixed(1));
 
-      var textFormats = ['html', 'htm', 'md', 'txt', 'csv', 'tsv', 'eml', 'mbox', 'tex', 'latex', 'ltx', 'rtf', 'dxf', 'ply', 'idf'];
+      var textFormats = ['html', 'htm', 'md', 'txt', 'csv', 'tsv', 'eml', 'mbox', 'tex', 'latex', 'ltx', 'rtf', 'dxf', 'ply', 'idf', 'ifc', 'step', 'stp', 'p21', 'xml', 'sec', 'ics', 'ies'];
       var zipFormats  = ['docx', 'pptx', 'xlsx', 'odt', 'odp', 'ods', 'epub'];
       // Formats that need an AI vision/multimodal model. WASM still drives
       // the parse — it just delegates the visual extraction step to whichever
@@ -2604,6 +2628,12 @@
         else if (ext === 'dxf')                     r = engine.call('parseDxfContent', content);
         else if (ext === 'ply')                     r = engine.call('parsePlyContent', content);
         else if (ext === 'idf')                     r = engine.call('parseIdfContent', content);
+        else if (ext === 'ifc')                     r = engine.call('parseIfcContent', content);
+        else if (ext === 'step' || ext === 'stp' || ext === 'p21') r = engine.call('parseStepContent', content);
+        else if (ext === 'xml')                     r = engine.call('parseXmlSpecContent', content);
+        else if (ext === 'sec')                     r = engine.call('parseSecContent', content);
+        else if (ext === 'ics')                     r = engine.call('parseIcsContent', content);
+        else if (ext === 'ies')                     r = engine.call('parseIesContent', content);
         if (!r || !r.success) {
           // Surface the full WASM result so callers can inspect it in DevTools.
           var rawErr = r ? r.error : 'no result from engine.call';
@@ -2620,7 +2650,13 @@
                  : ext === 'rtf' ? 'parseRtfContent'
                  : ext === 'dxf' ? 'parseDxfContent'
                  : ext === 'ply' ? 'parsePlyContent'
-                 : ext === 'idf' ? 'parseIdfContent' : 'unknown',
+                 : ext === 'idf' ? 'parseIdfContent'
+                 : ext === 'ifc' ? 'parseIfcContent'
+                 : (ext === 'step' || ext === 'stp' || ext === 'p21') ? 'parseStepContent'
+                 : ext === 'xml' ? 'parseXmlSpecContent'
+                 : ext === 'sec' ? 'parseSecContent'
+                 : ext === 'ics' ? 'parseIcsContent'
+                 : ext === 'ies' ? 'parseIesContent' : 'unknown',
             wasmResult: r,
             error: rawErr
           });
