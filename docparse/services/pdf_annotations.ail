@@ -57,23 +57,27 @@ export type AnnotationScan = {
   mayBeIncomplete: bool
 }
 
--- Read a PDF and extract all recognised annotations, reporting whether the
--- result might be partial.
---
--- Object streams are common (any Word or LaTeX export uses them), but the
--- annotations themselves usually are NOT inside one: Preview and Acrobat append
--- highlights as plain objects in an incremental save. Refusing to scan a file
--- merely because it contains an /ObjStm somewhere therefore throws away
--- annotations that are sitting in plain sight. We scan regardless and flag the
--- possibility of more we cannot reach, which beats silently returning none.
-export func scanAnnotations(filepath: string) -> AnnotationScan ! {FS} {
+-- Detailed annotation scan preserving the exact /ObjStm refusal reason
+-- (e.g. "encrypted PDF") without breaking callers of AnnotationScan.
+export type AnnotationScanDetailed = {
+  annotations: [Annotation],
+  mayBeIncomplete: bool,
+  incompleteReason: string
+}
+
+export func scanAnnotationsDetailed(filepath: string) -> AnnotationScanDetailed ! {FS} {
   let content = readFile(filepath);
-  if length(content) == 0 then {annotations: [], mayBeIncomplete: false}
-  else if not pdfannHasCompressedObjects(content) then {annotations: pdfannScanAndMap(content), mayBeIncomplete: false}
+  if length(content) == 0 then {annotations: [], mayBeIncomplete: false, incompleteReason: ""}
+  else if not pdfannHasCompressedObjects(content) then {annotations: pdfannScanAndMap(content), mayBeIncomplete: false, incompleteReason: ""}
   else match pdfannPacked(filepath) {
-    Ok(packed) => {annotations: pdfannScanAndMap("${content}\n${packed}"), mayBeIncomplete: false},
-    Err(_) => {annotations: pdfannScanAndMap(content), mayBeIncomplete: true}
+    Ok(packed) => {annotations: pdfannScanAndMap("${content}\n${packed}"), mayBeIncomplete: false, incompleteReason: ""},
+    Err(reason) => {annotations: pdfannScanAndMap(content), mayBeIncomplete: true, incompleteReason: reason}
   }
+}
+
+export func scanAnnotations(filepath: string) -> AnnotationScan ! {FS} {
+  let d = scanAnnotationsDetailed(filepath);
+  {annotations: d.annotations, mayBeIncomplete: d.mayBeIncomplete}
 }
 
 func pdfannPacked(filepath: string) -> Result[string, string] ! {FS} =

@@ -88,7 +88,7 @@ import docparse/services/tex_archive_extract (isTarGz, extractArxivBundle)
 import docparse/services/pdf_backend_external (parsePdfChecked, parsePdfLadder, parsePdfWithFallback, parsePdfPagesViaBackend, fetchPdfWords, pdfTextLayerPartialWarning, pdfPageRanges, PdfTextLayer)
 import docparse/services/pdf_router (pdfAuditsFromTextLayer, pdfAuditsWithWords, pdfRoutePages, pdfPagesForEngine, pdfParsePageSpec, pdfFilterBlockPages)
 import docparse/services/pdf_furniture (pdfFurnitureApply)
-import docparse/services/pdf_annotations (scanAnnotations, annotationsAsBlocks, annotationsAsBlocksAnchored)
+import docparse/services/pdf_annotations (scanAnnotations, scanAnnotationsDetailed, annotationsAsBlocks, annotationsAsBlocksAnchored)
 import docparse/services/pdf_ai_pages (parsePdfPagedResult)
 import docparse/services/direct_ai_parser (
   parsePdfResult, parsePdfMetadata, parsePdfSelectedPagesResult, PageBlocks, parseDocumentImage, parseAudio, parseVideo
@@ -1244,13 +1244,20 @@ func orchPdfFurniture(backend: string, blocks: [Block], pageCount: int) -> [Bloc
 -- Anchoring is by word CENTRE, not overlap: a highlight drawn slightly wide
 -- clips its neighbour, and any-overlap would claim words the reviewer never
 -- marked. Missing word positions degrade to unanchored rather than dropped.
+pure func orchPdfAnnotationWarning(mayBeIncomplete: bool, reason: string) -> [string] =
+  if not mayBeIncomplete then []
+  else if contains(reason, "encrypted") then
+    ["PDF is encrypted (/Encrypt) — annotations inside compressed object streams could not be read"]
+  else if length(reason) > 0 then
+    ["PDF uses compressed object streams that could not be unpacked (${reason})"]
+  else
+    ["PDF uses compressed object streams — annotations inside them are not visible"]
+
 func orchPdfAnnotations(filepath: string, projectRoot: string)
   -> {blocks: [Block], notes: [string], warnings: [string]} ! {FS, Process} = {
-  let scan = scanAnnotations(filepath);
+  let scan = scanAnnotationsDetailed(filepath);
   let anns = scan.annotations;
-  let warns = if scan.mayBeIncomplete
-    then ["PDF uses compressed object streams — annotations inside them are not visible"]
-    else [];
+  let warns = orchPdfAnnotationWarning(scan.mayBeIncomplete, scan.incompleteReason);
   if listLength(anns) == 0
     then {blocks: [], notes: [], warnings: warns}
     else {
@@ -1527,11 +1534,9 @@ export func parseDocumentAI(filepath: string, opts: ParseOptions)
   if format == "pdf" then match parsePdfResult(filepath) {
     Err(e) => Err(e),
     Ok(rawBlocks) => {
-      let scan = scanAnnotations(filepath);
+      let scan = scanAnnotationsDetailed(filepath);
       let annBlocks = annotationsAsBlocks(scan.annotations);
-      let warns = if scan.mayBeIncomplete
-        then ["PDF uses compressed object streams — annotations inside them are not visible"]
-        else [];
+      let warns = orchPdfAnnotationWarning(scan.mayBeIncomplete, scan.incompleteReason);
       let meta = parsePdfMetadata(filepath);
       let blocks = orchPdfFurniture("ai", rawBlocks, meta.pageCount);
       Ok(mkOutcome("pdf", filepath, meta,
