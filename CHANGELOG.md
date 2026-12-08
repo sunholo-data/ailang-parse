@@ -9,6 +9,16 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.67.0](https://github.com/sunholo-data/ailang-parse/compare/v0.66.0...v0.67.0) — 2026-12-08
+
+**Requires AILANG >= 0.61.0** (unchanged). Dogfood & hidden-benchmark polish: root-first LaTeX `\input`/`\include` with commented-out guard, zero-arg preamble `\newcommand`/`\def` macro expansion & TikZ filtering, WHATWG HTML5 Custom Element descent + SVG skip, generic `.zip` manifest & `--deep` inner extraction, optional LibreDWG `dwg2dxf` bridge, and `--image-backend local` (`$0` local `docling-image` OCR).
+
+### Added & Fixed
+- **LaTeX (`tex_input_resolver.ail`, `tex_parser.ail`):** root-first nested `\input`/`\include` resolution with `curDir` fallback and `texIsCommentedOut` guard; zero-arg preamble `\newcommand`/`\renewcommand`/`\def` macro expansion in titles, headings, and prose; `\begin{tikzpicture}` & `\definecolor` geometry filtering.
+- **HTML5 (`html_parser.ail`):** descend into WHATWG Custom Elements (`contains(tag, "-")` such as `<c-wiz>`, `<devsite-content>`, `<uni-article>`) and structural wrappers (`<hgroup>`, `<search>`, `<dialog>`, `<center>`, `<slot>`), skip `<svg>`/`<canvas>`/`<iframe>`, while keeping form controls inline.
+- **Generic `.zip` & `.dwg` (`format_router.ail`, `orchestrator.ail`, `assets/bin/docparse`):** shallow `.zip` archive manifest in `{FS}` (`convert_local.ail`), `--deep` inner deterministic document parsing, and optional LibreDWG `dwg2dxf` conversion on `.dwg`.
+- **Local `$0` image OCR (`--image-backend local`):** deterministic dimensions via `image_size.ail` + local `docling-image` OCR with graceful dimension-only fallback when `docling` is absent.
+
 ## [v0.66.0](https://github.com/sunholo-data/ailang-parse/compare/v0.65.0...v0.66.0) — 2026-12-08
 
 **Requires AILANG >= 0.61.0** (unchanged). Full engineering benchmark format coverage: shared ISO-10303-21 `.ifc`/`.step` parser, FreeCAD `.fcstd` ZIP+XML parser, structured eCFR `.xml` & UFGS `.sec` specification parser, RFC 5545 `.ics` calendar parser, IESNA LM-63 `.ies` photometric parser + OpenFOAM `FoamFile` sniffing, legacy `.xls` BIFF8 adapter + OLE2 `.doc` refusal, and online website pages + WASM Workbench demos.
