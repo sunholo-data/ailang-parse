@@ -1,0 +1,1032 @@
+module docparse/services/dxf_parser
+
+-- Deterministic ASCII AutoCAD DXF parser (pure AILANG, zero AI/Process/Net).
+--
+-- Extracts semantic engineering content from ASCII .dxf drawings into the
+-- standard 11-variant Block ADT:
+--   - Drawing metadata ($ACADVER, $INSUNITS, $MEASUREMENT, $EXTMIN/$EXTMAX)
+--   - Layer table & per-layer geometry counts + bounding boxes
+--   - Block references (INSERT) with attached ATTRIB title-block/equipment tags
+--     and static block text (including superseded watermarks in BLOCKS)
+--   - Cleaned TEXT / MTEXT / LEADER / MULTILEADER notes sorted top-to-bottom,
+--     left-to-right per layer
+--   - DIMENSION measurements with "<>" placeholder substitution
+--
+-- Binary DXF ("AutoCAD Binary DXF") and malformed inputs return Err, never an
+-- empty Ok document.
+
+import std/string (
+  length, substring, trim, split, join, contains, startsWith, endsWith,
+  replace, replaceMany, toUpper, toLower, stringToInt, stringToFloat,
+  foldChars, compare
+)
+import std/list (map, filter, foldl, reverse, concat, length as listLength)
+import std/math (round, floatToInt, absInt, absFloat)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import docparse/types/document (
+  Block, DocMetadata, TableCell, emptyMetadata, simpleCell,
+  mkTable, mkTableFull, mkHeading, mkPara, mkText, mkSection
+)
+
+-- =====================================================================
+-- Public result type
+-- =====================================================================
+
+export type DxfParseResult = {
+  metadata: DocMetadata,
+  blocks: [Block],
+  warnings: [string]
+}
+
+-- =====================================================================
+-- Z3-verified & unit-tested pure helpers
+-- =====================================================================
+
+-- Decode DXF $INSUNITS integer code to human-readable unit name.
+export pure func insunitsName(code: int) -> string
+  tests [
+    (0, "unitless"),
+    (1, "inches"),
+    (2, "feet"),
+    (3, "miles"),
+    (4, "millimeters"),
+    (5, "centimeters"),
+    (6, "meters"),
+    (7, "kilometers"),
+    (99, "unknown")
+  ]
+{
+  if code == 0 then "unitless"
+  else if code == 1 then "inches"
+  else if code == 2 then "feet"
+  else if code == 3 then "miles"
+  else if code == 4 then "millimeters"
+  else if code == 5 then "centimeters"
+  else if code == 6 then "meters"
+  else if code == 7 then "kilometers"
+  else if code == 8 then "microinches"
+  else if code == 9 then "mils"
+  else if code == 10 then "yards"
+  else if code == 11 then "angstroms"
+  else if code == 12 then "nanometers"
+  else if code == 13 then "microns"
+  else if code == 14 then "decimeters"
+  else if code == 15 then "decameters"
+  else if code == 16 then "hectometers"
+  else if code == 17 then "gigameters"
+  else if code == 18 then "astronomical units"
+  else if code == 19 then "light years"
+  else if code == 20 then "parsecs"
+  else "unknown"
+}
+
+-- Decode AutoCAD $ACADVER code (e.g. AC1027 -> AutoCAD 2013).
+export pure func acadVerName(code: string) -> string
+  tests [
+    ("AC1015", "AutoCAD 2000 (AC1015)"),
+    ("AC1018", "AutoCAD 2004 (AC1018)"),
+    ("AC1021", "AutoCAD 2007 (AC1021)"),
+    ("AC1024", "AutoCAD 2010 (AC1024)"),
+    ("AC1027", "AutoCAD 2013 (AC1027)"),
+    ("AC1032", "AutoCAD 2018+ (AC1032)"),
+    ("", "unknown")
+  ]
+{
+  if code == "AC1009" then "AutoCAD R12 (AC1009)"
+  else if code == "AC1012" then "AutoCAD R13 (AC1012)"
+  else if code == "AC1014" then "AutoCAD R14 (AC1014)"
+  else if code == "AC1015" then "AutoCAD 2000 (AC1015)"
+  else if code == "AC1018" then "AutoCAD 2004 (AC1018)"
+  else if code == "AC1021" then "AutoCAD 2007 (AC1021)"
+  else if code == "AC1024" then "AutoCAD 2010 (AC1024)"
+  else if code == "AC1027" then "AutoCAD 2013 (AC1027)"
+  else if code == "AC1032" then "AutoCAD 2018+ (AC1032)"
+  else if length(code) == 0 then "unknown"
+  else code
+}
+
+-- A DXF layer is visible iff its color code is non-negative (negative = OFF)
+-- and bit 0 of its flags is 0 (bit 0 = frozen).
+export pure func dxfLayerVisible(colorCode: int, flags: int) -> bool
+  requires { flags >= 0 }
+  ensures { result == (colorCode >= 0 && (flags % 2) == 0) }
+  tests [
+    ((7, 0), true),
+    ((-7, 0), false),
+    ((7, 1), false),
+    ((7, 4), true),
+    ((7, 5), false),
+    ((0, 0), true)
+  ]
+{
+  colorCode >= 0 && (flags % 2) == 0
+}
+
+-- Render DXF DIMENSION text: empty or "<>" uses measured value; strings
+-- containing "<>" substitute the measured value in place; other explicit
+-- overrides are preserved verbatim.
+export pure func formatDimensionText(explicit: string, measured: string) -> string
+  ensures { length(result) >= length(measured) || length(explicit) > 0 }
+  tests [
+    (("", "24.0"), "24.0"),
+    (("<>", "24.0"), "24.0"),
+    (("<> TYP.", "12.5"), "12.5 TYP."),
+    (("<> VIF", "24.0"), "24.0 VIF"),
+    (("VERIFY IN FIELD", "24.0"), "VERIFY IN FIELD")
+  ]
+{
+  if length(explicit) == 0 || explicit == "<>" then measured
+  else if contains(explicit, "<>") then replace(explicit, "<>", measured)
+  else explicit
+}
+
+-- =====================================================================
+-- DXF text / MTEXT escape cleaner
+-- =====================================================================
+-- Handles:
+--   \P, \n                 -> newline
+--   %%c/%%C -> Ø, %%d/%%D -> °, %%p/%%P -> ±, %%u/%%o/%%k -> stripped
+--   \f...; \F...; \H...; \W...; \C...; \A...; \Q...; \T...; \p...; -> stripped
+--   \S<a>^<b>; / \S<a>#<b>; / \S<a>/<b>; -> <a>/<b>
+--   \L \l \O \o \K \k      -> stripped
+--   \~                     -> " "
+--   \\ \{ \}               -> literal \, {, }
+--   unescaped { and }      -> stripped
+
+type CleanState = {
+  -- mode: 0 = normal, 1 = after backslash, 2 = skip until ';', 3 = in \S...;
+  mode: int,
+  out: [string],
+  stackBuf: [string]
+}
+
+pure func cleanDxfChar(st: CleanState, c: string) -> CleanState =
+  if st.mode == 2 then
+    if c == ";" then { st | mode: 0 } else st
+  else if st.mode == 3 then
+    if c == ";" then {
+      let rawStack = join("", reverse(st.stackBuf));
+      let normalized = replaceMany(rawStack, [("^", "/"), ("#", "/")]);
+      { mode: 0, out: normalized :: st.out, stackBuf: [] }
+    }
+    else { st | stackBuf: c :: st.stackBuf }
+  else if st.mode == 1 then
+    if c == "P" || c == "n" then { st | mode: 0, out: "\n" :: st.out }
+    else if c == "~" then { st | mode: 0, out: " " :: st.out }
+    else if c == "\\" || c == "{" || c == "}" then { st | mode: 0, out: c :: st.out }
+    else if c == "L" || c == "l" || c == "O" || c == "o" || c == "K" || c == "k" then { st | mode: 0 }
+    else if c == "S" then { mode: 3, out: st.out, stackBuf: [] }
+    else if c == "f" || c == "F" || c == "H" || c == "W" || c == "C" ||
+            c == "A" || c == "Q" || c == "T" || c == "p" then { st | mode: 2 }
+    else { st | mode: 0, out: c :: st.out }
+  else
+    if c == "\\" then { st | mode: 1 }
+    else if c == "{" || c == "}" then st
+    else { st | out: c :: st.out }
+
+export pure func cleanDxfText(raw: string) -> string
+  tests [
+    ("PLAIN NOTE", "PLAIN NOTE"),
+    ("LINE 1\\PLINE 2", "LINE 1\nLINE 2"),
+    ("%%c250 DUCT AT 45%%d %%p2mm", "Ø250 DUCT AT 45° ±2mm"),
+    ("{\\fArial|b1;TITLE BLOCK\\P\\H1.5x;REV C}", "TITLE BLOCK\nREV C"),
+    ("SLOPE \\S1#2; IN/FT", "SLOPE 1/2 IN/FT"),
+    ("%%uUNDERLINED%%u", "UNDERLINED")
+  ]
+{
+  let st = foldChars(cleanDxfChar, {mode: 0, out: [], stackBuf: []}, raw);
+  let unescaped = join("", reverse(st.out));
+  let replaced = replaceMany(unescaped, [
+    ("%%c", "Ø"), ("%%C", "Ø"),
+    ("%%d", "°"), ("%%D", "°"),
+    ("%%p", "±"), ("%%P", "±"),
+    ("%%u", ""), ("%%U", ""),
+    ("%%o", ""), ("%%O", ""),
+    ("%%k", ""), ("%%K", "")
+  ]);
+  trim(replaced)
+}
+
+-- =====================================================================
+-- Header & binary guard
+-- =====================================================================
+
+pure func stripCr(s: string) -> string =
+  if endsWith(s, "\r") then substring(s, 0, length(s) - 1) else s
+
+-- Scan the first N lines for a (0, "SECTION") pair, tolerating leading 999
+-- comment pairs or blank lines before the first code.
+pure func dxfHasSectionMarker(lines: [string], remaining: int) -> bool =
+  if remaining <= 0 then false
+  else match lines {
+    [] => false,
+    _ :: [] => false,
+    cLine :: vLine :: rest => {
+      let c = trim(stripCr(cLine));
+      let v = trim(stripCr(vLine));
+      if c == "0" && v == "SECTION" then true
+      else if c == "999" then dxfHasSectionMarker(rest, remaining - 1)
+      else if length(c) == 0 then dxfHasSectionMarker(vLine :: rest, remaining - 1)
+      else false
+    }
+  }
+
+export pure func dxfCheckHeader(content: string) -> Result[string, string] {
+  if length(trim(content)) == 0 then Err("empty DXF file")
+  else if startsWith(content, "AutoCAD Binary DXF") then
+    Err("binary DXF is not supported; re-export as ASCII DXF")
+  else {
+    let ls = split(content, "\n");
+    if dxfHasSectionMarker(ls, 64) then Ok("ascii-dxf")
+    else Err("malformed DXF: no SECTION marker found")
+  }
+}
+
+-- =====================================================================
+-- Internal data structures for streaming single-pass fold
+-- =====================================================================
+
+type DxfLayer = {
+  name: string,
+  color: int,
+  linetype: string,
+  flags: int
+}
+
+type DxfAttr = {
+  tag: string,
+  value: string
+}
+
+type DxfInsert = {
+  blockName: string,
+  layer: string,
+  x: float,
+  y: float,
+  hasPos: bool,
+  attrs: [DxfAttr]
+}
+
+type DxfNote = {
+  layer: string,
+  text: string,
+  x: float,
+  y: float
+}
+
+type DxfDim = {
+  layer: string,
+  explicitText: string,
+  measurement: string,
+  x: float,
+  y: float,
+  hasPos: bool
+}
+
+type DxfBlockText = {
+  blockName: string,
+  layer: string,
+  text: string
+}
+
+type DxfLayerStat = {
+  layer: string,
+  textCount: int,
+  insertCount: int,
+  dimCount: int,
+  geomCount: int,
+  hasBbox: bool,
+  minX: float,
+  minY: float,
+  maxX: float,
+  maxY: float
+}
+
+type DxfCurEnt = {
+  kind: string,
+  layer: string,
+  text: string,
+  textChunks: [string],
+  tag: string,
+  blockName: string,
+  hasAttrs: bool,
+  measurement: string,
+  x: float,
+  y: float,
+  hasX: bool,
+  hasY: bool,
+  x2: float,
+  y2: float,
+  hasX2: bool,
+  hasY2: bool
+}
+
+type DxfState = {
+  expectVal: bool,
+  curCode: int,
+  eof: bool,
+  section: string,
+  awaitSectionName: bool,
+  -- HEADER
+  headerVar: string,
+  acadVer: string,
+  insunits: int,
+  measurement: int,
+  hasExtMin: bool,
+  extMinX: float,
+  extMinY: float,
+  hasExtMax: bool,
+  extMaxX: float,
+  extMaxY: float,
+  -- TABLES / LAYER
+  inTable: bool,
+  tableType: string,
+  inLayerRec: bool,
+  curLayer: DxfLayer,
+  layers: [DxfLayer],
+  -- BLOCKS
+  inBlock: bool,
+  skipBlock: bool,
+  curBlockName: string,
+  blockEnt: DxfCurEnt,
+  blockTexts: [DxfBlockText],
+  -- ENTITIES
+  ent: DxfCurEnt,
+  pendingInsert: Option[DxfInsert],
+  inserts: [DxfInsert],
+  notes: [DxfNote],
+  dims: [DxfDim],
+  layerStats: [DxfLayerStat],
+  totalEntities: int
+}
+
+pure func emptyCurEnt() -> DxfCurEnt = {
+  kind: "", layer: "0", text: "", textChunks: [], tag: "", blockName: "",
+  hasAttrs: false, measurement: "",
+  x: 0.0, y: 0.0, hasX: false, hasY: false,
+  x2: 0.0, y2: 0.0, hasX2: false, hasY2: false
+}
+
+pure func emptyLayer() -> DxfLayer = {
+  name: "", color: 7, linetype: "CONTINUOUS", flags: 0
+}
+
+pure func emptyDxfState() -> DxfState = {
+  expectVal: false, curCode: 0, eof: false,
+  section: "NONE", awaitSectionName: false,
+  headerVar: "", acadVer: "", insunits: 0 - 1, measurement: 0 - 1,
+  hasExtMin: false, extMinX: 0.0, extMinY: 0.0,
+  hasExtMax: false, extMaxX: 0.0, extMaxY: 0.0,
+  inTable: false, tableType: "", inLayerRec: false,
+  curLayer: emptyLayer(), layers: [],
+  inBlock: false, skipBlock: false, curBlockName: "",
+  blockEnt: emptyCurEnt(), blockTexts: [],
+  ent: emptyCurEnt(), pendingInsert: None,
+  inserts: [], notes: [], dims: [], layerStats: [], totalEntities: 0
+}
+
+pure func parseIntOr(s: string, fallback: int) -> int =
+  match stringToInt(trim(s)) {
+    Some(n) => n,
+    None => fallback
+  }
+
+pure func parseFloatOr(s: string, fallback: float) -> float =
+  match stringToFloat(trim(s)) {
+    Some(f) => f,
+    None => fallback
+  }
+
+pure func isGeomEntity(kind: string) -> bool =
+  kind == "LINE" || kind == "LWPOLYLINE" || kind == "POLYLINE" ||
+  kind == "CIRCLE" || kind == "ARC" || kind == "ELLIPSE" ||
+  kind == "SPLINE" || kind == "HATCH" || kind == "SOLID" ||
+  kind == "3DFACE" || kind == "POINT" || kind == "RAY" || kind == "XLINE"
+
+-- =====================================================================
+-- Per-layer statistics & bounding box accumulator
+-- =====================================================================
+
+pure func minF(a: float, b: float) -> float = if a < b then a else b
+pure func maxF(a: float, b: float) -> float = if a > b then a else b
+
+pure func updateStatBbox(s: DxfLayerStat, hasPt: bool, x: float, y: float) -> DxfLayerStat =
+  if not hasPt then s
+  else if s.hasBbox then
+    { s | minX: minF(s.minX, x), minY: minF(s.minY, y),
+          maxX: maxF(s.maxX, x), maxY: maxF(s.maxY, y) }
+  else
+    { s | hasBbox: true, minX: x, minY: y, maxX: x, maxY: y }
+
+pure func bumpLayerStat(stats: [DxfLayerStat], layer: string,
+                        dText: int, dIns: int, dDim: int, dGeom: int,
+                        hasPt1: bool, x1: float, y1: float,
+                        hasPt2: bool, x2: float, y2: float) -> [DxfLayerStat] =
+  match stats {
+    [] => {
+      let base = {
+        layer: layer, textCount: dText, insertCount: dIns, dimCount: dDim, geomCount: dGeom,
+        hasBbox: false, minX: 0.0, minY: 0.0, maxX: 0.0, maxY: 0.0
+      };
+      let s1 = updateStatBbox(base, hasPt1, x1, y1);
+      [updateStatBbox(s1, hasPt2, x2, y2)]
+    },
+    s :: rest =>
+      if s.layer == layer then {
+        let updated = {
+          s | textCount: s.textCount + dText,
+              insertCount: s.insertCount + dIns,
+              dimCount: s.dimCount + dDim,
+              geomCount: s.geomCount + dGeom
+        };
+        let s1 = updateStatBbox(updated, hasPt1, x1, y1);
+        updateStatBbox(s1, hasPt2, x2, y2) :: rest
+      }
+      else s :: bumpLayerStat(rest, layer, dText, dIns, dDim, dGeom, hasPt1, x1, y1, hasPt2, x2, y2)
+  }
+
+-- =====================================================================
+-- Flushing completed records
+-- =====================================================================
+
+pure func flushCurLayer(st: DxfState) -> DxfState =
+  if st.inLayerRec && length(st.curLayer.name) > 0 then
+    { st | inLayerRec: false, curLayer: emptyLayer(), layers: st.curLayer :: st.layers }
+  else
+    { st | inLayerRec: false, curLayer: emptyLayer() }
+
+pure func entFullText(e: DxfCurEnt) -> string {
+  let prefix = join("", reverse(e.textChunks));
+  cleanDxfText("${prefix}${e.text}")
+}
+
+pure func flushBlockEnt(st: DxfState) -> DxfState =
+  if not st.inBlock || st.skipBlock then { st | blockEnt: emptyCurEnt() }
+  else {
+    let e = st.blockEnt;
+    if e.kind == "TEXT" || e.kind == "MTEXT" then {
+      let txt = entFullText(e);
+      if length(txt) > 0 then
+        { st | blockEnt: emptyCurEnt(),
+               blockTexts: {blockName: st.curBlockName, layer: e.layer, text: txt} :: st.blockTexts }
+      else { st | blockEnt: emptyCurEnt() }
+    }
+    else if e.kind == "ATTDEF" then {
+      let defVal = cleanDxfText(e.text);
+      if length(e.tag) > 0 && length(defVal) > 0 then
+        { st | blockEnt: emptyCurEnt(),
+               blockTexts: {blockName: st.curBlockName, layer: e.layer, text: "${e.tag}=${defVal}"} :: st.blockTexts }
+      else { st | blockEnt: emptyCurEnt() }
+    }
+    else { st | blockEnt: emptyCurEnt() }
+  }
+
+pure func flushPendingInsert(st: DxfState) -> DxfState =
+  match st.pendingInsert {
+    None => st,
+    Some(ins) => {
+      let finalized = { ins | attrs: reverse(ins.attrs) };
+      { st | pendingInsert: None, inserts: finalized :: st.inserts }
+    }
+  }
+
+pure func flushEntity(st: DxfState) -> DxfState {
+  let e = st.ent;
+  if length(e.kind) == 0 then st
+  else {
+    let hasP1 = e.hasX && e.hasY;
+    let hasP2 = e.hasX2 && e.hasY2;
+    if e.kind == "ATTRIB" then {
+      let val = cleanDxfText(e.text);
+      let attr = { tag: e.tag, value: val };
+      match st.pendingInsert {
+        Some(ins) =>
+          { st | ent: emptyCurEnt(),
+                 pendingInsert: Some({ ins | attrs: attr :: ins.attrs }) },
+        None => { st | ent: emptyCurEnt() }
+      }
+    }
+    else if e.kind == "VERTEX" then {
+      -- Update bounding box on layer without counting vertices as separate entities
+      let stats2 = bumpLayerStat(st.layerStats, e.layer, 0, 0, 0, 0, hasP1, e.x, e.y, false, 0.0, 0.0);
+      { st | ent: emptyCurEnt(), layerStats: stats2 }
+    }
+    else {
+      -- Any non-ATTRIB entity flushes a previously open INSERT sequence
+      let st0 = flushPendingInsert(st);
+      if e.kind == "INSERT" then {
+        let ins = {
+          blockName: e.blockName, layer: e.layer,
+          x: e.x, y: e.y, hasPos: hasP1, attrs: []
+        };
+        let stats2 = bumpLayerStat(st0.layerStats, e.layer, 0, 1, 0, 0, hasP1, e.x, e.y, false, 0.0, 0.0);
+        if e.hasAttrs then
+          { st0 | ent: emptyCurEnt(), pendingInsert: Some(ins),
+                  layerStats: stats2, totalEntities: st0.totalEntities + 1 }
+        else
+          { st0 | ent: emptyCurEnt(), inserts: ins :: st0.inserts,
+                  layerStats: stats2, totalEntities: st0.totalEntities + 1 }
+      }
+      else if e.kind == "TEXT" || e.kind == "MTEXT" || e.kind == "LEADER" || e.kind == "MULTILEADER" then {
+        let txt = entFullText(e);
+        let stats2 = bumpLayerStat(st0.layerStats, e.layer, 1, 0, 0, 0, hasP1, e.x, e.y, false, 0.0, 0.0);
+        let notes2 = if length(txt) > 0
+          then { layer: e.layer, text: txt, x: e.x, y: e.y } :: st0.notes
+          else st0.notes;
+        { st0 | ent: emptyCurEnt(), notes: notes2,
+                layerStats: stats2, totalEntities: st0.totalEntities + 1 }
+      }
+      else if e.kind == "DIMENSION" then {
+        let dim = {
+          layer: e.layer,
+          explicitText: cleanDxfText(e.text),
+          measurement: trim(e.measurement),
+          x: e.x, y: e.y, hasPos: hasP1
+        };
+        let stats2 = bumpLayerStat(st0.layerStats, e.layer, 0, 0, 1, 0, hasP1, e.x, e.y, hasP2, e.x2, e.y2);
+        { st0 | ent: emptyCurEnt(), dims: dim :: st0.dims,
+                layerStats: stats2, totalEntities: st0.totalEntities + 1 }
+      }
+      else if isGeomEntity(e.kind) then {
+        let stats2 = bumpLayerStat(st0.layerStats, e.layer, 0, 0, 0, 1, hasP1, e.x, e.y, hasP2, e.x2, e.y2);
+        { st0 | ent: emptyCurEnt(), layerStats: stats2, totalEntities: st0.totalEntities + 1 }
+      }
+      else
+        { st0 | ent: emptyCurEnt(), totalEntities: st0.totalEntities + 1 }
+    }
+  }
+}
+
+-- =====================================================================
+-- Group-code pair dispatch per section
+-- =====================================================================
+
+pure func applyEntField(e: DxfCurEnt, code: int, val: string) -> DxfCurEnt =
+  if code == 8 then { e | layer: trim(val) }
+  else if code == 1 then { e | text: val }
+  else if code == 3 then { e | textChunks: val :: e.textChunks }
+  else if code == 304 && e.kind == "MULTILEADER" then { e | text: val }
+  else if code == 2 then
+    if e.kind == "INSERT" then { e | blockName: trim(val) }
+    else if e.kind == "ATTRIB" || e.kind == "ATTDEF" then { e | tag: trim(val) }
+    else e
+  else if code == 66 && e.kind == "INSERT" then { e | hasAttrs: parseIntOr(val, 0) == 1 }
+  else if code == 42 && e.kind == "DIMENSION" then { e | measurement: trim(val) }
+  else if code == 10 then { e | x: parseFloatOr(val, 0.0), hasX: true }
+  else if code == 20 then { e | y: parseFloatOr(val, 0.0), hasY: true }
+  else if code == 11 || code == 13 then { e | x2: parseFloatOr(val, 0.0), hasX2: true }
+  else if code == 21 || code == 23 then { e | y2: parseFloatOr(val, 0.0), hasY2: true }
+  else e
+
+pure func stepHeader(st: DxfState, code: int, val: string) -> DxfState =
+  if code == 9 then { st | headerVar: trim(val) }
+  else if st.headerVar == "$ACADVER" && code == 1 then { st | acadVer: trim(val) }
+  else if st.headerVar == "$INSUNITS" && code == 70 then { st | insunits: parseIntOr(val, 0 - 1) }
+  else if st.headerVar == "$MEASUREMENT" && code == 70 then { st | measurement: parseIntOr(val, 0 - 1) }
+  else if st.headerVar == "$EXTMIN" && code == 10 then { st | hasExtMin: true, extMinX: parseFloatOr(val, 0.0) }
+  else if st.headerVar == "$EXTMIN" && code == 20 then { st | hasExtMin: true, extMinY: parseFloatOr(val, 0.0) }
+  else if st.headerVar == "$EXTMAX" && code == 10 then { st | hasExtMax: true, extMaxX: parseFloatOr(val, 0.0) }
+  else if st.headerVar == "$EXTMAX" && code == 20 then { st | hasExtMax: true, extMaxY: parseFloatOr(val, 0.0) }
+  else st
+
+pure func stepTables(st: DxfState, code: int, val: string) -> DxfState {
+  let tv = trim(val);
+  if code == 0 && tv == "TABLE" then
+    { flushCurLayer(st) | inTable: true, tableType: "" }
+  else if code == 0 && tv == "ENDTAB" then
+    { flushCurLayer(st) | inTable: false, tableType: "" }
+  else if st.inTable && length(st.tableType) == 0 && code == 2 then
+    { st | tableType: tv }
+  else if st.inTable && st.tableType == "LAYER" then
+    if code == 0 && tv == "LAYER" then
+      { flushCurLayer(st) | inLayerRec: true, curLayer: emptyLayer() }
+    else if st.inLayerRec then
+      if code == 2 then { st | curLayer: { st.curLayer | name: tv } }
+      else if code == 62 then { st | curLayer: { st.curLayer | color: parseIntOr(tv, 7) } }
+      else if code == 6 then { st | curLayer: { st.curLayer | linetype: tv } }
+      else if code == 70 then { st | curLayer: { st.curLayer | flags: parseIntOr(tv, 0) } }
+      else st
+    else st
+  else st
+}
+
+pure func isAnonBlock(name: string) -> bool =
+  startsWith(name, "*Model_Space") || startsWith(name, "*Paper_Space") ||
+  startsWith(name, "*D") || startsWith(name, "*U") ||
+  startsWith(name, "*MODEL_SPACE") || startsWith(name, "*PAPER_SPACE")
+
+pure func stepBlocks(st: DxfState, code: int, val: string) -> DxfState {
+  let tv = trim(val);
+  if code == 0 && tv == "BLOCK" then
+    { flushBlockEnt(st) | inBlock: true, skipBlock: false, curBlockName: "" }
+  else if code == 0 && tv == "ENDBLK" then
+    { flushBlockEnt(st) | inBlock: false, skipBlock: false, curBlockName: "" }
+  else if not st.inBlock then st
+  else if length(st.curBlockName) == 0 && code == 2 then
+    { st | curBlockName: tv, skipBlock: isAnonBlock(tv) }
+  else if st.skipBlock then st
+  else if code == 0 then {
+    let st1 = flushBlockEnt(st);
+    { st1 | blockEnt: { emptyCurEnt() | kind: tv } }
+  }
+  else if length(st.blockEnt.kind) > 0 then
+    { st | blockEnt: applyEntField(st.blockEnt, code, val) }
+  else st
+}
+
+pure func stepEntities(st: DxfState, code: int, val: string) -> DxfState {
+  let tv = trim(val);
+  if code == 0 then {
+    let st1 = flushEntity(st);
+    if tv == "SEQEND" then flushPendingInsert(st1)
+    else { st1 | ent: { emptyCurEnt() | kind: tv } }
+  }
+  else if length(st.ent.kind) > 0 then {
+    -- For LWPOLYLINE with multiple (10, 20) vertices, update layer bbox on each vertex
+    let nextEnt = applyEntField(st.ent, code, val);
+    if st.ent.kind == "LWPOLYLINE" && code == 20 && nextEnt.hasX then {
+      let stats2 = bumpLayerStat(st.layerStats, nextEnt.layer, 0, 0, 0, 0, true, nextEnt.x, nextEnt.y, false, 0.0, 0.0);
+      { st | ent: nextEnt, layerStats: stats2 }
+    }
+    else { st | ent: nextEnt }
+  }
+  else st
+}
+
+pure func stepPair(st: DxfState, code: int, val: string) -> DxfState {
+  if st.eof then st
+  else {
+    let tv = trim(val);
+    if code == 0 && tv == "EOF" then {
+      let st1 = flushPendingInsert(flushEntity(flushBlockEnt(flushCurLayer(st))));
+      { st1 | eof: true }
+    }
+    else if code == 0 && tv == "SECTION" then
+      { st | awaitSectionName: true, section: "NONE" }
+    else if st.awaitSectionName && code == 2 then {
+      let sec = if tv == "HEADER" || tv == "TABLES" || tv == "BLOCKS" || tv == "ENTITIES"
+        then tv else "SKIP";
+      { st | awaitSectionName: false, section: sec }
+    }
+    else if code == 0 && tv == "ENDSEC" then {
+      let st1 = flushPendingInsert(flushEntity(flushBlockEnt(flushCurLayer(st))));
+      { st1 | section: "NONE", awaitSectionName: false }
+    }
+    else if st.section == "HEADER" then stepHeader(st, code, val)
+    else if st.section == "TABLES" then stepTables(st, code, val)
+    else if st.section == "BLOCKS" then stepBlocks(st, code, val)
+    else if st.section == "ENTITIES" then stepEntities(st, code, val)
+    else st
+  }
+}
+
+pure func stepLine(st: DxfState, rawLine: string) -> DxfState =
+  if st.eof then st
+  else {
+    let line = stripCr(rawLine);
+    if st.expectVal then
+      stepPair({ st | expectVal: false }, st.curCode, line)
+    else {
+      let trimmed = trim(line);
+      if length(trimmed) == 0 then st
+      else match stringToInt(trimmed) {
+        Some(code) => { st | expectVal: true, curCode: code },
+        None => st
+      }
+    }
+  }
+
+-- =====================================================================
+-- Formatting & sorting helpers
+-- =====================================================================
+
+-- Format a coordinate float to at most 2 decimal places without external deps.
+pure func fmtCoord(v: float) -> string {
+  if absFloat(v) > 1000000000.0 then show(v)
+  else {
+    let scaled = floatToInt(round(v * 100.0));
+    let neg = scaled < 0;
+    let a = absInt(scaled);
+    let whole = a / 100;
+    let frac = a % 100;
+    let sign = if neg && (whole > 0 || frac > 0) then "-" else "";
+    if frac == 0 then "${sign}${show(whole)}"
+    else if frac % 10 == 0 then "${sign}${show(whole)}.${show(frac / 10)}"
+    else if frac < 10 then "${sign}${show(whole)}.0${show(frac)}"
+    else "${sign}${show(whole)}.${show(frac)}"
+  }
+}
+
+pure func fmtPoint(x: float, y: float) -> string =
+  "(${fmtCoord(x)}, ${fmtCoord(y)})"
+
+-- Sort notes top-to-bottom (-Y), then left-to-right (+X) using insertion sort.
+pure func noteBefore(a: DxfNote, b: DxfNote) -> bool =
+  if absFloat(a.y - b.y) > 0.01 then a.y > b.y
+  else a.x <= b.x
+
+pure func insertNoteSorted(n: DxfNote, sorted: [DxfNote]) -> [DxfNote] =
+  match sorted {
+    [] => [n],
+    h :: t => if noteBefore(n, h) then n :: sorted else h :: insertNoteSorted(n, t)
+  }
+
+pure func sortNotes(notes: [DxfNote]) -> [DxfNote] =
+  foldl(\acc n. insertNoteSorted(n, acc), [], notes)
+
+-- Collect distinct strings preserving first-seen order.
+pure func hasStr(xs: [string], target: string) -> bool =
+  match xs {
+    [] => false,
+    h :: t => h == target || hasStr(t, target)
+  }
+
+pure func uniqueStrings(xs: [string]) -> [string] =
+  reverse(foldl(\acc s. if hasStr(acc, s) then acc else s :: acc, [], xs))
+
+-- =====================================================================
+-- Block ADT rendering (0 new Block variants)
+-- =====================================================================
+
+pure func findAttrValue(inserts: [DxfInsert], wantedTags: [string]) -> string =
+  match inserts {
+    [] => "",
+    ins :: rest => {
+      let found = findAttrInList(ins.attrs, wantedTags);
+      if length(found) > 0 then found else findAttrValue(rest, wantedTags)
+    }
+  }
+
+pure func findAttrInList(attrs: [DxfAttr], wantedTags: [string]) -> string =
+  match attrs {
+    [] => "",
+    a :: rest =>
+      if hasStr(wantedTags, toUpper(a.tag)) && length(a.value) > 0 then a.value
+      else findAttrInList(rest, wantedTags)
+  }
+
+pure func buildMetadata(inserts: [DxfInsert]) -> DocMetadata {
+  let title = findAttrValue(inserts, ["TITLE", "DRAWING_TITLE", "SHEET_TITLE", "DWG_TITLE"]);
+  let author = findAttrValue(inserts, ["DRAWN_BY", "AUTHOR", "DESIGNED_BY", "ENGINEER"]);
+  { title: title, author: author, created: "", modified: "", pageCount: 1 }
+}
+
+pure func buildHeaderSection(st: DxfState) -> Block {
+  let units = if st.insunits >= 0 then insunitsName(st.insunits)
+    else if st.measurement == 1 then "metric (unspecified)"
+    else if st.measurement == 0 then "imperial (unspecified)"
+    else "unspecified";
+  let extents = if st.hasExtMin && st.hasExtMax
+    then "${fmtPoint(st.extMinX, st.extMinY)} .. ${fmtPoint(st.extMaxX, st.extMaxY)}"
+    else "unspecified";
+  let headers = [simpleCell("Property"), simpleCell("Value")];
+  let rows = [
+    [simpleCell("Format Version"), simpleCell(acadVerName(st.acadVer))],
+    [simpleCell("Drawing Units"), simpleCell(units)],
+    [simpleCell("Drawing Extents"), simpleCell(extents)],
+    [simpleCell("Layers Defined"), simpleCell(show(listLength(st.layers)))],
+    [simpleCell("Total Entities"), simpleCell(show(st.totalEntities))]
+  ];
+  mkSection("drawing-header", [
+    mkHeading("Drawing Metadata", 2),
+    mkTable(rows, headers)
+  ])
+}
+
+type UnattrCount = {
+  blockName: string,
+  layer: string,
+  count: int
+}
+
+pure func bumpUnattr(xs: [UnattrCount], bname: string, layer: string) -> [UnattrCount] =
+  match xs {
+    [] => [{ blockName: bname, layer: layer, count: 1 }],
+    u :: rest =>
+      if u.blockName == bname && u.layer == layer
+      then { u | count: u.count + 1 } :: rest
+      else u :: bumpUnattr(rest, bname, layer)
+  }
+
+pure func formatAttrs(attrs: [DxfAttr]) -> string =
+  join("; ", map(\a. "${a.tag}=${a.value}", attrs))
+
+pure func buildInsertsSection(inserts: [DxfInsert], blockTexts: [DxfBlockText]) -> [Block] {
+  let visibleInserts = filter(\ins.
+    listLength(ins.attrs) > 0 || (not startsWith(ins.blockName, "*U") && not startsWith(ins.blockName, "*D")),
+    inserts);
+  let attributed = filter(\ins. listLength(ins.attrs) > 0, visibleInserts);
+  let unattributed = filter(\ins. listLength(ins.attrs) == 0, visibleInserts);
+  let unattrCounts = foldl(\acc ins. bumpUnattr(acc, ins.blockName, ins.layer), [], unattributed);
+
+  let attrBlocks = match attributed {
+    [] => [],
+    _ => {
+      let hdrs = [simpleCell("Block"), simpleCell("Layer"), simpleCell("Position (X, Y)"), simpleCell("Attributes")];
+      let rows = map(\ins. [
+        simpleCell(ins.blockName),
+        simpleCell(ins.layer),
+        simpleCell(if ins.hasPos then fmtPoint(ins.x, ins.y) else ""),
+        simpleCell(formatAttrs(ins.attrs))
+      ], attributed);
+      [mkTableFull(rows, hdrs, "Attributed Block References")]
+    }
+  };
+
+  let unattrBlocks = match unattrCounts {
+    [] => [],
+    _ => {
+      let hdrs = [simpleCell("Block"), simpleCell("Layer"), simpleCell("Count")];
+      let rows = map(\u. [
+        simpleCell(u.blockName),
+        simpleCell(u.layer),
+        simpleCell(show(u.count))
+      ], unattrCounts);
+      [mkTableFull(rows, hdrs, "Block Reference Counts")]
+    }
+  };
+
+  let staticBlocks = match blockTexts {
+    [] => [],
+    _ => {
+      let hdrs = [simpleCell("Block Definition"), simpleCell("Layer"), simpleCell("Static Text / Default")];
+      let rows = map(\bt. [
+        simpleCell(bt.blockName),
+        simpleCell(bt.layer),
+        simpleCell(bt.text)
+      ], blockTexts);
+      [mkTableFull(rows, hdrs, "Block Definition Static Text")]
+    }
+  };
+
+  let inner = concat(attrBlocks, concat(unattrBlocks, staticBlocks));
+  match inner {
+    [] => [],
+    _ => [mkSection("drawing-inserts", mkHeading("Block References & Title Block Attributes", 2) :: inner)]
+  }
+}
+
+pure func buildNotesSection(notes: [DxfNote]) -> [Block] =
+  match notes {
+    [] => [],
+    _ => {
+      let layerNames = uniqueStrings(map(\n. n.layer, notes));
+      let perLayerBlocks = foldl(\acc lname. {
+        let layerNotes = sortNotes(filter(\n. n.layer == lname, notes));
+        let heading = mkHeading("Notes — Layer ${lname}", 3);
+        let paras = map(\n. mkPara(n.text), layerNotes);
+        concat(acc, heading :: paras)
+      }, [], layerNames);
+      [mkSection("drawing-annotations", mkHeading("Drawing Notes & Annotations", 2) :: perLayerBlocks)]
+    }
+  }
+
+pure func buildDimensionsSection(dims: [DxfDim]) -> [Block] =
+  match dims {
+    [] => [],
+    _ => {
+      let hdrs = [simpleCell("Layer"), simpleCell("Rendered Measurement"), simpleCell("Raw Value"), simpleCell("Location (X, Y)")];
+      let rows = map(\d. {
+        let rendered = formatDimensionText(d.explicitText, d.measurement);
+        [
+          simpleCell(d.layer),
+          simpleCell(rendered),
+          simpleCell(d.measurement),
+          simpleCell(if d.hasPos then fmtPoint(d.x, d.y) else "")
+        ]
+      }, dims);
+      [mkSection("drawing-dimensions", [
+        mkHeading("Dimensions", 2),
+        mkTable(rows, hdrs)
+      ])]
+    }
+  }
+
+pure func findLayerDef(layers: [DxfLayer], name: string) -> Option[DxfLayer] =
+  match layers {
+    [] => None,
+    l :: rest => if l.name == name then Some(l) else findLayerDef(rest, name)
+  }
+
+pure func findLayerStat(stats: [DxfLayerStat], name: string) -> Option[DxfLayerStat] =
+  match stats {
+    [] => None,
+    s :: rest => if s.layer == name then Some(s) else findLayerStat(rest, name)
+  }
+
+pure func layerStateLabel(l: DxfLayer) -> string {
+  let off = l.color < 0;
+  let safeFlags = if l.flags < 0 then 0 else l.flags;
+  let frozen = (safeFlags % 2) == 1;
+  let locked = ((safeFlags / 4) % 2) == 1;
+  let base = if off && frozen then "Off, Frozen"
+    else if off then "Off"
+    else if frozen then "Frozen"
+    else "On";
+  if locked then "${base}, Locked" else base
+}
+
+pure func buildLayersSection(layers: [DxfLayer], stats: [DxfLayerStat]) -> [Block] {
+  let allNames = uniqueStrings(concat(map(\l. l.name, layers), map(\s. s.layer, stats)));
+  match allNames {
+    [] => [],
+    _ => {
+      let hdrs = [
+        simpleCell("Layer"), simpleCell("State"), simpleCell("Color"), simpleCell("Linetype"),
+        simpleCell("Notes"), simpleCell("Inserts"), simpleCell("Dims"), simpleCell("Geometry"),
+        simpleCell("Bounding Box")
+      ];
+      let rows = map(\lname. {
+        let defOpt = findLayerDef(layers, lname);
+        let stOpt = findLayerStat(stats, lname);
+        let stateStr = match defOpt { Some(l) => layerStateLabel(l), None => "On" };
+        let colorStr = match defOpt { Some(l) => show(absInt(l.color)), None => "" };
+        let ltStr = match defOpt { Some(l) => l.linetype, None => "" };
+        let tCnt = match stOpt { Some(s) => show(s.textCount), None => "0" };
+        let iCnt = match stOpt { Some(s) => show(s.insertCount), None => "0" };
+        let dCnt = match stOpt { Some(s) => show(s.dimCount), None => "0" };
+        let gCnt = match stOpt { Some(s) => show(s.geomCount), None => "0" };
+        let bboxStr = match stOpt {
+          Some(s) => if s.hasBbox then "${fmtPoint(s.minX, s.minY)} .. ${fmtPoint(s.maxX, s.maxY)}" else "",
+          None => ""
+        };
+        [
+          simpleCell(lname), simpleCell(stateStr), simpleCell(colorStr), simpleCell(ltStr),
+          simpleCell(tCnt), simpleCell(iCnt), simpleCell(dCnt), simpleCell(gCnt),
+          simpleCell(bboxStr)
+        ]
+      }, allNames);
+      [mkSection("drawing-layers", [
+        mkHeading("Layer & Geometry Summary", 2),
+        mkTable(rows, hdrs)
+      ])]
+    }
+  }
+}
+
+-- =====================================================================
+-- Main entry point
+-- =====================================================================
+
+export pure func parseDxf(content: string) -> Result[DxfParseResult, string] =
+  match dxfCheckHeader(content) {
+    Err(msg) => Err(msg),
+    Ok(_) => {
+      let ls = split(content, "\n");
+      let st0 = foldl(stepLine, emptyDxfState(), ls);
+      let st = flushPendingInsert(flushEntity(flushBlockEnt(flushCurLayer(st0))));
+      let layers = reverse(st.layers);
+      let inserts = reverse(st.inserts);
+      let notes = reverse(st.notes);
+      let dims = reverse(st.dims);
+      let blockTexts = reverse(st.blockTexts);
+      let stats = reverse(st.layerStats);
+      let meta = buildMetadata(inserts);
+      let blocks = concat([buildHeaderSection(st)],
+        concat(buildInsertsSection(inserts, blockTexts),
+          concat(buildNotesSection(notes),
+            concat(buildDimensionsSection(dims),
+                   buildLayersSection(layers, stats)))));
+      Ok({ metadata: meta, blocks: blocks, warnings: [] })
+    }
+  }
+
+-- =====================================================================
+-- Inline unit tests (run by ./bin/docparse --test)
+-- =====================================================================
+
+pure func testDxfRejectsBinaryAndEmpty() -> bool
+  tests [((), true)]
+{
+  let rEmpty = match parseDxf("") { Err(_) => true, Ok(_) => false };
+  let rBin = match parseDxf("AutoCAD Binary DXF\r\n\u{001A}\u{0000}garbage") {
+    Err(m) => contains(m, "binary DXF"),
+    Ok(_) => false
+  };
+  let rBad = match parseDxf("not a dxf file at all\nhello\n") {
+    Err(m) => contains(m, "SECTION"),
+    Ok(_) => false
+  };
+  rEmpty && rBin && rBad
+}
+
+pure func testDxfMinimalParse() -> bool
+  tests [((), true)]
+{
+  let sample = join("\n", [
+    "0", "SECTION", "2", "HEADER",
+    "9", "$ACADVER", "1", "AC1027",
+    "9", "$INSUNITS", "70", "4",
+    "0", "ENDSEC",
+    "0", "SECTION", "2", "ENTITIES",
+    "0", "TEXT", "8", "A-ANNO", "10", "10.0", "20", "20.0", "1", "%%c100 PIPE",
+    "0", "DIMENSION", "8", "A-DIM", "10", "5.0", "20", "5.0", "1", "<> TYP.", "42", "12.5",
+    "0", "ENDSEC",
+    "0", "EOF"
+  ]);
+  match parseDxf(sample) {
+    Ok(res) => listLength(res.blocks) >= 3 && res.metadata.pageCount == 1,
+    Err(_) => false
+  }
+}

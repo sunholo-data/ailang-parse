@@ -79,6 +79,7 @@ import docparse/services/eml_parser (
 )
 
 import docparse/services/rtf_parser (parseRtf)
+import docparse/services/dxf_parser (parseDxf)
 
 -- Full-ladder only
 import docparse/services/tex_parser (parseLatex, parseLatexMetadata)
@@ -188,6 +189,9 @@ export func parseDocumentPure(filepath: string, opts: ParseOptions)
   else if format == "csv" then Ok(orchCsv(filepath, ext))
   else if format == "email" then Ok(orchNoteDeepUnavailable(orchEmail(filepath, ext, opts), opts))
   else if format == "rtf" then Ok(orchRtf(filepath))
+  else if format == "dxf" then orchDxf(filepath)
+  else if format == "dxf-binary" then Err("binary DXF is not supported; re-export as ASCII DXF")
+  else if format == "dwg" then Err("DWG is a proprietary binary format; convert to ASCII DXF first")
   else if format == "text" then Ok(orchText(filepath))
   else Err(orchPureRefusal(format))
 }
@@ -317,6 +321,7 @@ pure func orchDeterministicFormat(format: string) -> bool
     ("csv", true),
     ("email", true),
     ("rtf", true),
+    ("dxf", true),
     ("text", true),
     ("pdf", false),
     ("unknown", false)
@@ -324,7 +329,7 @@ pure func orchDeterministicFormat(format: string) -> bool
 {
   format == "zip-office" || format == "zip-odf" || format == "epub"
   || format == "html" || format == "markdown" || format == "csv"
-  || format == "email" || format == "rtf" || format == "text"
+  || format == "email" || format == "rtf" || format == "dxf" || format == "text"
 }
 
 -- --- DOCX / PPTX / XLSX ---
@@ -673,6 +678,24 @@ func orchRtf(filepath: string) -> ParseOutcome ! {FS} = {
   let blocks = parseRtf(readFile(filepath));
   mkOutcome("rtf", filepath, emptyMetadata(), blocks,
     ["Parsed RTF: ${show(countBlocks(blocks))} blocks"], [], 0)
+}
+
+func orchDxf(filepath: string) -> Result[ParseOutcome, string] ! {FS} = {
+  -- Check binary DXF / DWG magic via base64 prefix before reading as UTF-8 text,
+  -- so binary CAD files with a .dxf extension never choke on UTF-8 decoding.
+  match readFileBase64(filepath) {
+    Ok(b64) =>
+      if startsWith(b64, "QXV0b0NBRCBCaW5hcnkgRFhG") then
+        Err("binary DXF is not supported; re-export as ASCII DXF")
+      else if startsWith(b64, "QUMxM") then
+        Err("DWG is a proprietary binary format; convert to ASCII DXF first")
+      else match parseDxf(readFile(filepath)) {
+        Ok(res) => Ok(mkOutcome("dxf", filepath, res.metadata, res.blocks,
+          ["Parsed DXF: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
+        Err(msg) => Err("DXF parse failed: ${msg}")
+      },
+    Err(msg) => Err("DXF read failed: ${msg}")
+  }
 }
 
 func orchText(filepath: string) -> ParseOutcome ! {FS} = {
