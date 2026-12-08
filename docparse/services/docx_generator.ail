@@ -6,11 +6,11 @@ import std/map (Map, fromList as mapFromList)
 import std/option (Option, Some, None)
 import docparse/services/docx_layout (docxUsableWidth)
 import std/zip (createArchive, createArchiveWithBytes)
-import std/bytes (fromString, toBase64)
+import std/bytes (fromString, toBase64, fromBase64, toString)
 import std/result (Result, Ok, Err)
 import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, ParsedDocument, InlineRun)
 import docparse/services/xml_helpers (xmlDecl, docxRun, docxParagraph, docxStyledParagraph)
-import docparse/services/docx_template (DocxRefDoc, docxTplNone, docxTplLoad, docxTplMaxAttrInt)
+import docparse/services/docx_template (DocxRefDoc, DocxRefOptions, docxTplNone, docxTplLoad, docxTplMaxAttrInt, docxRefOptionsNone, docxTplIsHdrFtrPart, docxTplTransformPart)
 import docparse/services/docx_runs (docxBlockquote, docxIsCodeStyle, docxCodeBlock, docxHorizontalRule, docxRunsToXml, docxRunsToXmlWithNotes, docxTextRunWithNotes, docxInlineImageSized, docxChangeToXml, docxHyperlinkPara, docxCommentAnchorPara, docxRevisionPara)
 import docparse/services/image_size (imageExtentEmu)
 import docparse/services/image_embed (embedIsBinaryPayload, embedExt)
@@ -60,17 +60,19 @@ import docparse/services/docx_package (DocxOptParts, DocxImage, DocxLink, DocxCo
 -- createArchiveWithBytes. docxImageEntriesFor returns those separately.
 export pure func docxPartsFor(doc: ParsedDocument) -> [{name: string, content: string}] {
   let ref = docxTplNone();
-  let plan = docxPlan(doc, ref);
+  let plan = docxPlan(doc, ref, docxRefOptionsNone());
   docxTextParts(doc, plan.documentXml, plan.parts, ref)
 }
 
 -- The binary half, base64-encoded, for callers assembling the archive
 -- themselves. Empty when the document has no images.
 export pure func docxImageEntriesFor(doc: ParsedDocument) -> [{name: string, data: string}] =
-  docxImageEntries(docxPlan(doc, docxTplNone()).parts.images, docxMediaPrefix(docxTplNone()))
+  docxImageEntries(docxPlan(doc, docxTplNone(), docxRefOptionsNone()).parts.images, docxMediaPrefix(docxTplNone()))
 
--- Shared setup for both the file and parts paths.
-pure func docxPlan(doc: ParsedDocument, ref: DocxRefDoc) -> {documentXml: string, parts: DocxOptParts} {
+-- Shared setup for both the file and parts paths. opts carries the
+-- reference-doc furniture options: the heading map rides into the body walk,
+-- the header/footer rewrites happen when the carried entries are written.
+pure func docxPlan(doc: ParsedDocument, ref: DocxRefDoc, opts: DocxRefOptions) -> {documentXml: string, parts: DocxOptParts} {
   -- Headers and footers become real parts, so they leave the body block list.
   let sections = docxSplitSections(doc.blocks);
   let body = sections.body;
@@ -91,7 +93,7 @@ pure func docxPlan(doc: ParsedDocument, ref: DocxRefDoc) -> {documentXml: string
   let idBase = docxFnIdBase(ref);
   -- orderedLists is read off the walk itself, so numbering.xml defines exactly
   -- the instances the list paragraphs were given.
-  let bodyResult = docxBlocksToXml(fnScan.body, {img: 1, link: 1, rev: 1, cmt: 1, olist: 0, numBase: ref.numIdBase, tblStyle: ref.tableStyleId, tableWidth: docxUsableWidth(sectPr), fnIds: docxFnIdMap(fnScan.defs, idBase)});
+  let bodyResult = docxBlocksToXml(fnScan.body, {img: 1, link: 1, rev: 1, cmt: 1, olist: 0, numBase: ref.numIdBase, tblStyle: ref.tableStyleId, tableWidth: docxUsableWidth(sectPr), fnIds: docxFnIdMap(fnScan.defs, idBase), hmap: opts.headingMap});
   let parts = {
     images: docxCollectImages(fnScan.body, 1),
     links: docxCollectLinks(fnScan.body, 1),
@@ -207,11 +209,20 @@ export func generateDocxResult(doc: ParsedDocument, outputPath: string) -> Resul
 export func generateDocxWithReferenceResult(doc: ParsedDocument, outputPath: string,
                                             referencePath: string, section: int,
                                             tableStyle: string) -> Result[string, string] ! {FS} =
+  generateDocxWithOptionsResult(doc, outputPath, referencePath, section, tableStyle, docxRefOptionsNone())
+
+-- The same generation with the furniture options: --header-sub substitutions
+-- and --page-fields rewriting of the template's carried header/footer parts,
+-- --heading-map for the body's heading styles. Without options this is
+-- generateDocxWithReferenceResult to the byte.
+export func generateDocxWithOptionsResult(doc: ParsedDocument, outputPath: string,
+                                          referencePath: string, section: int,
+                                          tableStyle: string, opts: DocxRefOptions) -> Result[string, string] ! {FS} =
   if length(referencePath) == 0
-  then docxWriteArchive(doc, outputPath, docxTplNone())
+  then docxWriteArchive(doc, outputPath, docxTplNone(), opts)
   else match docxTplLoad(referencePath, section, tableStyle) {
     Err(e) => Err(e),
-    Ok(ref) => docxWriteArchive(doc, outputPath, ref)
+    Ok(ref) => docxWriteArchive(doc, outputPath, ref, opts)
   }
 
 export func generateDocx(doc: ParsedDocument, outputPath: string) -> string ! {FS}
@@ -231,25 +242,33 @@ pure func docxResultMessage(r: Result[string, string]) -> string =
     Err(e) => "Error generating DOCX: ${e}"
   }
 
-func docxWriteArchive(doc: ParsedDocument, outputPath: string, ref: DocxRefDoc) -> Result[string, string] ! {FS} {
-  let plan = docxPlan(doc, ref);
+func docxWriteArchive(doc: ParsedDocument, outputPath: string, ref: DocxRefDoc, opts: DocxRefOptions) -> Result[string, string] ! {FS} {
+  -- Header/footer parts come out of the template verbatim; when the options
+  -- ask for furniture changes they are rewritten here, once, so every consumer
+  -- of ref.entries below sees the same text. Anything but a header/footer part
+  -- (and any option but the header/footer ones) passes through untouched —
+  -- a heading map changes the body, not the template.
+  let rewritten = if ref.active && (opts.pageFields || listLength(opts.headerSubs) > 0)
+    then {ref | entries: docxTransformCarried(ref.entries, opts)}
+    else ref;
+  let plan = docxPlan(doc, rewritten, opts);
   let parts = plan.parts;
   let images = parts.images;
 
-  let textParts = docxTextParts(doc, plan.documentXml, parts, ref);
+  let textParts = docxTextParts(doc, plan.documentXml, parts, rewritten);
   let hasImages = listLength(images) > 0;
 
-  if ref.active then {
+  if rewritten.active then {
     -- Carried template parts arrive already base64-encoded, so the whole
     -- archive goes through createArchiveWithBytes whether or not the content
     -- itself has images.
     let allEntries = docxAppendByteEntries(
       docxPartsToByteEntries(textParts),
-      docxAppendByteEntries(ref.entries, docxImageEntries(images, docxMediaPrefix(ref)))
+      docxAppendByteEntries(rewritten.entries, docxImageEntries(images, docxMediaPrefix(rewritten)))
     );
     match createArchiveWithBytes(outputPath, allEntries) {
       Ok(_) => {
-        let count = listLength(ref.entries);
+        let count = listLength(rewritten.entries);
         if count == 0
         then Ok("Generated DOCX: ${outputPath} (reference doc applied, 0 template parts carried (template declares no theme, headers or fonts))")
         else Ok("Generated DOCX: ${outputPath} (reference doc applied, ${intToStr(count)} template parts carried)")
@@ -274,6 +293,22 @@ func docxWriteArchive(doc: ParsedDocument, outputPath: string, ref: DocxRefDoc) 
     }
   }
 }
+
+-- Rewrite the carried header/footer parts per the options. The parts are
+-- text XML in base64 clothing; decode, rewrite, re-encode — a part that does
+-- not decode (never expected: we encoded it) passes through rather than
+-- failing a document over its furniture.
+pure func docxTransformCarried(entries: [{name: string, data: string}], opts: DocxRefOptions) -> [{name: string, data: string}] =
+  match entries {
+    [] => [],
+    e :: rest =>
+      if not docxTplIsHdrFtrPart(e.name)
+      then e :: docxTransformCarried(rest, opts)
+      else match fromBase64(e.data) {
+        Some(b) => {name: e.name, data: toBase64(fromString(docxTplTransformPart(toString(b), opts)))} :: docxTransformCarried(rest, opts),
+        None => e :: docxTransformCarried(rest, opts)
+      }
+  }
 
 -- The full text-part list for a document. Single source of truth: both the
 -- image and no-image archive paths derive their entries from this, so a part
@@ -428,7 +463,9 @@ pure func docxBlockToXml(block: Block) -> string =
 -- numBase + 2 + k, its own restarting instance (docxNumberingDefs).
 -- fnIds maps markdown footnote labels to their footnote part ids, so a
 -- paragraph's "[^1]" becomes a real w:footnoteReference.
-type DocxIdx = { img: int, link: int, rev: int, cmt: int, olist: int, numBase: int, tblStyle: string, tableWidth: int, fnIds: Map[string, int] }
+-- hmap is the --heading-map passenger: markdown level -> Word paragraph style,
+-- empty by default so every heading keeps Heading{level}.
+type DocxIdx = { img: int, link: int, rev: int, cmt: int, olist: int, numBase: int, tblStyle: string, tableWidth: int, fnIds: Map[string, int], hmap: [(int, string)] }
 
 type DocxBlockResult = { xml: string, idx: DocxIdx }
 
@@ -494,7 +531,7 @@ pure func docxBlockToXmlIndexed(block: Block, idx: DocxIdx) -> DocxBlockResult =
     TextBlock(t) => {xml: docxBodyTextToXml(t, idx.fnIds), idx: idx},
 
     HeadingBlock(h) =>
-      {xml: docxBodyHeadingToXml(h, idx.fnIds), idx: idx},
+      {xml: docxBodyHeadingToXml(h, idx.fnIds, idx.hmap), idx: idx},
 
     ListBlock(l) =>
       if l.ordered
@@ -520,10 +557,28 @@ pure func docxBodyTextToXml(t: {text: string, style: string, level: int, runs: [
   then docxParagraph(docxTextRunWithNotes(t.text, fnIds))
   else ""
 
-pure func docxBodyHeadingToXml(h: {text: string, level: int, runs: [InlineRun]}, fnIds: Map[string, int]) -> string =
+-- The Word paragraph style a body heading binds to: the --heading-map entry
+-- for its markdown level when one is given, else Heading{level} as always. The
+-- map is by markdown LEVEL, not first/nth occurrence: "# Title" in a house
+-- style that uses Title means every level-1 heading, which is how the
+-- reference converter behaves and the only reading that survives a document
+-- with two top-level sections.
+pure func docxHeadingStyleFor(level: int, hmap: [(int, string)]) -> string =
+  match docxHeadingMapped(hmap, level) {
+    Some(style) => style,
+    None => "Heading${intToStr(level)}"
+  }
+
+pure func docxHeadingMapped(hmap: [(int, string)], level: int) -> Option[string] =
+  match hmap {
+    [] => None,
+    (l, style) :: rest => if l == level then Some(style) else docxHeadingMapped(rest, level)
+  }
+
+pure func docxBodyHeadingToXml(h: {text: string, level: int, runs: [InlineRun]}, fnIds: Map[string, int], hmap: [(int, string)]) -> string =
   if listLength(h.runs) > 0
-  then docxParagraph("<w:pPr><w:pStyle w:val=\"Heading${intToStr(h.level)}\"/></w:pPr>${docxRunsToXmlWithNotes(h.runs, fnIds)}")
-  else docxStyledParagraph("Heading${intToStr(h.level)}", h.text)
+  then docxParagraph("<w:pPr><w:pStyle w:val=\"${docxHeadingStyleFor(h.level, hmap)}\"/></w:pPr>${docxRunsToXmlWithNotes(h.runs, fnIds)}")
+  else docxStyledParagraph(docxHeadingStyleFor(h.level, hmap), h.text)
 
 
 -- Section label helper (extracted for reuse)

@@ -248,6 +248,30 @@ Two flags refine a multi-section template:
   not the implicit Normal Table. Under a bound style the generator stops
   emitting its own hardcoded borders — the style carries them.
 
+Three flags rework the template's own furniture — the piece a reference doc
+keeps verbatim, and the piece a house letterhead reused across many documents
+usually needs to change:
+
+- `--header-sub "OLD=NEW"` (repeatable) replaces text in the template's header
+  and footer parts: `--header-sub "STATEMENT OF WORK=JANUARY FOCUS"`. A find
+  may span the runs of one paragraph (Word splits phrases across runs
+  freely) but never two paragraphs, and only `<w:t>` text changes —
+  formatting, logos and field codes stay exactly as the template wrote them.
+  Substitutions apply in the order given.
+- `--page-fields` turns a literal "N(M)" / "(M)" page marker in a header or
+  footer run into live PAGE / NUMPAGES fields, so a document that outgrew the
+  template's hardcoded page count stops reporting it. Only a run whose text is
+  exactly the marker is converted; the marker's formatting is kept.
+- `--heading-map` remaps markdown heading levels to Word paragraph styles:
+  `--heading-map shift-up` (1=Title, 2=Heading1, … 6=Heading5) or explicit
+  pairs like `--heading-map "1=Title,2=Heading1"`. Applied to the generated
+  body's headings only; a STYLE can be any Word paragraph style, including
+  custom style ids the template defines.
+
+All three require `--reference-doc` and apply to `.docx` output only. Without
+them (or with none of them set) the carried parts go through byte-for-byte,
+exactly as before.
+
 An unreadable or non-DOCX reference is an error and writes nothing — a silent
 fallback to the built-in styling would produce a plausible file missing exactly
 the letterhead it was asked for. DOCX output only.

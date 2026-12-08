@@ -47,6 +47,36 @@ On v1.0.0-rc.4 and rc.5: `ailang lock` resolves, `./bin/docparse --check` passes
 98 modules, and `./bin/docparse --prove` reports 0 violations (32 skipped, 1
 encoder error, as before).
 
+### Added: rework a reference doc's header/footer text, page markers and heading levels
+
+- `--reference-doc` keeps a template's headers and footers verbatim, which suits
+  a one-off template but not a house letterhead reused across documents. Three
+  new flags (all DOCX output, all requiring `--reference-doc`) close the gap:
+  **`--header-sub "OLD=NEW"`** (repeatable) replaces text in the template's
+  header/footer parts — the find may span the runs of one paragraph (Word splits
+  phrases across runs freely) but never two paragraphs, and only `<w:t>` text
+  changes, so formatting, logos and field codes stay as the template wrote them;
+  **`--page-fields`** turns a literal "N(M)" / "(M)" page marker in a header or
+  footer run into live PAGE / NUMPAGES fields (cached to the marker's own
+  digits, carrying the marker's run formatting), so a document that outgrew the
+  template's hardcoded page count stops reporting it; **`--heading-map`** remaps
+  markdown heading levels to Word paragraph styles — `--heading-map shift-up`
+  (1=Title, 2=Heading1 … 6=Heading5) or explicit pairs like
+  `--heading-map "1=Title,2=Heading1"`, applied to the generated body's headings
+  only, with any non-empty Word paragraph style name accepted (including the
+  template's custom style ids).
+- All three require `--reference-doc` and apply to `.docx` output only (same
+  validation shape as `--table-style`). With none of them set, carried parts go
+  through byte-for-byte exactly as before — verified in the quality gate.
+- Implementation: `docx_template.ail` owns the surgery (per-paragraph `<w:t>`
+  scanning with cross-run matching and entity-aware escaping; a run-level page
+  marker parser that emits `fldSimple` fields with the marker's own formatting
+  and cached digits); `docx_generator.ail` threads the options (`generateDocxWithOptionsResult`
+  is the new options-carrying export; the existing exports are unchanged) and
+  applies the heading map in the body walk. 13 new inline tests on
+  `docx_template.ail`; `scripts/verify_document_quality.ail` gains an
+  end-to-end `furnitureCheck` (template → options → read-back).
+
 ## [v0.64.0](https://github.com/sunholo-data/ailang-parse/compare/v0.63.0...v0.64.0) — 2026-12-05
 
 **Requires AILANG >= 0.61.0** (unchanged). Spreadsheet export people can work in: XLSX and ODS sheets are named from headings, number and date columns are typed, the header row is bold (frozen in XLSX), columns are sized and links are clickable. XLSX dates parse as dates instead of serial numbers. New exported module `docparse/services/sheet_values`.
