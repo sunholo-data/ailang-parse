@@ -9,7 +9,19 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
-## [Unreleased]
+## [v0.65.0](https://github.com/sunholo-data/ailang-parse/compare/v0.64.0...v0.65.0) — 2026-12-08
+
+**Requires AILANG >= 0.61.0** (unchanged). Engineering, CAD (`.dxf`), scientific (`.ply`, `.idf`), mixed-scan PDF OCR (`auto-local`), PDF `/ObjStm` PNG predictors 3/4 + indirect xref `/Length`, and bounded CSV schema summaries (`--max-table-rows N`). New exported modules: `docparse/services/dxf_parser`, `docparse/services/ply_parser`, `docparse/services/idf_parser`.
+
+### Added: Deterministic CAD (`.dxf`), `.ply`, `.idf` & Online Workbench Demos
+- **AutoCAD ASCII `.dxf` parser (`docparse/services/dxf_parser.ail`, pure `{FS}`):** extracts `$ACADVER`/`$INSUNITS`/extents metadata, layer tables + per-layer geometry counts & bounding boxes, `INSERT`+`ATTRIB` title blocks & static `BLOCKS` text, cleaned `TEXT`/`MTEXT` notes in reading order, and `DIMENSION` substitution. Binary `.dxf` and `.dwg` are refused with explicit errors. Z3-verified `dxfLayerVisible` and `formatDimensionText`.
+- **PLY & EnergyPlus IDF parsers (`ply_parser.ail`, `idf_parser.ail`, pure `{FS}`):** fast `end_header`-bounded `.ply` header extraction (Z3-verified `plyHeaderCutIndex`) and EnergyPlus `.idf` building/HVAC inventories (Z3-verified `idfStripCommentLen`).
+- **Bounded CSV schema mode (`--max-table-rows N`):** `parseCsvBounded` with Z3-verified `csvHeadCount`/`csvTailCount` emits a compact column schema/min/max/non-null profile plus head/tail sample rows while keeping default `parseCsv` byte-identical.
+- **Website & WASM Workbench:** added `dxf-parsing.html`, `ply-parsing.html`, `idf-parsing.html`, browser WASM bridges (`browser_dxf`, `browser_ply`, `browser_idf`), and synthetic Workbench demo files.
+
+### Added: Mixed-PDF Page-Selective Local OCR (`auto-local`) & `/ObjStm` Completeness
+- **`--pdf-backend auto-local`:** `poppler` primary + `pdftotext` `<95%` word-loss guard + page-selective `docling-pages` OCR on `textlessPages` only, with graceful fallback when `docling` is not installed. Z3-verified `pdfRouteOnePage`.
+- **PDF `/ObjStm` completeness:** added Z3-verified PNG Average (`3`) and Paeth (`4`) predictors (`pdfpgPaeth`, `pdfpgAvgByte`, `pdfpgPaethByte`), indirect xref `/Length N 0 R` fallback, 64 KB `startxref` search window, and explicit `/Encrypt` diagnostics via `scanAnnotationsDetailed`.
 
 ### Changed: publishing and the container follow AILANG v1.0.0-rc.5
 
