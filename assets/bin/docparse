@@ -17,16 +17,23 @@ done
 SCRIPT_DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
 MAIN_AIL="docparse/main.ail"
 
-# Every `ailang run` of docparse/main.ail must grant main's whole declared
-# effect row. AILANG 1.0 pre-flights the entrypoint (E_CAPS_MISSING, decision
-# D1 of the v1.0.0-rc.1 readiness work) and refuses to start when any declared
-# effect is not granted -- even on a path that never uses it. 0.6x only failed
-# when the missing effect was actually reached, which is why granting
-# IO,FS,Env for a plain .eml parse used to work. Keep this in step with
-# `export func main` in docparse/main.ail and with [bin] caps in ailang.toml.
-# Narrowing it again means giving the deterministic path its own entry with a
-# smaller declared row (see services/convert_local.ail for the pattern).
-MAIN_CAPS="IO,FS,Env,AI,Clock,Net,Process"
+# Capabilities are granted per path, not as main's whole declared row
+# {IO, FS, AI, Env, Clock, Net, Process}: an Office or email parse gets
+# IO,FS,Env and never holds AI or Process. The AI paths add AI,Clock (Clock:
+# retry backoff and the per-page temp dir name); PDF backends add Process.
+#
+# This relies on an explicit `--caps` list being authoritative for a direct
+# `ailang run` (AILANG 3f6437efa, v1.0.0-rc.2+; 0.6x always behaved this way):
+# an ungranted effect fails at its first use instead of being refused up front.
+# Only v1.0.0-rc.1 refuses a partial grant (E_CAPS_MISSING) -- do not use it.
+# `--quiet` is passed explicitly: without it 1.0 prints a stderr "Note:" naming
+# the declared-but-ungranted effects on every run.
+#
+# The installed [bin] shims in ailang.toml still grant the full row: shims are
+# always pre-flighted. Narrowing those needs a narrower entry module
+# (services/convert_local.ail is the pattern). See issue #191.
+BASE_CAPS="IO,FS,Env"
+AI_CAPS="AI,Clock"
 
 # Find the project root by walking up for MAIN_AIL rather than assuming the
 # wrapper sits exactly one level under it. `dirname "$SCRIPT_DIR"` was true for
@@ -361,7 +368,7 @@ do_eval() {
 
   # Phase 1: Parse all files in batch (compile once, run N times)
   echo "  Phase 1: Parsing $total files (batch mode)..."
-  DOCPARSE_OUTPUT_DIR="$eval_tmpdir" ailang run --batch --entry main --caps "$MAIN_CAPS" --max-recursion-depth 50000 docparse/main.ail "${batch_files[@]}" > /dev/null 2>&1 || true
+  DOCPARSE_OUTPUT_DIR="$eval_tmpdir" ailang run --quiet --batch --entry main --caps "$BASE_CAPS" --max-recursion-depth 50000 docparse/main.ail "${batch_files[@]}" > /dev/null 2>&1 || true
   local parsed=0
   for fname in "${batch_names[@]}"; do
     [ -f "$eval_tmpdir/${fname}.json" ] && parsed=$((parsed + 1))
@@ -775,8 +782,8 @@ if [ -n "$GENERATE_TARGET" ]; then
     GENERATE_TARGET="$(pwd)/$GENERATE_TARGET"
   fi
   cd "$PROJECT_DIR"
-  exec env GOOGLE_API_KEY="${GOOGLE_API_KEY:-}" ailang run --entry main \
-    --caps "$MAIN_CAPS" --max-recursion-depth 50000 --ai "$AI_MODEL" \
+  exec env GOOGLE_API_KEY="${GOOGLE_API_KEY:-}" ailang run --quiet --entry main \
+    --caps "$BASE_CAPS,$AI_CAPS" --max-recursion-depth 50000 --ai "$AI_MODEL" \
     "$MAIN_AIL" --generate "$GENERATE_TARGET" --prompt "$PROMPT_TEXT" \
     ${REFERENCE_DOC:+--reference-doc "$REFERENCE_DOC"} \
     ${REFERENCE_SECTION:+--reference-section "$REFERENCE_SECTION"} \
@@ -929,17 +936,21 @@ fi
 
 # --- Build ailang command ---
 
-# main's full declared row on every path (see MAIN_CAPS above). USE_AI and
-# NEEDS_PROCESS still decide what the run DOES -- the --ai model, the process
-# timeout -- but no longer what it is granted: 1.0 refuses a partial grant.
-CAPS="$MAIN_CAPS"
+# Grant only what this run can reach (see BASE_CAPS above).
+CAPS="$BASE_CAPS"
+if $USE_AI; then
+  CAPS="${CAPS},${AI_CAPS}"
+fi
+if $NEEDS_PROCESS; then
+  CAPS="${CAPS},Process"
+fi
 
 USE_BATCH=false
 if [ ${#RESOLVED_FILES[@]} -gt 1 ]; then
   USE_BATCH=true
 fi
 
-CMD=(ailang run)
+CMD=(ailang run --quiet)
 if $USE_BATCH; then
   CMD+=(--batch)
 fi

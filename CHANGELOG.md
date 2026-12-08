@@ -11,6 +11,23 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [Unreleased]
 
+### Changed: `bin/docparse` grants each run only the capabilities it uses (#191)
+
+- An Office, text or email parse runs with `IO,FS,Env` again. PDFs and
+  `.eml --deep` add `Process`; image/audio/video parses, `--describe`,
+  `--summarize` and `--generate` add `AI,Clock`. Since v0.62.0 every run held
+  main's whole declared row, `AI` and `Process` included, because AILANG
+  v1.0.0-rc.1 refused any narrower `--caps`. From rc.2 an explicit `--caps`
+  list is authoritative again (ailang 3f6437efa, sunholo-data/ailang#2507);
+  0.6x always behaved that way. v1.0.0-rc.1 itself is no longer supported.
+- The wrapper passes `--quiet`, so 1.0 does not print a stderr `Note:` naming
+  the declared effects it was not granted.
+- The installed `docparse` / `docparse-pdf` shims still grant the full row:
+  AILANG pre-flights shims, so narrowing them needs a narrower entry module.
+- Verified on AILANG v0.61.1, v0.64.1 and v1.0.0-rc.5+: DOCX, EML,
+  `.eml --deep`, PDF, `--convert`, batch, `--eval` (68/68), an image parse and
+  `--generate`.
+
 ### Changed: publishing and the container follow AILANG v1.0.0-rc.5
 
 - **Publishing installs the registry validator's own AILANG.** The publish job
