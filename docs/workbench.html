@@ -3079,6 +3079,7 @@ body.wb { background: var(--bg); }
   // ── Demo set loader ──────────────────────────────────────────
   var DEMO_SET = [
     'assets/track_changes_move.docx',
+    'assets/sample_consulting_tender.pptx',
     'assets/challenge_merged_cells.xlsx',
     'assets/comments.docx',
     'assets/ailang_architecture.md',
@@ -3125,6 +3126,24 @@ body.wb { background: var(--bg); }
       throw err;
     }
   }
+
+  // Deep-link single sample loader: workbench.html?sample=assets/<file>
+  // Strictly allowlisted to DEMO_SET so arbitrary URLs cannot be fetched.
+  (function autoLoadQuerySample() {
+    var params = new URLSearchParams(window.location.search);
+    var sample = params.get('sample');
+    if (!sample || DEMO_SET.indexOf(sample) === -1) return;
+    fetch(sample).then(function (resp) {
+      if (!resp.ok) return null;
+      return resp.blob();
+    }).then(function (blob) {
+      if (!blob) return;
+      var name = sample.split('/').pop();
+      addFile(new File([blob], name));
+    }).catch(function (e) {
+      console.warn('Query sample failed:', sample, e);
+    });
+  })();
 
   // ── Wiring ───────────────────────────────────────────────────
   // Dropzone
