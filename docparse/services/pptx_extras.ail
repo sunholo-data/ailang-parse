@@ -38,6 +38,19 @@ export pure func pptxHyperlinkMap(relsXml: string) -> [(string, string)] =
     Err(_) => []
   }
 
+-- Extract (rId, resolvedZipPath) pairs for embedded images in a slide's .rels XML
+-- (Type ".../relationships/image" -> "ppt/media/image1.png")
+export pure func pptxImageMap(relsXml: string) -> [(string, string)] =
+  if length(relsXml) == 0 then []
+  else match parseLenient(relsXml) {
+    Ok(root) =>
+      map(\r. (getOrElse(getAttr(r, "Id"), ""),
+               pptxResolveTarget(getOrElse(getAttr(r, "Target"), ""))),
+          filter(\r. endsWith(getOrElse(getAttr(r, "Type"), ""), "/image"),
+                 findAll(root, "Relationship"))),
+    Err(_) => []
+  }
+
 export pure func pptxLookupHref(links: [(string, string)], rid: string) -> string =
   if length(rid) == 0 then ""
   else match links {
@@ -68,7 +81,13 @@ export pure func parsePptxDiagramXml(xml: string) -> [Block] {
   else match parsePreserveXml(xml) {
     Ok(root) => {
       let pts = filter(isSmartArtContentPt, findAll(root, "dgm:pt"));
-      flatMap(extractSmartArtPtBlocks, pts)
+      let blocks = flatMap(extractSmartArtPtBlocks, pts);
+      match blocks {
+        [] => if listLength(pts) > 0
+              then [mkText("[SmartArt diagram: no text nodes]", "placeholder", 0)]
+              else [],
+        _ => blocks
+      }
     },
     Err(_) => []
   }
@@ -147,7 +166,11 @@ export pure func parsePptxChartXml(xml: string) -> [Block] {
         [] => [],
         _ => [buildChartTable(nonEmpty)]
       };
-      concat(titleBlocks, tableBlocks)
+      let out = concat(titleBlocks, tableBlocks);
+      match out {
+        [] => [mkText("[Chart: no cached data in PPTX]", "placeholder", 0)],
+        _ => out
+      }
     },
     Err(_) => []
   }

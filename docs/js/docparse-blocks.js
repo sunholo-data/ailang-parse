@@ -263,7 +263,16 @@
       return '> **[' + (b.author || 'comment') + ']** ' + body;
     }
     if (t === 'image') {
-      return '![' + (b.description || b.alt || 'image') + ']()';
+      var imgSrc = b.title || '';
+      var imgDesc = b.description || b.alt || '';
+      if (imgDesc) {
+        return '![' + imgDesc + '](' + imgSrc + ')';
+      }
+      var imgLabel = 'Embedded image' +
+        (imgSrc ? ': ' + imgSrc : '') +
+        (b.mime && b.mime !== 'image/unknown' ? ' (' + b.mime + ')' : '') +
+        ' — add a Gemini API key in Workbench or run CLI with describe for AI visual description';
+      return '![' + imgLabel + '](' + imgSrc + ')';
     }
     var txt = renderRunsMd(b.runs, b.text || '');
     if (t === 'text' && b.level > 0 && txt.trim()) {

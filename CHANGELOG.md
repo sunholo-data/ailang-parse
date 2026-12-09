@@ -9,10 +9,17 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
-## [Unreleased]
+## [v0.68.1](https://github.com/sunholo-data/ailang-parse/compare/v0.68.0...v0.68.1) — 2026-12-09
+
+**Requires AILANG >= 0.61.0** (unchanged). PPTX embedded image binding, Workbench thumbnails & AI description pass, explicit non-silent placeholders for unparsed objects, and Apache-2.0 license return.
 
 ### Changed: license returned to Apache-2.0
 - AILANG Parse (including all v0.63.0–v0.68.0+ releases, parsers, generators, CLI, and SDKs) is now licensed under the **Apache License, Version 2.0** (`LICENSE`), replacing `FSL-1.1-ALv2`.
+
+### Fixed
+- **Slide-bound PPTX images (`pptx_extras.ail`, `pptx_parser.ail`, `wasm-demo.js`):** resolve `<a:blip r:embed>` / `r:link` via slide `.rels` into `ImageBlock.title` + real `mime` type; hydrate base64 in-place on each slide in the browser Workbench without duplicating slide images in a detached media tail.
+- **Workbench image rendering & AI descriptions (`wasm-demo.js`, `workbench.html`, `docparse-blocks.js`):** wire `describeEmbeddedImages` (recursing into slide sections) into `DocParseEngine.parseFile` when a Gemini API key is configured; render real `<img>` thumbnails in both Blocks and PPTX Preview; replace bare `![image]()` in Markdown with descriptive placeholders (and explicit `.emf`/`.wmf` vector rasterization notices).
+- **No silent drops (`pptx_parser.ail`, `pptx_extras.ail`):** emit explicit `[Embedded object: ...]`, `[Embedded graphic: ...]`, `[Embedded video]` / `[Embedded audio]`, `[Chart: no cached data in PPTX]`, and `[SmartArt diagram: no text nodes]` placeholders whenever a PPTX element cannot be deterministically parsed.
 
 ## [v0.68.0](https://github.com/sunholo-data/ailang-parse/compare/v0.67.0...v0.68.0) — 2026-12-09
 
