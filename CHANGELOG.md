@@ -9,6 +9,11 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [Unreleased]
+
+### Changed: license returned to Apache-2.0
+- AILANG Parse (including all v0.63.0–v0.68.0+ releases, parsers, generators, CLI, and SDKs) is now licensed under the **Apache License, Version 2.0** (`LICENSE`), replacing `FSL-1.1-ALv2`.
+
 ## [v0.68.0](https://github.com/sunholo-data/ailang-parse/compare/v0.67.0...v0.68.0) — 2026-12-09
 
 **Requires AILANG >= 0.61.0** (unchanged). PowerPoint (PPTX) integrity & browser WASM parity release: SmartArt diagram extraction, native DrawingML chart extraction, hidden slide detection, table `rowSpan` & cell formatting, hyperlinks, `<mc:AlternateContent>` / equations / `<a:tab/>`, and full website Workbench parity. New exported module: `docparse/services/pptx_extras`.
