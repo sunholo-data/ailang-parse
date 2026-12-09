@@ -5,10 +5,10 @@ import std/option (Option, Some, None, flatMap as optFlatMap, map as optMap, get
 import std/result (Result, Ok, Err)
 import std/string (contains, length, trim, stringToInt, join, intToStr, endsWith)
 import std/list (map, flatMap, any, filter, concat, length as listLength, take)
-import docparse/types/document (mkHeadingRuns, mkHeading, mkText, mkTextRuns, plainRun, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, DocMetadata, emptyMetadata, mkImage, mkTable, mkAnchoredComment, mkSection, mkNamedSection)
+import docparse/types/document (mkHeadingRuns, mkHeading, mkText, mkTextRuns, plainRun, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, DocMetadata, emptyMetadata, mkImage, mkImageFull, mkTable, mkAnchoredComment, mkSection, mkNamedSection)
 import docparse/services/zip_extract (readCoreProperties, findSlideEntries, readZipEntry, findMediaEntries, readImageEntry, mediaMimeType, readPptxSlideRels, pptxResolveTarget, extractMediaToFiles, imageTempDir, imageExtractErrorText)
 import docparse/services/omml (renderOmml)
-import docparse/services/pptx_extras (pptxChartTargets, pptxDiagramTargets, pptxHyperlinkMap, pptxLookupHref, parsePptxDiagramXml, parsePptxChartXml)
+import docparse/services/pptx_extras (pptxChartTargets, pptxDiagramTargets, pptxHyperlinkMap, pptxImageMap, pptxLookupHref, parsePptxDiagramXml, parsePptxChartXml)
 
 -- PPTX Parser
 -- Parses PowerPoint slides into content Blocks.
@@ -456,39 +456,40 @@ export pure func extractSlideBlocks(root: XmlNode) -> [Block] =
 
 export pure func extractSlideBlocksWithRels(root: XmlNode, relsXml: string) -> [Block] {
   let links = pptxHyperlinkMap(relsXml);
+  let images = pptxImageMap(relsXml);
   getOrElse(
     optFlatMap(\csld.
-      optMap(\spTree. processShapeTree(getChildren(spTree), links),
+      optMap(\spTree. processShapeTree(getChildren(spTree), links, images),
         findFirst(csld, "p:spTree")),
       findFirst(root, "p:cSld")),
     [])
 }
 
 -- Process all children of the shape tree
-pure func processShapeTree(nodes: [XmlNode], links: [(string, string)]) -> [Block] =
-  flatMap(\n. processShapeNode(n, links), nodes)
+pure func processShapeTree(nodes: [XmlNode], links: [(string, string)], images: [(string, string)]) -> [Block] =
+  flatMap(\n. processShapeNode(n, links, images), nodes)
 
 -- Process a single shape tree node (including mc:AlternateContent fallbacks)
-pure func processShapeNode(node: XmlNode, links: [(string, string)]) -> [Block] {
+pure func processShapeNode(node: XmlNode, links: [(string, string)], images: [(string, string)]) -> [Block] {
   let tag = getTag(node);
   if tag == "p:sp" then parseShape(node, links)
   else if tag == "p:graphicFrame" then parseGraphicFrame(node, links)
-  else if tag == "p:pic" then parsePicture(node)
-  else if tag == "p:grpSp" then parseGroupShape(node, links)
-  else if tag == "mc:AlternateContent" then parseAlternateContentShapes(node, links)
+  else if tag == "p:pic" then parsePicture(node, images)
+  else if tag == "p:grpSp" then parseGroupShape(node, links, images)
+  else if tag == "mc:AlternateContent" then parseAlternateContentShapes(node, links, images)
   else []
 }
 
 -- In OOXML, mc:AlternateContent carries a newer <mc:Choice> and an older
 -- <mc:Fallback>. Prefer Choice when it yields content; otherwise fall back.
-pure func parseAlternateContentShapes(ac: XmlNode, links: [(string, string)]) -> [Block] {
+pure func parseAlternateContentShapes(ac: XmlNode, links: [(string, string)], images: [(string, string)]) -> [Block] {
   let choiceBlocks = match findFirst(ac, "mc:Choice") {
-    Some(ch) => processShapeTree(getChildren(ch), links),
+    Some(ch) => processShapeTree(getChildren(ch), links, images),
     None => []
   };
   match choiceBlocks {
     [] => match findFirst(ac, "mc:Fallback") {
-      Some(fb) => processShapeTree(getChildren(fb), links),
+      Some(fb) => processShapeTree(getChildren(fb), links, images),
       None => []
     },
     _ => choiceBlocks
@@ -725,14 +726,53 @@ pure func pptxBaseline(rPr: XmlNode) -> string =
     None => ""
   }
 
--- Parse a graphic frame (contains tables; charts and SmartArt are resolved
--- from slide relationships via pptx_extras)
+-- Parse a graphic frame (contains tables, charts, SmartArt, or OLE objects).
+-- Charts and SmartArt are resolved from slide relationships via pptx_extras;
+-- OLE objects and unrecognized graphics emit explicit placeholders rather than
+-- being silently dropped.
 pure func parseGraphicFrame(gf: XmlNode, links: [(string, string)]) -> [Block] {
   match findFirst(gf, "a:tbl") {
     Some(tbl) => [parsePptxTable(tbl, links)],
-    None => []
+    None =>
+      match findFirst(gf, "c:chart") {
+        Some(_) => [],
+        None => match findFirst(gf, "dgm:relIds") {
+          Some(_) => [],
+          None => match findFirst(gf, "p:oleObj") {
+            Some(ole) => {
+              let label = pptxOleLabel(ole, gf);
+              [mkText("[Embedded object: ${label}]", "placeholder", 0)]
+            },
+            None => {
+              let name = pptxGraphicFrameName(gf);
+              if length(name) > 0
+              then [mkText("[Embedded graphic: ${name}]", "placeholder", 0)]
+              else [mkText("[Embedded graphic]", "placeholder", 0)]
+            }
+          }
+        }
+      }
   }
 }
+
+pure func pptxOleLabel(ole: XmlNode, gf: XmlNode) -> string {
+  let name = getOrElse(getAttr(ole, "name"), "");
+  let progId = getOrElse(getAttr(ole, "progId"), "");
+  if length(name) > 0 && length(progId) > 0 then "${name} (${progId})"
+  else if length(name) > 0 then name
+  else if length(progId) > 0 then progId
+  else {
+    let gfName = pptxGraphicFrameName(gf);
+    if length(gfName) > 0 then gfName else "OLE object"
+  }
+}
+
+pure func pptxGraphicFrameName(gf: XmlNode) -> string =
+  getOrElse(
+    optFlatMap(\nv.
+      optFlatMap(\cNvPr. getAttr(cNvPr, "name"), findFirst(nv, "p:cNvPr")),
+      findFirst(gf, "p:nvGraphicFramePr")),
+    "")
 
 -- Parse a PPTX table (a:tbl -> a:tr -> a:tc)
 pure func parsePptxTable(tbl: XmlNode, links: [(string, string)]) -> Block {
@@ -826,11 +866,34 @@ pure func getPptxHMerge(tc: XmlNode) -> bool =
 pure func getPptxVMerge(tc: XmlNode) -> bool =
   getOrElse(optMap(\val. val == "1" || val == "true", getAttr(tc, "vMerge")), false)
 
--- Parse a picture element
-pure func parsePicture(pic: XmlNode) -> [Block] {
-  let descr = getPictureDescription(pic);
-  [mkImage("", descr, "image/unknown")]
+-- Parse a picture element, resolving its embedded media ZIP path via slide rels
+-- so the image stays attached to its slide (stored in ImageBlock.title).
+pure func parsePicture(pic: XmlNode, images: [(string, string)]) -> [Block] {
+  let rawDescr = getPictureDescription(pic);
+  let descr = if length(trim(rawDescr)) > 0 then rawDescr else getPictureMediaPlaceholder(pic);
+  let mediaPath = getPictureMediaPath(pic, images);
+  let mime = if length(mediaPath) > 0 then mediaMimeType(mediaPath) else "image/unknown";
+  [mkImageFull("", descr, mime, 0, 0, "", mediaPath, "")]
 }
+
+pure func getPictureMediaPath(pic: XmlNode, images: [(string, string)]) -> string =
+  match findFirst(pic, "a:blip") {
+    Some(blip) => {
+      let embedId = getOrElse(getAttr(blip, "r:embed"), "");
+      let rid = if length(embedId) > 0 then embedId else getOrElse(getAttr(blip, "r:link"), "");
+      pptxLookupHref(images, rid)
+    },
+    None => ""
+  }
+
+pure func getPictureMediaPlaceholder(pic: XmlNode) -> string =
+  match findFirst(pic, "a:videoFile") {
+    Some(_) => "[Embedded video]",
+    None => match findFirst(pic, "a:audioFile") {
+      Some(_) => "[Embedded audio]",
+      None => ""
+    }
+  }
 
 pure func getPictureDescription(pic: XmlNode) -> string =
   getOrElse(
@@ -842,9 +905,9 @@ pure func getPictureDescription(pic: XmlNode) -> string =
     "")
 
 -- Parse a group shape (recursively process children)
-pure func parseGroupShape(grpSp: XmlNode, links: [(string, string)]) -> [Block] {
+pure func parseGroupShape(grpSp: XmlNode, links: [(string, string)], images: [(string, string)]) -> [Block] {
   let children = getChildren(grpSp);
-  processShapeTree(children, links)
+  processShapeTree(children, links, images)
 }
 
 -- Extract metadata from core.xml (shared format across Office)

@@ -836,13 +836,26 @@
   }
 
   // ── AI image description for embedded images in Office docs ──
-  async function describeEmbeddedImages(blocks, apiKey) {
-    var imageBlocks = [];
+  var VISION_MIMES = {
+    'image/png': 1, 'image/jpeg': 1, 'image/gif': 1, 'image/webp': 1, 'image/bmp': 1
+  };
+
+  function collectImageBlocks(blocks, out) {
+    if (!Array.isArray(blocks)) return;
     for (var i = 0; i < blocks.length; i++) {
-      if (blocks[i].type === 'image' && blocks[i].data) {
-        imageBlocks.push(i);
+      var b = blocks[i];
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'image' && b.data) {
+        out.push(b);
+      } else if (b.type === 'section' && Array.isArray(b.blocks)) {
+        collectImageBlocks(b.blocks, out);
       }
     }
+  }
+
+  async function describeEmbeddedImages(blocks, apiKey) {
+    var imageBlocks = [];
+    collectImageBlocks(blocks, imageBlocks);
     if (imageBlocks.length === 0) return blocks;
 
     pipelineLog('ai', 'Describing ' + imageBlocks.length + ' embedded image(s) with AI...');
@@ -856,13 +869,18 @@
 
     var described = 0;
     for (var j = 0; j < imageBlocks.length; j++) {
-      var idx = imageBlocks[j];
-      var block = blocks[idx];
+      var block = imageBlocks[j];
+      var mime = block.mime || 'image/png';
+      if (!VISION_MIMES[mime]) {
+        if (!block.description) {
+          block.description = '[Non-raster image (' + mime + ')' + (block.title ? ': ' + block.title : '') + ' — requires CLI/API rasterization for vision analysis]';
+        }
+        continue;
+      }
       try {
-        var mime = block.mime || 'image/png';
         var r = await engine.callAsync('describeImageBase64', block.data, mime);
         if (r.success && r.result && r.result.length > 0) {
-          blocks[idx].description = r.result;
+          block.description = r.result;
           described++;
           pipelineLog('ai', 'Image ' + (j + 1) + ': ' + r.result.substring(0, 80) + (r.result.length > 80 ? '...' : ''));
         }
@@ -887,9 +905,11 @@
     emf: 'image/emf', wmf: 'image/wmf',
   };
 
-  async function extractMediaBlocks(zip, prefix) {
+  async function extractMediaBlocks(zip, prefix, skipMap) {
     var names = Object.keys(zip.files)
-      .filter(function (n) { return n.indexOf(prefix) === 0 && !zip.files[n].dir; })
+      .filter(function (n) {
+        return n.indexOf(prefix) === 0 && !zip.files[n].dir && !(skipMap && skipMap[n]);
+      })
       .sort();
     var out = [];
     for (var i = 0; i < names.length; i++) {
@@ -897,9 +917,37 @@
       var mime = MEDIA_MIME[ext];
       if (!mime) continue;                       // skip non-image media (audio, video)
       var b64 = await zip.file(names[i]).async('base64');
-      out.push({ type: 'image', description: '', mime: mime, data: b64, dataLength: b64.length });
+      var desc = '';
+      if (mime === 'image/emf' || mime === 'image/wmf') {
+        desc = '[Vector image (' + mime + '): ' + names[i] + ' — requires CLI/API rasterization for vision analysis]';
+      }
+      out.push({ type: 'image', title: names[i], description: desc, mime: mime, data: b64, dataLength: b64.length });
     }
     return out;
+  }
+
+  // Hydrate <p:pic> image blocks in-place on their slide using the resolved ZIP
+  // path stored in ImageBlock.title, so images stay attached to their slide.
+  async function hydrateSlideImages(zip, blocks, seenMedia) {
+    if (!Array.isArray(blocks)) return;
+    for (var i = 0; i < blocks.length; i++) {
+      var b = blocks[i];
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'section' && Array.isArray(b.blocks)) {
+        await hydrateSlideImages(zip, b.blocks, seenMedia);
+      } else if (b.type === 'image' && b.title) {
+        var entry = zip.file(b.title);
+        if (entry && !entry.dir) {
+          var b64 = await entry.async('base64');
+          b.data = b64;
+          b.dataLength = b64.length;
+          if (seenMedia) seenMedia[b.title] = true;
+          if ((b.mime === 'image/emf' || b.mime === 'image/wmf') && !b.description) {
+            b.description = '[Vector image (' + b.mime + '): ' + b.title + ' — requires CLI/API rasterization for vision analysis]';
+          }
+        }
+      }
+    }
   }
 
   // ── DOCX parsing ──
@@ -1027,6 +1075,7 @@
     var modernAuthorsEntry = zip.file('ppt/authors.xml');
     var modernAuthorsXml = modernAuthorsEntry ? await modernAuthorsEntry.async('string') : '';
 
+    var seenMedia = {};
     var limit = Math.min(slideEntries.length, MAX_SLIDES);
     for (var i = 0; i < limit; i++) {
       var slideNo = i + 1;
@@ -1051,6 +1100,9 @@
         slideSections = [{ type: 'section', kind: 'slide', blocks: [] }];
       }
 
+      // Hydrate <p:pic> images in-place on their slide using ImageBlock.title
+      await hydrateSlideImages(zip, slideSections, seenMedia);
+
       // SmartArt diagrams and Charts belong inside the slide section, matching CLI.
       var extraBlocks = await parsePptxSlideExtras(zip, relsXml);
       if (extraBlocks.length > 0 && slideSections[0] && Array.isArray(slideSections[0].blocks)) {
@@ -1063,11 +1115,11 @@
       allBlocks = allBlocks.concat(await parsePptxSlideComments(zip, relsXml, xml, slideNo, legacyAuthorsXml, modernAuthorsXml));
     }
 
-    // Embedded images (ppt/media/*), appended as the CLI orchestrator does.
-    var mediaBlocks = await extractMediaBlocks(zip, 'ppt/media/');
+    // Any remaining unreferenced media (e.g. master/layout images), without duplicating slide images
+    var mediaBlocks = await extractMediaBlocks(zip, 'ppt/media/', seenMedia);
     if (mediaBlocks.length > 0) {
       allBlocks = allBlocks.concat(mediaBlocks);
-      pipelineLog('xml', mediaBlocks.length + ' embedded image(s)');
+      pipelineLog('xml', mediaBlocks.length + ' additional media image(s)');
     }
 
     // Presentation metadata (docProps/core.xml)
@@ -1768,6 +1820,7 @@
         if (xml && engine) {
           var r = engine.call('parsePptxSlideWithRels', xml, relsXml);
           var sBlocks = r.success ? safeJsonParse(r.result, []) : [];
+          await hydrateSlideImages(zip, sBlocks, null);
           var extras = await parsePptxSlideExtras(zip, relsXml);
           if (extras.length > 0 && sBlocks[0] && Array.isArray(sBlocks[0].blocks)) {
             sBlocks[0].blocks = sBlocks[0].blocks.concat(extras);
@@ -1800,6 +1853,19 @@
               html += '</' + tag + '>';
             } else if (b.type === 'table') {
               html += buildPreviewTableHtml(b);
+            } else if (b.type === 'image') {
+              var renderable = b.data && /^image\/(png|jpeg|jpg|gif|webp|svg\+xml|bmp)$/i.test(b.mime || '');
+              if (renderable) {
+                html += '<figure style="margin:8px 0;"><img src="data:' + escHtml(b.mime) + ';base64,' + b.data + '" alt="' + escHtml(b.description || b.title || 'Slide image') + '" style="max-width:100%;max-height:240px;border-radius:4px;border:1px solid var(--border);display:block;">';
+                if (b.description || b.title) {
+                  html += '<figcaption style="font-size:11px;opacity:0.75;margin-top:4px;">' + escHtml(b.description || b.title) + '</figcaption>';
+                }
+                html += '</figure>';
+              } else {
+                html += '<div style="margin:6px 0;padding:6px 10px;border:1px dashed var(--border);border-radius:4px;font-size:11px;opacity:0.8;">' +
+                  escHtml(b.description || ('[Embedded image' + (b.title ? ': ' + b.title : '') + (b.mime ? ' (' + b.mime + ')' : '') + ']')) +
+                '</div>';
+              }
             }
           });
         });
@@ -2860,6 +2926,12 @@
         else if (ext === 'odp')  blocks = await parseOdpZip(zip);
         else if (ext === 'ods')  blocks = await parseOdsZip(zip);
         else if (ext === 'epub') blocks = await parseEpubZip(zip);
+
+        // AI post-pass: describe embedded images in-place when user configured a Gemini API key
+        var zipApiKey = localStorage.getItem('gemini-api-key');
+        if (zipApiKey && blocks.length > 0) {
+          blocks = await describeEmbeddedImages(blocks, zipApiKey);
+        }
       }
 
       var ms = Math.round(performance.now() - t0);
