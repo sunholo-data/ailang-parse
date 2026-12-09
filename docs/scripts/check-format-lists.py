@@ -57,6 +57,23 @@ DELIBERATE_OMISSIONS = {
     "webm": "video variant",
     "wmv": "video variant",
     "3gpp": "video variant",
+    # Engineering, CAD, scientific, legacy, and archive formats handled in CLI/WASM
+    # (not advertised on the hosted MCP input_formats list).
+    "dxf": "CAD format; CLI/WASM",
+    "dwg": "CAD format; CLI via optional dwg2dxf",
+    "ply": "3D mesh header format; CLI/WASM",
+    "idf": "EnergyPlus format; CLI/WASM",
+    "ifc": "BIM format; CLI/WASM",
+    "step": "CAD STEP format; CLI/WASM",
+    "stp": "alias of step",
+    "p21": "alias of step/ifc",
+    "fcstd": "FreeCAD format; CLI",
+    "sec": "UFGS specification format; CLI/WASM",
+    "ics": "calendar format; CLI/WASM",
+    "ies": "photometric format; CLI/WASM",
+    "xls": "legacy Excel; CLI via optional xlrd",
+    "doc": "legacy OLE2 Word; explicit refusal",
+    "zip": "archive manifest/deep extraction; CLI",
 }
 
 
