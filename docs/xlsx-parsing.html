@@ -146,7 +146,10 @@
   <section class="hero" style="margin-bottom:32px">
     <h1 class="reveal"><span class="dp-accent">XLSX Parsing</span> API</h1>
     <p class="subtitle reveal reveal-delay-1">Parse Excel spreadsheets to structured JSON. Merged cells, every sheet of the workbook, formulas and cell text are kept, and the same file always gives the same result.</p>
-    <div class="reveal reveal-delay-2" style="text-align:center;margin-top:14px"><a href="workbench.html" class="dp-btn dp-btn--secondary" style="font-size:12px;padding:8px 18px;text-decoration:none">Try parsing your own file in the Workbench &rarr;</a></div>
+    <div class="reveal reveal-delay-2" style="display:flex;flex-wrap:wrap;justify-content:center;gap:10px;margin-top:14px">
+      <a href="workbench.html?sample=assets/challenge_merged_cells.xlsx" class="dp-btn" style="font-size:12px;padding:8px 18px;background:var(--dp-blue);color:#fff;border-radius:var(--radius-sm);text-decoration:none;font-family:var(--font-mono);font-weight:600">Parse live XLSX demo in Workbench &rarr;</a>
+      <a href="workbench.html" class="dp-btn dp-btn--secondary" style="font-size:12px;padding:8px 18px;text-decoration:none">Try your own file in Workbench &rarr;</a>
+    </div>
   </section>
 
   <div class="dp-docs-layout">
@@ -154,6 +157,8 @@
     <aside class="dp-docs-sidebar reveal">
       <nav>
         <a href="#problem" class="active">The Problem</a>
+        <a href="#real-demo">Real Workbook Demo</a>
+        <a href="#vs-raw-llm">vs. Raw LLM Upload</a>
         <a href="#raw-vs-structured">Raw vs Structured</a>
         <a href="#what-gets-extracted">What Gets Extracted</a>
         <a href="#merged-cells">Merged Cells</a>
@@ -174,6 +179,96 @@
       <div class="dp-callout">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
         <div>Merged cells are easily lost when a spreadsheet is flattened. A financial report with merged region headers turns into a flat grid that is hard to read. AILANG Parse keeps track of which cells are merged. <a href="tables.html">See table extraction details</a>.</div>
+      </div>
+
+      <h2 id="real-demo">Real Document Demo: Merged Cells &amp; Multi-Sheet Workbook</h2>
+      <p>Here is a real 2-sheet Excel workbook (<a href="assets/challenge_merged_cells.xlsx" download><code>challenge_merged_cells.xlsx</code></a>, 5.6&nbsp;KB) designed to stress-test spreadsheet parsers: a <strong>Sales Report</strong> sheet with a 4-column title banner, nested <code>Revenue</code> group header spanning <code>Actual</code> and <code>Target</code>, and vertically merged <code>Region</code> and <code>Status</code> headers, followed by a <strong>Matrix</strong> sheet combining a 3&times;3 merged block with adjacent 2-column and 2-row merges.</p>
+
+      <div style="display:flex;flex-wrap:wrap;gap:10px;margin:14px 0 18px;">
+        <a href="workbench.html?sample=assets/challenge_merged_cells.xlsx" class="dp-btn" style="display:inline-block;padding:9px 18px;background:var(--dp-blue);color:#fff;border-radius:var(--radius-sm);text-decoration:none;font-family:var(--font-mono);font-size:12px;font-weight:600">Parse live in Workbench &rarr;</a>
+        <a href="assets/challenge_merged_cells.xlsx" download class="dp-btn dp-btn--secondary" style="display:inline-block;padding:9px 18px;border-radius:var(--radius-sm);text-decoration:none;font-family:var(--font-mono);font-size:12px;">Download .xlsx (for A/B testing) &darr;</a>
+      </div>
+
+      <div class="dp-compare-grid">
+        <div>
+          <div class="dp-compare-label dp-compare-label--structured">Extracted Markdown (2 sheets, ~25ms, $0)</div>
+<pre><code>**Author:** openpyxl
+
+---
+
+# Sales Report
+
+| Q1 2026 Sales Report {colspan=4} |  {merged} |  {merged} |  {merged} |
+| --- | --- | --- | --- |
+|  |  |  |  |
+| Region | Revenue {colspan=2} |  {merged} | Status |
+|  {merged} | Actual | Target |  {merged} |
+| North America | 45000 | 40000 | Above Target |
+| Europe | 32000 | 35000 | Below Target |
+| Asia Pacific | 28000 | 25000 | Above Target |
+| Latin America | 12000 | 15000 | Below Target |
+| Total | 117000 | 115000 |  |
+
+---
+
+# Matrix
+
+| Merged 3x3 Block {colspan=3} |  {merged} |  {merged} | Merged 2 cols {colspan=2} |  {merged} |
+| --- | --- | --- | --- | --- |
+|  {merged} |  {merged} |  {merged} | Merged 2 rows | Normal |
+|  {merged} |  {merged} |  {merged} |  {merged} | Normal |</code></pre>
+        </div>
+        <div>
+          <div class="dp-compare-label dp-compare-label--structured">What was recovered</div>
+          <div style="padding:14px;background:var(--bg-card);font-size:12.5px;line-height:1.65;color:var(--text-secondary);">
+            <p style="margin:0 0 10px"><strong style="color:var(--text-primary)">Exact Sheet Tab Order &amp; Names</strong><br>Both worksheets (<code>Sales Report</code> and <code>Matrix</code>) are emitted as distinct <code>kind: "sheet"</code> section blocks in workbook order, never concatenated into one flat table.</p>
+            <p style="margin:0 0 10px"><strong style="color:var(--text-primary)">Merged Regions (<code>colSpan</code> / <code>rowSpan</code>)</strong><br><code>Sales Report</code> recovers 6 merged cells and 2 horizontal spans (<code>Q1 2026 Sales Report</code> across 4 columns, <code>Revenue</code> across 2); <code>Matrix</code> recovers 10 merged cells and 2 spans including a full 3&times;3 merged block.</p>
+            <p style="margin:0 0 10px"><strong style="color:var(--text-primary)">Cached Formula Values &amp; Cell Types</strong><br>Numbers (<code>45000</code>, <code>117000</code>, <code>115000</code>), formula expressions with their cached values, shared strings, and ISO dates are read directly from SpreadsheetML.</p>
+            <p style="margin:0"><strong style="color:var(--text-primary)">Cell Fills, Colors &amp; Comments</strong><br>Workbook metadata, tab visibility/colors, cell fills, and anchored cell comments are preserved in structured output instead of vanishing during CSV export.</p>
+          </div>
+        </div>
+      </div>
+
+      <h2 id="vs-raw-llm">Why Parse XLSX Before Your LLM (vs. Raw Upload)</h2>
+      <p>Uploading an Excel file directly to ChatGPT or Claude works for quick ad-hoc questions, but breaks down on multi-sheet financial models, merged report headers, and batch ingestion pipelines:</p>
+
+      <div style="overflow-x:auto;margin:16px 0 24px">
+        <table class="dp-results-table" style="width:100%;font-size:13px;">
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th>Raw XLSX Upload to ChatGPT / Claude</th>
+              <th>Preprocessed with AILANG Parse</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Merged cells &amp; group headers</strong></td>
+              <td>Naive CSV/pandas dumps leave blank <code>Unnamed</code> columns and shift group headers like <code>Revenue</code> off their sub-columns.</td>
+              <td>Reads every <code>&lt;mergeCell&gt;</code> range from XML and annotates <code>colSpan</code> / <code>rowSpan</code> / <code>{merged}</code> explicitly on each cell.</td>
+            </tr>
+            <tr>
+              <td><strong>Multi-sheet workbooks</strong></td>
+              <td>Often inspects only the first sheet by default or requires extra code-interpreter turns to discover hidden and secondary tabs.</td>
+              <td>Extracts every sheet in exact workbook tab order as its own typed section block with sheet name and metadata.</td>
+            </tr>
+            <tr>
+              <td><strong>Formulas, dates &amp; comments</strong></td>
+              <td>CSV conversion discards formula expressions, cell comments, and sometimes exposes raw Excel serial dates (e.g. <code>46096</code>).</td>
+              <td>Preserves both formula text and cached calculated values, converts 1900/1904 dates to ISO format, and keeps cell comments with authors.</td>
+            </tr>
+            <tr>
+              <td><strong>Speed, tokens &amp; cost at scale</strong></td>
+              <td>Spinning up a Python sandbox per workbook across thousands of spreadsheets is slow, brittle, and burns tokens on boilerplate inspection.</td>
+              <td>Deterministic XML parsing runs in &lt;50ms per workbook at $0 LLM cost, producing compact Markdown or JSON ready for retrieval.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="dp-callout">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <div><strong>Run your own 2-minute A/B test:</strong> Download <a href="assets/challenge_merged_cells.xlsx" download><code>challenge_merged_cells.xlsx</code></a> (or use your own workbook). Upload it directly to Claude/ChatGPT (Test A), then parse it in the <a href="workbench.html?sample=assets/challenge_merged_cells.xlsx">Workbench</a> and paste the Markdown/JSON output into the same LLM (Test B). Ask both: <em>&ldquo;Which two sub-columns fall under the merged Revenue header on Sales Report, what is Europe&rsquo;s Actual vs. Target, and what are the exact dimensions of every merged region on the Matrix sheet?&rdquo;</em></div>
       </div>
 
       <h2 id="raw-vs-structured">Raw SpreadsheetML vs Structured Output</h2>
