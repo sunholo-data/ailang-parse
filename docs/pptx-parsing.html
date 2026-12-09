@@ -121,9 +121,9 @@
   "mainEntity": [
     {"@type": "Question", "name": "How do I parse a PPTX file to JSON?", "acceptedAnswer": {"@type": "Answer", "text": "Send the .pptx file to the AILANG Parse API or use the Python/JS/Go SDK. The parser reads PresentationML directly and returns structured JSON with slide content, speaker notes, tables, and metadata."}},
     {"@type": "Question", "name": "Are speaker notes extracted from PPTX files?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. Each slide's notes come out as a section with kind \"notes\", placed directly after that slide and named after it (\"Slide N\"). The note text has style \"speaker-notes\" and is kept in full. Character formatting inside a note is not kept. Slides come out in the deck's presentation order."}},
-    {"@type": "Question", "name": "How are tables in slides handled?", "acceptedAnswer": {"@type": "Answer", "text": "Tables on slides keep their rows, columns, merged cells (gridSpan/vMerge) and cell text. Each appears as a table block inside its slide's section."}},
+    {"@type": "Question", "name": "How are tables in slides handled?", "acceptedAnswer": {"@type": "Answer", "text": "Tables on slides keep their rows, columns, merged cells (gridSpan, rowSpan, hMerge, vMerge), inline formatting, and cell text. Each appears as a table block inside its slide's section."}},
     {"@type": "Question", "name": "Does PPTX parsing preserve slide order?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. Slides are parsed in presentation order as defined in presentation.xml. Each slide becomes a section block numbered by its position."}},
-    {"@type": "Question", "name": "What about shapes and text boxes in slides?", "acceptedAnswer": {"@type": "Answer", "text": "Text is read from every shape that holds it (titles, subtitles, content placeholders, free text boxes). It is ordered title first, then by position on the slide."}},
+    {"@type": "Question", "name": "What about shapes, SmartArt, and charts in slides?", "acceptedAnswer": {"@type": "Answer", "text": "Text is read from every shape that holds it (titles, subtitles, content placeholders, free text boxes, grouped shapes, and AlternateContent fallbacks), plus SmartArt diagram nodes and native DrawingML chart titles and data tables."}},
     {"@type": "Question", "name": "How fast is PPTX parsing?", "acceptedAnswer": {"@type": "Answer", "text": "Typical presentations parse in under 50ms. Nothing is rendered and LibreOffice is not needed. AILANG Parse scores 98.1% on the OfficeDocBench benchmark."}}
   ]
 }
@@ -169,7 +169,7 @@
       <h2 id="problem">Presentations Are Visual Containers That Defeat Text Extraction</h2>
       <p>A .pptx file is a zip archive of PresentationML, the XML format that records slides, shapes, text, tables and speaker notes. Many parsers turn slides into images or plain text, so you can no longer tell title, body, notes and table apart.</p>
 
-      <p>AILANG Parse reads PresentationML directly. Each slide becomes a section, and its title, body text, tables and speaker notes are separate blocks. Content comes out in reading order: title first, then the rest by position on the slide.</p>
+      <p>AILANG Parse reads PresentationML directly. Each slide becomes a section, and its title, body text, tables, charts, SmartArt, speaker notes and comments are separate structured blocks.</p>
 
       <div class="dp-callout">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
@@ -268,20 +268,20 @@ timeline: Q3 launch"
 
       <div class="dp-feature-grid">
         <div class="dp-feature-card">
-          <h4>Slide Text &amp; Titles</h4>
-          <p>Titles and subtitles become headings. Body text becomes text blocks. Text is ordered title first, then by position on the slide.</p>
+          <h4>Slide Text, Formatting &amp; Links</h4>
+          <p>Titles and subtitles become headings. Body text keeps inline bold, italic, underline, strikethrough, hyperlinks, equations, and bullet indent levels.</p>
         </div>
         <div class="dp-feature-card">
           <h4>Speaker Notes</h4>
           <p>Notes, which PowerPoint stores in <code>notesSlide</code> files, come out as text with <code>style: "speaker-notes"</code>, placed with the slide they belong to. You get what the presenter says, not only what the audience sees.</p>
         </div>
         <div class="dp-feature-card">
-          <h4>Tables within Slides</h4>
-          <p>Tables on slides keep their rows, columns, merged cells and cell text. Each appears as a <code>table</code> block inside its slide's section. <a href="tables.html">Deep dive &rarr;</a></p>
+          <h4>Tables, Charts &amp; SmartArt</h4>
+          <p>Slide tables keep merged cells (<code>colSpan</code>/<code>rowSpan</code>) and cell formatting. Native charts extract their title and data series as structured tables; SmartArt diagrams extract all node text. <a href="tables.html">Deep dive &rarr;</a></p>
         </div>
         <div class="dp-feature-card">
-          <h4>Shape &amp; Text Box Content</h4>
-          <p>Text is read from every shape that holds it: placeholders, free text boxes, callouts. Text inside grouped shapes is placed in reading order.</p>
+          <h4>Shapes, Groups &amp; Fallbacks</h4>
+          <p>Text is read from placeholders, free text boxes, callouts, recursively flattened grouped shapes, and <code>mc:AlternateContent</code> fallbacks.</p>
         </div>
         <div class="dp-feature-card">
           <h4>Slide Ordering</h4>

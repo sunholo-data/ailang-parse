@@ -8,6 +8,7 @@ import std/list (map, flatMap, any, filter, concat, length as listLength, take)
 import docparse/types/document (mkHeadingRuns, mkHeading, mkText, mkTextRuns, plainRun, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, DocMetadata, emptyMetadata, mkImage, mkTable, mkAnchoredComment, mkSection, mkNamedSection)
 import docparse/services/zip_extract (readCoreProperties, findSlideEntries, readZipEntry, findMediaEntries, readImageEntry, mediaMimeType, readPptxSlideRels, pptxResolveTarget, extractMediaToFiles, imageTempDir, imageExtractErrorText)
 import docparse/services/omml (renderOmml)
+import docparse/services/pptx_extras (pptxChartTargets, pptxDiagramTargets, pptxHyperlinkMap, pptxLookupHref, parsePptxDiagramXml, parsePptxChartXml)
 
 -- PPTX Parser
 -- Parses PowerPoint slides into content Blocks.
@@ -97,12 +98,70 @@ func pptxParseSlidesFrom(filepath: string, entries: [string], slideNo: int) -> [
     entry :: rest => {
       let xml = readZipEntry(filepath, entry);
       let relsXml = readPptxSlideRels(filepath, entry);
-      let blocks = parseSlideXml(xml);
+      let diagramBlocks = pptxSlideDiagrams(filepath, relsXml);
+      let chartBlocks = pptxSlideCharts(filepath, relsXml);
+      let extraBlocks = concat(diagramBlocks, chartBlocks);
+      let slideBlock = if length(xml) == 0 then mkSection("slide", extraBlocks)
+        else match parsePptxContentXml(xml) {
+          Ok(root) => pptxSlideSection(root, concat(extractSlideBlocksWithRels(root, relsXml), extraBlocks)),
+          Err(_) => mkSection("slide", extraBlocks)
+        };
       let notes = pptxSlideNotes(filepath, relsXml, slideNo);
       let comments = pptxSlideComments(filepath, relsXml, xml, slideNo);
       let moreBlocks = pptxParseSlidesFrom(filepath, rest, slideNo + 1);
-      mkSection("slide", blocks) :: concat(notes, concat(comments, moreBlocks))
+      slideBlock :: concat(notes, concat(comments, moreBlocks))
     }
+  }
+
+-- Wrap slide blocks in a SectionBlock. Hidden slides (<p:sld show="0"> or
+-- show="false") emit mkNamedSection("slide", "Hidden", blocks); normal slides
+-- (no show attr or show="1") remain mkSection("slide", blocks).
+export pure func pptxSlideSection(root: XmlNode, blocks: [Block]) -> Block =
+  match getAttr(root, "show") {
+    Some(v) =>
+      if v == "0" || v == "false"
+      then mkNamedSection("slide", "Hidden", blocks)
+      else mkSection("slide", blocks),
+    None => mkSection("slide", blocks)
+  }
+
+pure func pptxSlideSectionNameTest(xml: string) -> string
+  tests [
+    ("<p:sld xmlns:p=\"p\"><p:cSld/></p:sld>", ""),
+    ("<p:sld xmlns:p=\"p\" show=\"1\"><p:cSld/></p:sld>", ""),
+    ("<p:sld xmlns:p=\"p\" show=\"0\"><p:cSld/></p:sld>", "Hidden"),
+    ("<p:sld xmlns:p=\"p\" show=\"false\"><p:cSld/></p:sld>", "Hidden")
+  ]
+{
+  match parsePptxContentXml(xml) {
+    Ok(root) => match pptxSlideSection(root, []) {
+      SectionBlock(s) => s.name,
+      _ => "error"
+    },
+    Err(_) => "error"
+  }
+}
+
+func pptxSlideDiagrams(filepath: string, relsXml: string) -> [Block] ! {FS} =
+  pptxReadDiagrams(filepath, pptxDiagramTargets(relsXml))
+
+func pptxReadDiagrams(filepath: string, targets: [string]) -> [Block] ! {FS} =
+  match targets {
+    [] => [],
+    target :: rest =>
+      concat(parsePptxDiagramXml(readZipEntry(filepath, target)),
+             pptxReadDiagrams(filepath, rest))
+  }
+
+func pptxSlideCharts(filepath: string, relsXml: string) -> [Block] ! {FS} =
+  pptxReadCharts(filepath, pptxChartTargets(relsXml))
+
+func pptxReadCharts(filepath: string, targets: [string]) -> [Block] ! {FS} =
+  match targets {
+    [] => [],
+    target :: rest =>
+      concat(parsePptxChartXml(readZipEntry(filepath, target)),
+             pptxReadCharts(filepath, rest))
   }
 
 -- === Slide comments (ECMA-376 §19.3 + modern PowerPoint) =================
@@ -127,7 +186,7 @@ func pptxSlideComments(filepath: string, relsXml: string, slideXml: string,
 }
 
 -- Comment-part targets declared by a slide's relationships
-pure func pptxCommentTargets(relsXml: string) -> [string] =
+export pure func pptxCommentTargets(relsXml: string) -> [string] =
   pptxSlideRelTargets(relsXml, pptxIsCommentRel)
 
 -- Targets (as ZIP paths) of the slide relationships matching `keep`
@@ -284,9 +343,37 @@ func pptxParseCommentPart(filepath: string, xml: string, anchor: string) -> [Blo
   }
 }
 
+-- Pure comment parser shared by CLI and browser (WASM).
+-- Handles both legacy (<p:cm> + ppt/commentAuthors.xml) and modern
+-- (<p188:cm> + ppt/authors.xml) PowerPoint comments.
+export pure func pptxParseCommentsXml(commentXml: string, legacyAuthorsXml: string,
+                                       modernAuthorsXml: string, slideXml: string,
+                                       slideNo: int) -> [Block] {
+  if length(commentXml) == 0 then []
+  else match parseLenient(commentXml) {
+    Ok(root) => {
+      let anchor = pptxSlideAnchor(slideXml, slideNo);
+      let modern = findAll(root, "p188:cm");
+      match modern {
+        [] => {
+          let authors = pptxParseLegacyAuthorsXml(legacyAuthorsXml);
+          map(\n. pptxLegacyComment(n, authors, anchor), findAll(root, "p:cm"))
+        },
+        _ => {
+          let authors = pptxParseModernAuthorsXml(modernAuthorsXml);
+          map(\n. pptxModernComment(n, authors, anchor), modern)
+        }
+      }
+    },
+    Err(_) => []
+  }
+}
+
 -- Legacy: ppt/commentAuthors.xml maps numeric id -> name
-func pptxLegacyAuthors(filepath: string) -> [(string, string)] ! {FS} {
-  let xml = readZipEntry(filepath, "ppt/commentAuthors.xml");
+func pptxLegacyAuthors(filepath: string) -> [(string, string)] ! {FS} =
+  pptxParseLegacyAuthorsXml(readZipEntry(filepath, "ppt/commentAuthors.xml"))
+
+pure func pptxParseLegacyAuthorsXml(xml: string) -> [(string, string)] =
   if length(xml) == 0 then []
   else match parseLenient(xml) {
     Ok(root) => map(\a. (getOrElse(getAttr(a, "id"), ""),
@@ -294,11 +381,12 @@ func pptxLegacyAuthors(filepath: string) -> [(string, string)] ! {FS} {
                     findAll(root, "p:cmAuthor")),
     Err(_) => []
   }
-}
 
 -- Modern: ppt/authors.xml maps GUID -> name
-func pptxModernAuthors(filepath: string) -> [(string, string)] ! {FS} {
-  let xml = readZipEntry(filepath, "ppt/authors.xml");
+func pptxModernAuthors(filepath: string) -> [(string, string)] ! {FS} =
+  pptxParseModernAuthorsXml(readZipEntry(filepath, "ppt/authors.xml"))
+
+pure func pptxParseModernAuthorsXml(xml: string) -> [(string, string)] =
   if length(xml) == 0 then []
   else match parseLenient(xml) {
     Ok(root) => map(\a. (getOrElse(getAttr(a, "id"), ""),
@@ -306,7 +394,6 @@ func pptxModernAuthors(filepath: string) -> [(string, string)] ! {FS} {
                     findAll(root, "p188:author")),
     Err(_) => []
   }
-}
 
 pure func pptxLegacyComment(node: XmlNode, authors: [(string, string)], anchor: string) -> Block {
   let authorId = getOrElse(getAttr(node, "authorId"), "");
@@ -352,45 +439,70 @@ export pure func parsePptxContentXml(xml: string) -> Result[XmlNode, string] {
   }
 }
 
-export pure func parseSlideXml(xml: string) -> [Block] {
+export pure func parseSlideXml(xml: string) -> [Block] =
+  parseSlideXmlWithRels(xml, "")
+
+export pure func parseSlideXmlWithRels(xml: string, relsXml: string) -> [Block] {
   if length(xml) == 0 then []
   else match parsePptxContentXml(xml) {
-    Ok(root) => extractSlideBlocks(root),
+    Ok(root) => extractSlideBlocksWithRels(root, relsXml),
     Err(_) => []
   }
 }
 
 -- Extract blocks from a slide root element
 export pure func extractSlideBlocks(root: XmlNode) -> [Block] =
+  extractSlideBlocksWithRels(root, "")
+
+export pure func extractSlideBlocksWithRels(root: XmlNode, relsXml: string) -> [Block] {
+  let links = pptxHyperlinkMap(relsXml);
   getOrElse(
     optFlatMap(\csld.
-      optMap(\spTree. processShapeTree(getChildren(spTree)),
+      optMap(\spTree. processShapeTree(getChildren(spTree), links),
         findFirst(csld, "p:spTree")),
       findFirst(root, "p:cSld")),
     [])
+}
 
 -- Process all children of the shape tree
-pure func processShapeTree(nodes: [XmlNode]) -> [Block] =
-  flatMap(processShapeNode, nodes)
+pure func processShapeTree(nodes: [XmlNode], links: [(string, string)]) -> [Block] =
+  flatMap(\n. processShapeNode(n, links), nodes)
 
--- Process a single shape tree node
-pure func processShapeNode(node: XmlNode) -> [Block] {
+-- Process a single shape tree node (including mc:AlternateContent fallbacks)
+pure func processShapeNode(node: XmlNode, links: [(string, string)]) -> [Block] {
   let tag = getTag(node);
-  if tag == "p:sp" then parseShape(node)
-  else if tag == "p:graphicFrame" then parseGraphicFrame(node)
+  if tag == "p:sp" then parseShape(node, links)
+  else if tag == "p:graphicFrame" then parseGraphicFrame(node, links)
   else if tag == "p:pic" then parsePicture(node)
-  else if tag == "p:grpSp" then parseGroupShape(node)
+  else if tag == "p:grpSp" then parseGroupShape(node, links)
+  else if tag == "mc:AlternateContent" then parseAlternateContentShapes(node, links)
   else []
+}
+
+-- In OOXML, mc:AlternateContent carries a newer <mc:Choice> and an older
+-- <mc:Fallback>. Prefer Choice when it yields content; otherwise fall back.
+pure func parseAlternateContentShapes(ac: XmlNode, links: [(string, string)]) -> [Block] {
+  let choiceBlocks = match findFirst(ac, "mc:Choice") {
+    Some(ch) => processShapeTree(getChildren(ch), links),
+    None => []
+  };
+  match choiceBlocks {
+    [] => match findFirst(ac, "mc:Fallback") {
+      Some(fb) => processShapeTree(getChildren(fb), links),
+      None => []
+    },
+    _ => choiceBlocks
+  }
 }
 
 -- Parse a shape (p:sp) into blocks
 -- Checks placeholder type to determine heading level
-pure func parseShape(sp: XmlNode) -> [Block] {
+pure func parseShape(sp: XmlNode, links: [(string, string)]) -> [Block] {
   let phType = getPlaceholderType(sp);
   match findFirst(sp, "p:txBody") {
     Some(txBody) => {
       let children = getChildren(txBody);
-      extractShapeParagraphs(children, phType)
+      extractShapeParagraphs(children, phType, links)
     },
     None => []
   }
@@ -409,21 +521,28 @@ pure func getPlaceholderType(sp: XmlNode) -> string {
   }
 }
 
--- Extract paragraphs from a text body
-pure func extractShapeParagraphs(nodes: [XmlNode], phType: string) -> [Block] =
+-- Extract paragraphs from a text body, preserving bullet indent level (<a:pPr lvl>)
+pure func extractShapeParagraphs(nodes: [XmlNode], phType: string, links: [(string, string)]) -> [Block] =
   flatMap(\node.
     if getTag(node) == "a:p" then
       let text = extractDrawingMLText(node) in
       if length(trim(text)) > 0 then
-        let runs = extractDrawingMLParaRuns(node) in
+        let runs = extractDrawingMLParaRunsWithLinks(node, links) in
+        let lvl = getPptxParaLevel(node) in
         [if phType == "title" || phType == "ctrTitle"
           then mkHeadingRuns(text, 1, runs)
           else if phType == "subTitle"
           then mkHeadingRuns(text, 2, runs)
-          else mkTextRuns(text, phType, 0, extractDrawingMLParaRuns(node))]
+          else mkTextRuns(text, phType, lvl, runs)]
       else []
     else [],
     nodes)
+
+pure func getPptxParaLevel(p: XmlNode) -> int =
+  match findFirst(p, "a:pPr") {
+    Some(pPr) => getOrElse(optMap(\v. pptxParseIntOrDefault(v, 0), getAttr(pPr, "lvl")), 0),
+    None => 0
+  }
 
 -- Extract text from a DrawingML paragraph (a:p -> a:r -> a:t)
 pure func extractDrawingMLText(p: XmlNode) -> string {
@@ -446,9 +565,24 @@ pure func drawingMLNodeText(node: XmlNode) -> string {
   let tag = getTag(node);
   if tag == "a:r" || tag == "a:fld" then extractDrawingMLRunText(node)
   else if tag == "a:br" then "\n"
+  else if tag == "a:tab" then "\t"
   else if tag == "m:oMath" then renderOmml(node)
   else if tag == "m:oMathPara" then renderOmml(node)
+  else if tag == "a14:m" then extractDrawingMLRuns(getChildren(node))
+  else if tag == "mc:AlternateContent" then drawingMLAltContentText(node)
   else ""
+}
+
+pure func drawingMLAltContentText(ac: XmlNode) -> string {
+  let choice = match findFirst(ac, "mc:Choice") {
+    Some(ch) => extractDrawingMLRuns(getChildren(ch)),
+    None => ""
+  };
+  if length(trim(choice)) > 0 then choice
+  else match findFirst(ac, "mc:Fallback") {
+    Some(fb) => extractDrawingMLRuns(getChildren(fb)),
+    None => ""
+  }
 }
 
 -- String seam over extractDrawingMLText, so the paragraph walk (field runs
@@ -462,6 +596,8 @@ pure func pptxParaText(xml: string) -> string
     ("<a:p xmlns:a=\"a\"><a:r><a:t>Alpha</a:t></a:r><a:fld><a:t> </a:t></a:fld><a:r><a:t>Beta</a:t></a:r></a:p>", "Alpha Beta"),
     ("<a:p xmlns:a=\"a\"><a:r><a:t>Alpha</a:t></a:r><a:r><a:t/></a:r><a:r><a:t>Beta</a:t></a:r></a:p>", "AlphaBeta"),
     ("<a:p xmlns:a=\"a\"><a:r><a:t>Alpha</a:t></a:r><a:br/><a:r><a:t>Beta</a:t></a:r></a:p>", "Alpha\nBeta"),
+    ("<a:p xmlns:a=\"a\"><a:r><a:t>Col1</a:t></a:r><a:tab/><a:r><a:t>Col2</a:t></a:r></a:p>", "Col1\tCol2"),
+    ("<a:p xmlns:a=\"a\" xmlns:mc=\"mc\" xmlns:a14=\"a14\" xmlns:m=\"m\"><a:r><a:t>Formula: </a:t></a:r><mc:AlternateContent><mc:Choice Requires=\"a14\"><a14:m><m:oMath><m:r><m:t>E</m:t></m:r><m:r><m:t>=</m:t></m:r><m:r><m:t>m</m:t></m:r><m:sSup><m:e><m:r><m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath></a14:m></mc:Choice><mc:Fallback><a:r><a:t>fallback</a:t></a:r></mc:Fallback></mc:AlternateContent></a:p>", "Formula: E=mc^(2)"),
     ("<a:p xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:r><a:t>Slide </a:t></a:r><a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}\" type=\"slidenum\"><a:rPr lang=\"en-US\"/><a:t>7</a:t></a:fld><a:r><a:t> of 20</a:t></a:r></a:p>", "Slide 7 of 20"),
     ("<a:p xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2C}\" type=\"datetime1\"><a:rPr lang=\"en-US\"/><a:t>9/29/2026</a:t></a:fld></a:p>", "9/29/2026"),
     ("<a:p xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2D}\" type=\"slidenum\"><a:rPr lang=\"en-US\"/></a:fld></a:p>", ""),
@@ -497,40 +633,66 @@ pure func pptxSpacedRunsView() -> string
 --
 -- drawingMLNodeRuns mirrors drawingMLNodeText's tag handling exactly so runs and
 -- text describe the same content.
-pure func extractDrawingMLParaRuns(p: XmlNode) -> [InlineRun] {
-  let runs = flatMap(drawingMLNodeRuns, getChildren(p));
+pure func extractDrawingMLParaRuns(p: XmlNode) -> [InlineRun] =
+  extractDrawingMLParaRunsWithLinks(p, [])
+
+pure func extractDrawingMLParaRunsWithLinks(p: XmlNode, links: [(string, string)]) -> [InlineRun] {
+  let runs = flatMap(\n. drawingMLNodeRuns(n, links), getChildren(p));
   if any(pptxRunIsFormatted, runs) then runs else []
 }
 
-pure func drawingMLNodeRuns(node: XmlNode) -> [InlineRun] {
+pure func drawingMLNodeRuns(node: XmlNode, links: [(string, string)]) -> [InlineRun] {
   let tag = getTag(node);
-  if tag == "a:r" || tag == "a:fld" then [extractDrawingMLRun(node)]
+  if tag == "a:r" || tag == "a:fld" then [extractDrawingMLRun(node, links)]
   else if tag == "a:br" then [plainRun("\n")]
+  else if tag == "a:tab" then [plainRun("\t")]
   else if tag == "m:oMath" then [plainRun(renderOmml(node))]
   else if tag == "m:oMathPara" then [plainRun(renderOmml(node))]
+  else if tag == "a14:m" then flatMap(\n. drawingMLNodeRuns(n, links), getChildren(node))
+  else if tag == "mc:AlternateContent" then drawingMLAltContentRuns(node, links)
   else []
 }
 
-pure func extractDrawingMLRun(run: XmlNode) -> InlineRun {
+pure func drawingMLAltContentRuns(ac: XmlNode, links: [(string, string)]) -> [InlineRun] {
+  let choice = match findFirst(ac, "mc:Choice") {
+    Some(ch) => flatMap(\n. drawingMLNodeRuns(n, links), getChildren(ch)),
+    None => []
+  };
+  match choice {
+    [] => match findFirst(ac, "mc:Fallback") {
+      Some(fb) => flatMap(\n. drawingMLNodeRuns(n, links), getChildren(fb)),
+      None => []
+    },
+    _ => choice
+  }
+}
+
+pure func extractDrawingMLRun(run: XmlNode, links: [(string, string)]) -> InlineRun {
   let text = extractDrawingMLRunText(run);
   match findFirst(run, "a:rPr") {
     Some(rPr) => {
-      text: text,
-      bold: pptxBoolAttr(rPr, "b"),
-      italic: pptxBoolAttr(rPr, "i"),
-      underline: pptxHasUnderline(rPr),
-      strike: pptxHasStrike(rPr),
-      -- No "code" concept in DrawingML; a monospace typeface would be a guess.
-      code: false, href: "",
-      vertAlign: pptxBaseline(rPr),
-      color: ""
+      let href = match findFirst(rPr, "a:hlinkClick") {
+        Some(hl) => pptxLookupHref(links, getOrElse(getAttr(hl, "r:id"), "")),
+        None => ""
+      };
+      {
+        text: text,
+        bold: pptxBoolAttr(rPr, "b"),
+        italic: pptxBoolAttr(rPr, "i"),
+        underline: pptxHasUnderline(rPr),
+        strike: pptxHasStrike(rPr),
+        -- No "code" concept in DrawingML; a monospace typeface would be a guess.
+        code: false, href: href,
+        vertAlign: pptxBaseline(rPr),
+        color: ""
+      }
     },
     None => plainRun(text)
   }
 }
 
 pure func pptxRunIsFormatted(r: InlineRun) -> bool =
-  r.bold || r.italic || r.underline || r.strike || r.code || length(r.vertAlign) > 0
+  r.bold || r.italic || r.underline || r.strike || r.code || length(r.href) > 0 || length(r.vertAlign) > 0
 
 pure func pptxBoolAttr(rPr: XmlNode, name: string) -> bool =
   match getAttr(rPr, name) {
@@ -563,18 +725,19 @@ pure func pptxBaseline(rPr: XmlNode) -> string =
     None => ""
   }
 
--- Parse a graphic frame (contains tables or charts)
-pure func parseGraphicFrame(gf: XmlNode) -> [Block] {
+-- Parse a graphic frame (contains tables; charts and SmartArt are resolved
+-- from slide relationships via pptx_extras)
+pure func parseGraphicFrame(gf: XmlNode, links: [(string, string)]) -> [Block] {
   match findFirst(gf, "a:tbl") {
-    Some(tbl) => [parsePptxTable(tbl)],
+    Some(tbl) => [parsePptxTable(tbl, links)],
     None => []
   }
 }
 
 -- Parse a PPTX table (a:tbl -> a:tr -> a:tc)
-pure func parsePptxTable(tbl: XmlNode) -> Block {
+pure func parsePptxTable(tbl: XmlNode, links: [(string, string)]) -> Block {
   let rows = findAll(tbl, "a:tr");
-  let parsedRows = parsePptxRows(rows);
+  let parsedRows = parsePptxRows(rows, links);
   match parsedRows {
     [] => mkTable([], []),
     firstRow :: dataRows =>
@@ -582,34 +745,53 @@ pure func parsePptxTable(tbl: XmlNode) -> Block {
   }
 }
 
-pure func parsePptxRows(rows: [XmlNode]) -> [[TableCell]]
+pure func parsePptxRows(rows: [XmlNode], links: [(string, string)]) -> [[TableCell]]
   ensures { listLength(result) == listLength(rows) }
 {
-  map(parsePptxRow, rows)
+  map(\tr. parsePptxRow(tr, links), rows)
 }
 
-pure func parsePptxRow(tr: XmlNode) -> [TableCell] {
+pure func parsePptxRow(tr: XmlNode, links: [(string, string)]) -> [TableCell] {
   let cells = findAll(tr, "a:tc");
-  parsePptxCells(cells)
+  parsePptxCells(cells, links)
 }
 
-pure func parsePptxCells(cells: [XmlNode]) -> [TableCell]
+pure func parsePptxCells(cells: [XmlNode], links: [(string, string)]) -> [TableCell]
   ensures { listLength(result) == listLength(cells) }
 {
-  map(parsePptxCell, cells)
+  map(\tc. parsePptxCell(tc, links), cells)
 }
 
--- Parse a single PPTX table cell with merge info
--- gridSpan, hMerge, vMerge are attributes on a:tc
-pure func parsePptxCell(tc: XmlNode) -> TableCell {
+-- Parse a single PPTX table cell with merge info (gridSpan, rowSpan, hMerge, vMerge)
+-- and inline formatting/hyperlinks.
+pure func parsePptxCell(tc: XmlNode, links: [(string, string)]) -> TableCell {
   let text = extractPptxCellText(tc);
   let cs = getPptxGridSpan(tc);
+  let rs = getPptxRowSpan(tc);
   let hm = getPptxHMerge(tc);
   let vm = getPptxVMerge(tc);
   if hm || vm
-  then { text: "", colSpan: cs, rowSpan: 1, merged: true, scope: "" , align: "", runs: [], fill: "", color: "", formula: ""}
-  else { text: text, colSpan: cs, rowSpan: 1, merged: false, scope: "" , align: "", runs: [], fill: "", color: "", formula: ""}
+  then { text: "", colSpan: cs, rowSpan: rs, merged: true, scope: "" , align: "", runs: [], fill: "", color: "", formula: ""}
+  else { text: text, colSpan: cs, rowSpan: rs, merged: false, scope: "" , align: "", runs: extractPptxCellRuns(tc, links), fill: "", color: "", formula: ""}
 }
+
+pure func extractPptxCellRuns(tc: XmlNode, links: [(string, string)]) -> [InlineRun] =
+  match findFirst(tc, "a:txBody") {
+    Some(txBody) => {
+      let paras = findAll(txBody, "a:p");
+      let runs = joinPptxCellParaRuns(paras, links);
+      if any(pptxRunIsFormatted, runs) then runs else []
+    },
+    None => []
+  }
+
+pure func joinPptxCellParaRuns(ps: [XmlNode], links: [(string, string)]) -> [InlineRun] =
+  match ps {
+    [] => [],
+    p :: [] => flatMap(\n. drawingMLNodeRuns(n, links), getChildren(p)),
+    p :: rest => concat(flatMap(\n. drawingMLNodeRuns(n, links), getChildren(p)),
+                        plainRun("\n") :: joinPptxCellParaRuns(rest, links))
+  }
 
 pure func extractPptxCellText(tc: XmlNode) -> string {
   match findFirst(tc, "a:txBody") {
@@ -627,7 +809,15 @@ pure func joinPptxParagraphTexts(ps: [XmlNode]) -> string =
 pure func getPptxGridSpan(tc: XmlNode) -> int
   ensures { result >= 1 }
 {
-  getOrElse(optMap(\val. pptxParseIntOrDefault(val, 1), getAttr(tc, "gridSpan")), 1)
+  let n = getOrElse(optMap(\val. pptxParseIntOrDefault(val, 1), getAttr(tc, "gridSpan")), 1);
+  if n >= 1 then n else 1
+}
+
+pure func getPptxRowSpan(tc: XmlNode) -> int
+  ensures { result >= 1 }
+{
+  let n = getOrElse(optMap(\val. pptxParseIntOrDefault(val, 1), getAttr(tc, "rowSpan")), 1);
+  if n >= 1 then n else 1
 }
 
 pure func getPptxHMerge(tc: XmlNode) -> bool =
@@ -652,9 +842,9 @@ pure func getPictureDescription(pic: XmlNode) -> string =
     "")
 
 -- Parse a group shape (recursively process children)
-pure func parseGroupShape(grpSp: XmlNode) -> [Block] {
+pure func parseGroupShape(grpSp: XmlNode, links: [(string, string)]) -> [Block] {
   let children = getChildren(grpSp);
-  processShapeTree(children)
+  processShapeTree(children, links)
 }
 
 -- Extract metadata from core.xml (shared format across Office)
@@ -777,12 +967,20 @@ pure func pptxFindNotesBodyText(root: XmlNode) -> string {
   }
 }
 
--- Shapes of a notes shape tree, flattening group shapes
+-- Shapes of a notes shape tree, flattening group shapes and mc:AlternateContent
 pure func pptxNotesShapes(nodes: [XmlNode]) -> [XmlNode] =
   flatMap(\n. {
     let tag = getTag(n);
     if tag == "p:sp" then [n]
     else if tag == "p:grpSp" then pptxNotesShapes(getChildren(n))
+    else if tag == "mc:AlternateContent" then
+      match findFirst(n, "mc:Choice") {
+        Some(ch) => pptxNotesShapes(getChildren(ch)),
+        None => match findFirst(n, "mc:Fallback") {
+          Some(fb) => pptxNotesShapes(getChildren(fb)),
+          None => []
+        }
+      }
     else []
   }, nodes)
 

@@ -56,29 +56,40 @@
   // never mutated.
   var ATOMIC_SECTION_KINDS = { comment: 1, header: 1, footer: 1, attachment: 1 };
 
-  function flatten(blocks, sectionContext) {
+  function flatten(blocks, sectionContext, sectionLabel) {
     var out = [];
     if (!Array.isArray(blocks)) return out;
+    var slideCounter = 0;
     blocks.forEach(function (b) {
       if (!b || typeof b !== 'object') return;
       if (typeOf(b) === 'section' && Array.isArray(b.blocks)) {
         if (ATOMIC_SECTION_KINDS[b.kind]) {
-          out.push(sectionContext ? assignTag(b, sectionContext) : b);
+          out.push(sectionContext ? assignTag(b, sectionContext, sectionLabel) : b);
           return;
         }
-        flatten(b.blocks, b.kind || sectionContext).forEach(function (sub) { out.push(sub); });
+        var nextLabel = sectionLabel;
+        if (b.kind === 'slide') {
+          slideCounter++;
+          nextLabel = b.name === 'Hidden' ? 'Slide ' + slideCounter + ' (Hidden)' : 'Slide ' + slideCounter;
+        } else if (b.kind === 'notes') {
+          nextLabel = b.name ? 'Notes · ' + b.name : 'Notes';
+        } else if (b.name) {
+          nextLabel = b.name;
+        }
+        flatten(b.blocks, b.kind || sectionContext, nextLabel).forEach(function (sub) { out.push(sub); });
         return;
       }
-      out.push(sectionContext && !b._sectionKind ? assignTag(b, sectionContext) : b);
+      out.push((sectionContext || sectionLabel) && !b._sectionKind ? assignTag(b, sectionContext, sectionLabel) : b);
     });
     return out;
   }
 
-  function assignTag(block, kind) {
+  function assignTag(block, kind, label) {
     // Shallow clone to avoid mutating parser output.
     var copy = {};
     for (var k in block) if (Object.prototype.hasOwnProperty.call(block, k)) copy[k] = block[k];
-    copy._sectionKind = kind;
+    if (kind) copy._sectionKind = kind;
+    if (label) copy._sectionLabel = label;
     return copy;
   }
 
@@ -135,27 +146,101 @@
   }
 
   // ── Markdown conversion ─────────────────────────────────────────────
-  // Format-agnostic — DOCX, PPTX, XLSX, HTML, MD, CSV, EML all flow through
-  // the same code path because flatten() normalizes the section nesting.
+  // Preserves slide/sheet/chapter divisions, speaker-note labels, inline
+  // formatting runs (bold, italic, strike, code, hyperlinks), and escapes
+  // pipes/newlines inside table cells so PPTX/DOCX/XLSX tables stay valid.
   function toMarkdown(blocks) {
-    return flatten(blocks).map(blockToMarkdown).filter(Boolean).join('\n\n');
+    if (!Array.isArray(blocks)) return '';
+    var state = { slideNum: 0, divisionCount: 0 };
+    return renderBlockListMd(blocks, state);
+  }
+
+  function renderBlockListMd(blocks, state) {
+    if (!Array.isArray(blocks)) return '';
+    return blocks.map(function (b) {
+      if (!b || typeof b !== 'object') return '';
+      if (typeOf(b) === 'section' && Array.isArray(b.blocks)) {
+        return renderSectionMd(b, state);
+      }
+      return blockToMarkdown(b);
+    }).filter(Boolean).join('\n\n');
+  }
+
+  function renderSectionMd(b, state) {
+    var kind = b.kind || '';
+    if (ATOMIC_SECTION_KINDS[kind] && kind === 'comment') {
+      return blockToMarkdown(b);
+    }
+    var inner = renderBlockListMd(b.blocks, state);
+    if (kind === 'slide') {
+      state.slideNum++;
+      state.divisionCount++;
+      var isHidden = b.name === 'Hidden';
+      var rule = state.divisionCount > 1 ? '---\n\n' : '';
+      var firstIsHeading = b.blocks.length > 0 && typeOf(b.blocks[0]) === 'heading';
+      var heading = firstIsHeading
+        ? (isHidden ? '*[Hidden slide]*\n\n' : '')
+        : '## Slide ' + state.slideNum + (isHidden ? ' (Hidden)' : '') + '\n\n';
+      return (rule + heading + inner).trim();
+    }
+    if (kind === 'sheet' || kind === 'chapter') {
+      state.divisionCount++;
+      var sRule = state.divisionCount > 1 ? '---\n\n' : '';
+      var sFirstHeading = b.blocks.length > 0 && typeOf(b.blocks[0]) === 'heading';
+      var sHeading = (b.name && !sFirstHeading) ? '## ' + b.name + '\n\n' : '';
+      return (sRule + sHeading + inner).trim();
+    }
+    if (kind === 'notes') {
+      if (!inner) return '';
+      var label = b.name ? '*Speaker notes (' + b.name + '):*' : '*Speaker notes:*';
+      return label + '\n\n' + inner;
+    }
+    if (kind === 'header') return inner ? '*Header:*\n\n' + inner : '';
+    if (kind === 'footer') return inner ? '*Footer:*\n\n' + inner : '';
+    return inner;
+  }
+
+  function renderRunsMd(runs, fallbackText) {
+    if (!Array.isArray(runs) || runs.length === 0) return fallbackText || '';
+    return runs.map(function (r) {
+      var t = r && r.text != null ? String(r.text) : '';
+      if (!t) return '';
+      if (r.code) t = '`' + t + '`';
+      if (r.bold && r.italic) t = '***' + t + '***';
+      else if (r.bold) t = '**' + t + '**';
+      else if (r.italic) t = '*' + t + '*';
+      if (r.strike) t = '~~' + t + '~~';
+      if (r.href) t = '[' + t + '](' + r.href + ')';
+      return t;
+    }).join('');
+  }
+
+  function mdTableCell(c) {
+    var raw = (c && typeof c === 'object' && Array.isArray(c.runs) && c.runs.length > 0)
+      ? renderRunsMd(c.runs, cellText(c))
+      : cellText(c);
+    return String(raw).replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
   }
 
   function blockToMarkdown(b) {
     var t = typeOf(b);
     if (t === 'heading') {
-      return repeat('#', Math.max(1, Math.min(6, b.level || 1))) + ' ' + (b.text || '');
+      return repeat('#', Math.max(1, Math.min(6, b.level || 1))) + ' ' + renderRunsMd(b.runs, b.text || '');
     }
     if (t === 'table') {
-      var headers = (b.headers || []).map(cellText);
-      if (headers.length === 0 && Array.isArray(b.rows) && b.rows[0]) {
-        headers = (Array.isArray(b.rows[0]) ? b.rows[0] : []).map(cellText);
+      var headers = (b.headers || []).map(mdTableCell);
+      var rowsSrc = Array.isArray(b.rows) ? b.rows : [];
+      if (headers.length === 0 && rowsSrc[0]) {
+        headers = (Array.isArray(rowsSrc[0]) ? rowsSrc[0] : []).map(mdTableCell);
+        rowsSrc = rowsSrc.slice(1);
       }
+      if (headers.length === 0) return '';
       var sep = headers.map(function () { return '---'; });
-      var dataRows = (b.rows || []).map(function (r) {
-        return '| ' + (Array.isArray(r) ? r : []).map(cellText).join(' | ') + ' |';
+      var dataRows = rowsSrc.map(function (r) {
+        return '| ' + (Array.isArray(r) ? r : []).map(mdTableCell).join(' | ') + ' |';
       });
-      return '| ' + headers.join(' | ') + ' |\n| ' + sep.join(' | ') + ' |\n' + dataRows.join('\n');
+      return '| ' + headers.join(' | ') + ' |\n| ' + sep.join(' | ') + ' |' +
+        (dataRows.length > 0 ? '\n' + dataRows.join('\n') : '');
     }
     if (t === 'list' && Array.isArray(b.items)) {
       return b.items.map(function (i, idx) {
@@ -180,7 +265,11 @@
     if (t === 'image') {
       return '![' + (b.description || b.alt || 'image') + ']()';
     }
-    return b.text || '';
+    var txt = renderRunsMd(b.runs, b.text || '');
+    if (t === 'text' && b.level > 0 && txt.trim()) {
+      return repeat('  ', b.level - 1) + '- ' + txt;
+    }
+    return txt;
   }
 
   function extractCommentText(b) {

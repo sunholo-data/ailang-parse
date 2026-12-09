@@ -9,6 +9,16 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.68.0](https://github.com/sunholo-data/ailang-parse/compare/v0.67.0...v0.68.0) — 2026-12-09
+
+**Requires AILANG >= 0.61.0** (unchanged). PowerPoint (PPTX) integrity & browser WASM parity release: SmartArt diagram extraction, native DrawingML chart extraction, hidden slide detection, table `rowSpan` & cell formatting, hyperlinks, `<mc:AlternateContent>` / equations / `<a:tab/>`, and full website Workbench parity. New exported module: `docparse/services/pptx_extras`.
+
+### Added & Fixed
+- **SmartArt & Native Charts (`pptx_extras.ail`, `pptx_parser.ail`):** extract SmartArt content nodes (`ppt/diagrams/data*.xml`, filtering layout/transition duplicates) and DrawingML chart titles + cached data series (`ppt/charts/chart*.xml`, including indexed `c:pt` sorting, literal caches, and `<c:multiLvlStrRef>` multi-level categories) as structured tables.
+- **PPTX fidelity (`pptx_parser.ail`, `output_formatter.ail`):** traverse `<mc:AlternateContent>` (`<mc:Choice>` with `<mc:Fallback>`) and `<a14:m><m:oMath>` equations, preserve `<a:tab/>`, resolve `<a:hlinkClick>` external hyperlinks in body runs and table cells, preserve `<a:pPr lvl>` bullet indent levels, detect hidden slides (`<p:sld show="0">`), and serialize `rowSpan` + inline `runs` on merged PPTX table cells.
+- **Browser WASM & Workbench parity (`browser_pptx.ail`, `wasm-demo.js`, `docparse-blocks.js`, `workbench.html`):** wire legacy & modern slide comments, SmartArt, Charts, hyperlinks, embedded media (`ppt/media/*`), and `core.xml` metadata into the browser demo; keep explicit 50-slide browser cap with CLI/API notice; preserve slide dividers, speaker-note labels, hidden-slide badges, inline formatting, and escaped table cells in Markdown, Blocks, and Preview tabs.
+- **Verification:** added `benchmarks/check_pptx_integrity.py` (11-point synthetic consulting-deck integrity suite) and 4 Playwright WASM regression tests in `tests/browser/wasm-smoke.spec.ts`.
+
 ## [v0.67.0](https://github.com/sunholo-data/ailang-parse/compare/v0.66.0...v0.67.0) — 2026-12-08
 
 **Requires AILANG >= 0.61.0** (unchanged). Dogfood & hidden-benchmark polish: root-first LaTeX `\input`/`\include` with commented-out guard, zero-arg preamble `\newcommand`/`\def` macro expansion & TikZ filtering, WHATWG HTML5 Custom Element descent + SVG skip, generic `.zip` manifest & `--deep` inner extraction, optional LibreDWG `dwg2dxf` bridge, and `--image-backend local` (`$0` local `docling-image` OCR).
