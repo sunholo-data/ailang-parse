@@ -150,7 +150,10 @@
   <section class="hero" style="margin-bottom:32px">
     <h1 class="reveal"><span class="dp-accent">DOCX Parsing</span> API</h1>
     <p class="subtitle reveal reveal-delay-1">Parse Word documents to structured JSON in milliseconds. Track changes, comments, tables, headers, footers and images are all kept, each as its own typed block.</p>
-    <div class="reveal reveal-delay-2" style="text-align:center;margin-top:14px"><a href="workbench.html" class="dp-btn dp-btn--secondary" style="font-size:12px;padding:8px 18px;text-decoration:none">Try parsing your own file in the Workbench &rarr;</a></div>
+    <div class="reveal reveal-delay-2" style="display:flex;flex-wrap:wrap;justify-content:center;gap:10px;margin-top:14px">
+      <a href="workbench.html?sample=assets/track_changes_move.docx" class="dp-btn" style="font-size:12px;padding:8px 18px;background:var(--dp-blue);color:#fff;border-radius:var(--radius-sm);text-decoration:none;font-family:var(--font-mono);font-weight:600">Parse live DOCX demo in Workbench &rarr;</a>
+      <a href="workbench.html" class="dp-btn dp-btn--secondary" style="font-size:12px;padding:8px 18px;text-decoration:none">Try your own file in Workbench &rarr;</a>
+    </div>
   </section>
 
   <div class="dp-docs-layout">
@@ -159,6 +162,8 @@
     <aside class="dp-docs-sidebar reveal">
       <nav>
         <a href="#problem" class="active">The Problem</a>
+        <a href="#real-demo">Real Document Demo</a>
+        <a href="#vs-raw-llm">vs. Raw LLM Upload</a>
         <a href="#raw-vs-structured">Raw vs Structured</a>
         <a href="#what-gets-extracted">What Gets Extracted</a>
         <a href="#track-changes">Track Changes</a>
@@ -181,6 +186,99 @@
       <div class="dp-callout">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
         <div>AILANG Parse scores <span data-bench="ailang_parse.composite">98.1%</span> on OfficeDocBench (<span data-bench="total_files">87</span> files across <span data-bench="format_count">11</span> formats, and it reads every one). Parsers that convert Office files to PDF first score from <span data-bench="liteparse.adjusted">33.1%</span> (LiteParse) to <span data-bench="llamaparse.adjusted">59.8%</span> (LlamaParse) on the same benchmark once the formats they cannot read are counted, because the conversion drops this structure. <a href="benchmarks.html">See benchmarks</a>.</div>
+      </div>
+
+      <h2 id="real-demo">Real Document Demo: Tracked Changes &amp; Comments</h2>
+      <p>Here are two real Word documents that trip up PDF converters and naive text extractors: <a href="assets/track_changes_move.docx" download><code>track_changes_move.docx</code></a> (26&nbsp;KB), which contains OOXML tracked text moves (<code>w:moveFrom</code> / <code>w:moveTo</code>) with author and timestamp metadata, and <a href="assets/comments.docx" download><code>comments.docx</code></a> (17&nbsp;KB), which contains cross-paragraph and nested overlapping comments anchored to exact text ranges.</p>
+
+      <div style="display:flex;flex-wrap:wrap;gap:10px;margin:14px 0 18px;">
+        <a href="workbench.html?sample=assets/track_changes_move.docx" class="dp-btn" style="display:inline-block;padding:9px 18px;background:var(--dp-blue);color:#fff;border-radius:var(--radius-sm);text-decoration:none;font-family:var(--font-mono);font-size:12px;font-weight:600">Parse live in Workbench &rarr;</a>
+        <a href="workbench.html?sample=assets/comments.docx" class="dp-btn dp-btn--secondary" style="display:inline-block;padding:9px 18px;border-radius:var(--radius-sm);text-decoration:none;font-family:var(--font-mono);font-size:12px;">Try Comments Demo &rarr;</a>
+        <a href="assets/track_changes_move.docx" download class="dp-btn dp-btn--secondary" style="display:inline-block;padding:9px 18px;border-radius:var(--radius-sm);text-decoration:none;font-family:var(--font-mono);font-size:12px;">Download .docx (for A/B testing) &darr;</a>
+      </div>
+
+      <div class="dp-compare-grid">
+        <div>
+          <div class="dp-compare-label dp-compare-label--structured">Extracted Markdown (track_changes_move.docx, ~30ms, $0)</div>
+<pre><code>**Author:** Jesse Rosenthal
+
+Here is some text.
+
+Here is the text to be moved.
+
+&gt; [move-to by Jesse Rosenthal on 2016-04-16T08:20:00Z] Here is the text to be moved.
+
+Here is some more text.
+
+&gt; [move-from by Jesse Rosenthal on 2016-04-16T08:20:00Z] ~~Here is the text to be moved.~~
+
+---
+# Excerpt from comments.docx:
+I want some text to have a comment on it.
+
+&gt; some text to have a comment
+&gt;
+&gt; **Comment (Jesse Rosenthal, 2016-05-09T16:13:00Z):** I left a comment.
+
+&gt; comment in a comment
+&gt;
+&gt; **Comment (Jesse Rosenthal, 2016-06-22T14:35:00Z):** Do something.
+
+&gt; comment in a comment
+&gt;
+&gt; **Comment (Jesse Rosenthal, 2016-06-22T14:36:00Z):** Do something else.</code></pre>
+        </div>
+        <div>
+          <div class="dp-compare-label dp-compare-label--structured">What was recovered</div>
+          <div style="padding:14px;background:var(--bg-card);font-size:12.5px;line-height:1.65;color:var(--text-secondary);">
+            <p style="margin:0 0 10px"><strong style="color:var(--text-primary)">Insertions, Deletions &amp; Moves with Author/Date</strong><br>Both <code>move-to</code> and <code>move-from</code> blocks are extracted with <code>author: "Jesse Rosenthal"</code> and exact ISO timestamp (<code>2016-04-16T08:20:00Z</code>), alongside <code>w:ins</code> insertions and <code>w:del</code> deletions.</p>
+            <p style="margin:0 0 10px"><strong style="color:var(--text-primary)">Anchored &amp; Overlapping Comments</strong><br>Comments in <code>comments.docx</code> stay bound to their exact quoted spans — including multi-paragraph ranges and nested comments on the same phrase — with author and date intact.</p>
+            <p style="margin:0 0 10px"><strong style="color:var(--text-primary)">Merged Cells &amp; Tables</strong><br>Word tables preserve exact <code>gridSpan</code> (column merges) and <code>vMerge</code> (row merges) directly from <code>document.xml</code> without visual guesswork.</p>
+            <p style="margin:0"><strong style="color:var(--text-primary)">Headers, Footers, Bookmarks &amp; Sections</strong><br>Document headers, footers, bookmarks (<code>_GoBack</code>), and section breaks come out as typed section blocks so boilerplate never collides with body clauses.</p>
+          </div>
+        </div>
+      </div>
+
+      <h2 id="vs-raw-llm">Why Parse DOCX Before Your LLM (vs. Raw Upload)</h2>
+      <p>Dropping a single Word file into ChatGPT or Claude is fine for quick reading, but breaks down on redlined contracts, legal reviews, and automated RAG pipelines:</p>
+
+      <div style="overflow-x:auto;margin:16px 0 24px">
+        <table class="dp-results-table" style="width:100%;font-size:13px;">
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th>Raw DOCX Upload to ChatGPT / Claude</th>
+              <th>Preprocessed with AILANG Parse</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Track changes &amp; redlines</strong></td>
+              <td>Often flattens revisions into accepted text or strips <code>w:ins</code>/<code>w:del</code>/<code>w:moveFrom</code> metadata, hiding who changed a clause and when.</td>
+              <td>Extracts every insertion, deletion, and move as typed change blocks with author, ISO timestamp, and original vs. revised text.</td>
+            </tr>
+            <tr>
+              <td><strong>Anchored comments</strong></td>
+              <td>Frequently drops margin comments, detaches them from their quoted text range, or loses nested comment threads.</td>
+              <td>Preserves every comment with author, date, exact anchored text span (including cross-paragraph and overlapping comments), and replies.</td>
+            </tr>
+            <tr>
+              <td><strong>Merged tables &amp; headers</strong></td>
+              <td>Flattening to plain text or PDF breaks <code>gridSpan</code>/<code>vMerge</code> alignment and mixes running headers/footers into body paragraphs.</td>
+              <td>Keeps exact row/column spans from OOXML and isolates headers, footers, and text boxes in dedicated section blocks.</td>
+            </tr>
+            <tr>
+              <td><strong>Tokens, cost &amp; speed at scale</strong></td>
+              <td>Uploading thousands of contracts through multimodal or sandboxed chat pipelines is slow, noisy, and non-deterministic.</td>
+              <td>Deterministic XML extraction runs in &lt;50ms per document at $0 LLM cost, emitting compact Markdown or JSON for downstream prompts.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="dp-callout">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <div><strong>Run your own 2-minute A/B test:</strong> Download <a href="assets/track_changes_move.docx" download><code>track_changes_move.docx</code></a> (or <a href="assets/comments.docx" download><code>comments.docx</code></a>). Upload it directly to Claude/ChatGPT (Test A), then parse it in the <a href="workbench.html?sample=assets/track_changes_move.docx">Workbench</a> and paste the Markdown/JSON output into the same LLM (Test B). Ask both: <em>&ldquo;Which exact sentence was moved, who moved it, what was the exact UTC timestamp, and which text span had two overlapping comments?&rdquo;</em></div>
       </div>
 
       <h2 id="raw-vs-structured">Raw Office XML vs Structured Output</h2>
