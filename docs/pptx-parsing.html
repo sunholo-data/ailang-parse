@@ -154,8 +154,10 @@
     <aside class="dp-docs-sidebar reveal">
       <nav>
         <a href="#problem" class="active">The Problem</a>
-        <a href="#raw-vs-structured">Raw vs Structured</a>
+        <a href="#real-demo">Real Deck Demo</a>
+        <a href="#vs-raw-llm">vs. Raw LLM Upload</a>
         <a href="#what-gets-extracted">What Gets Extracted</a>
+        <a href="#images-placeholders">Images &amp; Placeholders</a>
         <a href="#speaker-notes">Speaker Notes</a>
         <a href="#slide-tables">Tables in Slides</a>
         <a href="#use-cases">Use Cases</a>
@@ -174,6 +176,113 @@
       <div class="dp-callout">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
         <div>Speaker notes often say more than the slide itself: talking points, data sources, follow-up actions. A parser that converts slides to PDF first loses them, because notes are not part of the slide image.</div>
+      </div>
+
+      <h2 id="real-demo">Real Document Demo: Consulting Tender Proposal</h2>
+      <p>Here is a real 4-slide consulting tender deck (<a href="assets/sample_consulting_tender.pptx" download><code>sample_consulting_tender.pptx</code></a>, 9.7&nbsp;KB) containing the exact elements that break naive parsers: <strong>SmartArt workflows</strong>, a <strong>native 2-series bar chart</strong>, a <strong>merged pricing table</strong> (<code>colSpan</code> + <code>rowSpan</code>), an <strong>embedded PNG architecture diagram</strong>, <strong>speaker notes</strong>, a <strong>partner review comment</strong>, a <strong>hidden backup slide</strong> (<code>show="0"</code>), and an <strong>embedded Excel OLE object</strong>.</p>
+
+      <div style="display:flex;flex-wrap:wrap;gap:10px;margin:14px 0 18px;">
+        <a href="workbench.html?sample=assets/sample_consulting_tender.pptx" class="dp-btn" style="display:inline-block;padding:9px 18px;background:var(--dp-blue);color:#fff;border-radius:var(--radius-sm);text-decoration:none;font-family:var(--font-mono);font-size:12px;font-weight:600">Parse live in Workbench &rarr;</a>
+        <a href="assets/sample_consulting_tender.pptx" download class="dp-btn dp-btn--secondary" style="display:inline-block;padding:9px 18px;border-radius:var(--radius-sm);text-decoration:none;font-family:var(--font-mono);font-size:12px;">Download .pptx (for A/B testing) &darr;</a>
+      </div>
+
+      <div class="dp-compare-grid">
+        <div>
+          <div class="dp-compare-label dp-compare-label--structured">Extracted Markdown (4 slides, ~40ms, $0)</div>
+<pre><code># Executive Summary: Nordic Rail Digital Core
+Phased 18-month modernization delivering **18% operating cost reduction**
+with zero unplanned downtime ([EU Rail Interoperability Benchmark](...)).
+- Wave 1 (Months 1–6):  Telemetry ingestion and legacy ERP cutover
+- Wave 2 (Months 7–18): Predictive maintenance rollout across 14 depots
+
+*Speaker notes (Slide 1):*
+WIN FACTOR: Procurement scored this tender 92/100 on technical risk...
+
+&gt; Slide 1: Executive Summary: Nordic Rail Digital Core
+&gt; **Comment (Elena Lindholm (Managing Partner)):** Client CFO specifically
+&gt; praised the shadow-mode risk guarantee...
+
+---
+# Delivery Framework &amp; Target Architecture
+![Three-tier ingestion flow: Legacy Telemetry -&gt; Validation Gateway -&gt;
+  Predictive Maintenance Lakehouse](ppt/media/image1.png)
+1. Discover — Audit depot sensors and regulatory SLA baselines
+2. Design — Shadow-mode validation gateway with zero mainframe lock-in
+3. Deliver — Phased rollout across 14 Nordic maintenance depots
+4. Embed — Handover runbooks and train 60 internal engineers
+
+---
+# Commercial Pricing &amp; 3-Year Savings Forecast
+| Workstream | Fixed Fee (€K) | |
+| --- | --- | --- |
+| | Wave 1 | Wave 2 |
+| Architecture &amp; Cutover | 480 | 620 |
+| Depot Rollout &amp; Training | 190 | 540 |
+
+Projected Annual Client Savings (€M)
+| Category | Conservative | Target Case |
+| --- | --- | --- |
+| Year 1 | 1.4 | 2.1 |
+| Year 2 | 3.8 | 5.4 |
+| Year 3 | 6.2 | 8.9 |
+
+---
+*[Hidden slide]*
+# Internal Post-Mortem: Competitor Comparison
+Competitor B bid €2.15M with a 24-month timeline...
+[Embedded object: CostModel.xlsx (Excel.Sheet.12)]</code></pre>
+        </div>
+        <div>
+          <div class="dp-compare-label dp-compare-label--structured">What was recovered per slide</div>
+          <div style="padding:14px;background:var(--bg-card);font-size:12.5px;line-height:1.65;color:var(--text-secondary);">
+            <p style="margin:0 0 10px"><strong style="color:var(--text-primary)">Slide 1 — Executive Summary</strong><br>Title, bold emphasis, external hyperlink, nested bullets with tabs, <code>notes</code> section (win/loss factor), and anchored modern partner comment.</p>
+            <p style="margin:0 0 10px"><strong style="color:var(--text-primary)">Slide 2 — Delivery &amp; Architecture</strong><br>All 4 SmartArt nodes from <code>ppt/diagrams/data1.xml</code> + slide-bound PNG image (<code>ppt/media/image1.png</code>) with alt text + speaker notes.</p>
+            <p style="margin:0 0 10px"><strong style="color:var(--text-primary)">Slide 3 — Pricing &amp; Savings</strong><br>Merged table with <code>colSpan: 2</code> and <code>rowSpan: 2</code> + native 2-series chart extracted into an exact 3&times;3 data table + commercial floor notes.</p>
+            <p style="margin:0"><strong style="color:var(--text-primary)">Slide 4 — Hidden Backup Slide</strong><br>Flagged as <code>name: "Hidden"</code> (<code>show="0"</code>) so internal post-mortems never blend into client slides, plus explicit <code>[Embedded object: CostModel.xlsx]</code> placeholder.</p>
+          </div>
+        </div>
+      </div>
+
+      <h2 id="vs-raw-llm">Why Parse PPTX Before Your LLM (vs. Raw Upload)</h2>
+      <p>Uploading a single deck directly to ChatGPT or Claude works for ad-hoc Q&amp;A, but breaks down when building an enterprise knowledge base across hundreds or thousands of consulting proposals:</p>
+
+      <div style="overflow-x:auto;margin:16px 0 24px">
+        <table class="dp-results-table" style="width:100%;font-size:13px;">
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th>Raw PPTX Upload to ChatGPT / Claude</th>
+              <th>Preprocessed with AILANG Parse</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Hidden knowledge layers</strong></td>
+              <td>Often omits or flattens speaker notes, partner review comments, and hidden backup slides.</td>
+              <td>Extracts speaker notes (slide-matched), legacy &amp; modern comments with author/date, and explicitly tags hidden slides (<code>show="0"</code>).</td>
+            </tr>
+            <tr>
+              <td><strong>Charts, SmartArt &amp; tables</strong></td>
+              <td>Frequently rasterizes slides to images and OCRs them — risking misread numbers in dense tables/charts.</td>
+              <td>Reads exact cached chart series into structured tables, extracts all SmartArt XML nodes, and preserves merged cells (<code>colSpan</code>/<code>rowSpan</code>).</td>
+            </tr>
+            <tr>
+              <td><strong>Silent drops</strong></td>
+              <td>Unsupported embedded OLE spreadsheets or legacy vector diagrams disappear without notice.</td>
+              <td>Never silently drops elements — emits explicit placeholders (<code>[Embedded object: ...]</code>, <code>[Vector image (image/emf): ...]</code>).</td>
+            </tr>
+            <tr>
+              <td><strong>Speed, tokens &amp; cost at scale</strong></td>
+              <td>Vision-tokenizing 5,000 decks (&sim;150,000 slides) is slow, expensive, and non-deterministic.</td>
+              <td>Deterministic XML extraction runs in &lt;50ms/deck at $0 LLM cost; only actual raster images need optional vision AI.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="dp-callout">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <div><strong>Run your own 2-minute A/B test:</strong> Download <a href="assets/sample_consulting_tender.pptx" download><code>sample_consulting_tender.pptx</code></a> (or use your own deck). Upload it directly to Claude/ChatGPT (Test A), then parse it in the <a href="workbench.html?sample=assets/sample_consulting_tender.pptx">Workbench</a> and paste the Markdown/JSON output into the same LLM (Test B). Ask both: <em>&ldquo;What was the commercial discount floor, what did Elena Lindholm comment on Slide 1, what are the exact Year 3 Conservative vs. Target savings, and what was on the hidden slide?&rdquo;</em></div>
       </div>
 
       <h2 id="raw-vs-structured">Raw PresentationML vs Structured Output</h2>
@@ -292,6 +401,14 @@ timeline: Q3 launch"
           <p>Comments on slides come with their author and date. Presentation metadata (title, author, slide count, created date) comes from the file's properties. <a href="comments.html">Comment details &rarr;</a></p>
         </div>
       </div>
+
+      <h2 id="images-placeholders">Embedded Images &amp; No Silent Drops</h2>
+      <p>Every <code>&lt;p:pic&gt;</code> on a slide resolves its <code>r:embed</code> relationship to the exact file inside <code>ppt/media/</code>, so images stay attached to the slide they appear on rather than being dumped in an unlabelled pile at the end.</p>
+      <ul>
+        <li><strong>Deterministic mode ($0, default):</strong> Extracts the image bytes, MIME type, slide path (<code>ppt/media/image1.png</code>), and PowerPoint alt text. In the <a href="workbench.html">Workbench</a>, raster images render inline as thumbnails in both the Blocks and Preview tabs.</li>
+        <li><strong>AI visual descriptions (opt-in):</strong> Add a Gemini API key in the Workbench, or pass <code>--ai gemini-3.5-flash-lite ... describe</code> in the CLI, to generate text descriptions of embedded diagrams and screenshots directly in-place on each slide — ideal when feeding Markdown into text-only RAG pipelines.</li>
+        <li><strong>Explicit placeholders, never silent drops:</strong> Legacy vector formats (<code>.emf</code>/<code>.wmf</code>), embedded OLE objects (e.g. Excel workbooks), audio/video clips, and uncached external charts always emit an explicit placeholder (such as <code>[Embedded object: CostModel.xlsx (Excel.Sheet.12)]</code> or <code>[Vector image (image/emf): ...]</code>) so downstream reviewers and LLMs know an object exists even when deterministic text extraction cannot read inside it.</li>
+      </ul>
 
       <h2 id="speaker-notes">Speaker Notes</h2>
       <p>PPTX stores speaker notes in separate <code>notesSlide</code> files, one per slide. They hold the presenter's talking points, data sources and context that is not on the projected slide. AILANG Parse returns each slide's notes as a section with <code>kind: "notes"</code>, holding the note text with <code>style: "speaker-notes"</code>. The notes section comes directly after its slide and names it (<code>name: "Slide 3"</code>). Notes are matched to slides by the links inside the file, not by file name, and slides come out in the deck's presentation order (<code>ppt/presentation.xml</code>).</p>
@@ -420,8 +537,8 @@ for block in result.blocks:
           <div class="dp-faq-answer"><p>Yes. Slides are parsed in presentation order from <code>presentation.xml</code>. Each slide becomes a numbered section block.</p></div>
         </details>
         <details>
-          <summary>What about shapes and text boxes in slides?</summary>
-          <div class="dp-faq-answer"><p>Text is read from every shape that holds it (titles, subtitles, content placeholders, free text boxes). It is ordered title first, then by position on the slide.</p></div>
+          <summary>What about shapes, SmartArt, and charts in slides?</summary>
+          <div class="dp-faq-answer"><p>Text is read from every shape that holds it (titles, subtitles, content placeholders, free text boxes, grouped shapes, and <code>mc:AlternateContent</code> fallbacks), plus SmartArt diagram nodes and native DrawingML chart titles and data tables.</p></div>
         </details>
         <details>
           <summary>How fast is PPTX parsing?</summary>
