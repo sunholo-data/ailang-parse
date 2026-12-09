@@ -2725,7 +2725,8 @@ body.wb { background: var(--bg); }
       var t = blockTypeOf(b);
       var only = (t === 'change' || t === 'comment' || isMergedTable(b))
         ? '<span class="wb-only-badge">Only AILANG Parse</span>' : '';
-      var ctx = b._sectionKind ? '<span class="wb-block-ctx">' + escHtml(b._sectionKind) + '</span>' : '';
+      var ctxText = b._sectionLabel || b._sectionKind;
+      var ctx = ctxText ? '<span class="wb-block-ctx">' + escHtml(ctxText) + '</span>' : '';
       var head = '' +
         '<div class="wb-block-head">' +
           '<span class="wb-block-type wb-block-type--' + t + '">' + blockHeadLabel(b, t) + '</span>' +
@@ -2754,7 +2755,10 @@ body.wb { background: var(--bg); }
 
   function renderBlockBody(b, t) {
     if (t === 'heading') {
-      return '<div class="wb-block-body wb-block-body--heading">' + escHtml(b.text || '') + '</div>';
+      var headingHtml = (Array.isArray(b.runs) && b.runs.length > 0)
+        ? renderWbRunsHtml(b.runs, b.text)
+        : escHtml(b.text || '');
+      return '<div class="wb-block-body wb-block-body--heading">' + headingHtml + '</div>';
     }
     if (t === 'table') {
       var headers = (b.headers || []).map(cellText);
@@ -2831,11 +2835,39 @@ body.wb { background: var(--bg); }
       return '<div class="wb-block-body wb-block-body--abstract">' + renderWbInlineTex(b.text || '') + '</div>';
     }
     // Section / header / footer / paragraph fallback
+    if (Array.isArray(b.runs) && b.runs.length > 0) {
+      var runsHtml = renderWbRunsHtml(b.runs, b.text);
+      return '<div class="wb-block-body">' + (runsHtml || escHtml(b.text || '(empty)')) + '</div>';
+    }
     var text = b.text || '';
     if (!text && Array.isArray(b.blocks)) {
       text = b.blocks.map(function (sub) { return cellText(sub) || sub.text || ''; }).filter(Boolean).join(' · ');
     }
     return '<div class="wb-block-body">' + renderWbInlineTex(text || '(empty)') + '</div>';
+  }
+
+  function safeWbHref(url) {
+    if (typeof url !== 'string') return null;
+    var trimmed = url.trim();
+    return /^(https?:\/\/|mailto:)/i.test(trimmed) ? trimmed : null;
+  }
+
+  function renderWbRunsHtml(runs, fallbackText) {
+    if (!Array.isArray(runs) || runs.length === 0) return escHtml(fallbackText || '');
+    return runs.map(function (r) {
+      var html = escHtml(r && r.text != null ? String(r.text) : '');
+      if (!html) return '';
+      if (r.code) html = '<code>' + html + '</code>';
+      if (r.bold) html = '<strong>' + html + '</strong>';
+      if (r.italic) html = '<em>' + html + '</em>';
+      if (r.underline) html = '<u>' + html + '</u>';
+      if (r.strike) html = '<s>' + html + '</s>';
+      var href = safeWbHref(r.href);
+      if (href) {
+        html = '<a href="' + escHtml(href) + '" target="_blank" rel="noopener noreferrer">' + html + '</a>';
+      }
+      return html;
+    }).join('');
   }
 
   // Inline cite/xref pills + raw-text passthrough (HTML-escaped).

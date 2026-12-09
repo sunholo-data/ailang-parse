@@ -1,0 +1,343 @@
+module docparse/services/pptx_extras
+
+import std/xml (parseLenient, findAll, findFirst, getText, getAttr, getChildren, getTag)
+import std/option (Option, Some, None, map as optMap, getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (contains, length, trim, join, intToStr, endsWith, stringToInt)
+import std/list (map, flatMap, filter, concat, foldl, length as listLength, nth, range, sortBy, reverse)
+import docparse/types/document (Block, TableCell, mkText, mkTable, simpleCell)
+import docparse/services/zip_extract (pptxResolveTarget)
+
+-- Pure PPTX extraction helpers for relationships, SmartArt diagrams, and
+-- DrawingML charts. Kept separate from pptx_parser so both CLI and browser
+-- (WASM) share the exact same implementation while staying well inside the
+-- per-module type-checker budget.
+
+-- ============================================================
+-- Slide relationship helpers (hyperlinks, charts, SmartArt)
+-- ============================================================
+
+-- Resolve all chart parts linked from a slide's .rels XML
+-- (Type ".../relationships/chart" -> "ppt/charts/chart1.xml")
+export pure func pptxChartTargets(relsXml: string) -> [string] =
+  pptxRelTargetsBy(relsXml, \t. endsWith(t, "/chart"))
+
+-- Resolve all SmartArt diagram data parts linked from a slide's .rels XML
+-- (Type ".../relationships/diagramData" -> "ppt/diagrams/data1.xml")
+export pure func pptxDiagramTargets(relsXml: string) -> [string] =
+  pptxRelTargetsBy(relsXml, \t. endsWith(t, "/diagramData"))
+
+-- Extract (rId, targetUrl) pairs for external hyperlinks in a slide's .rels XML
+export pure func pptxHyperlinkMap(relsXml: string) -> [(string, string)] =
+  if length(relsXml) == 0 then []
+  else match parseLenient(relsXml) {
+    Ok(root) =>
+      map(\r. (getOrElse(getAttr(r, "Id"), ""), getOrElse(getAttr(r, "Target"), "")),
+          filter(\r. endsWith(getOrElse(getAttr(r, "Type"), ""), "/hyperlink"),
+                 findAll(root, "Relationship"))),
+    Err(_) => []
+  }
+
+export pure func pptxLookupHref(links: [(string, string)], rid: string) -> string =
+  if length(rid) == 0 then ""
+  else match links {
+    [] => "",
+    (k, v) :: rest => if k == rid then v else pptxLookupHref(rest, rid)
+  }
+
+pure func pptxRelTargetsBy(relsXml: string, keepType: string -> bool) -> [string] =
+  if length(relsXml) == 0 then []
+  else match parseLenient(relsXml) {
+    Ok(root) =>
+      filter(\p. length(p) > 0,
+        map(\r. pptxResolveTarget(getOrElse(getAttr(r, "Target"), "")),
+            filter(\r. keepType(getOrElse(getAttr(r, "Type"), "")),
+                   findAll(root, "Relationship")))),
+    Err(_) => []
+  }
+
+-- ============================================================
+-- SmartArt diagram extraction (ppt/diagrams/data*.xml)
+-- ============================================================
+
+-- Parse a SmartArt diagram data XML part into text blocks.
+-- Filters out layout/transition nodes (pres, parTrans, sibTrans, doc) so only
+-- actual content nodes (<dgm:pt> with <dgm:t>) are extracted, without duplicates.
+export pure func parsePptxDiagramXml(xml: string) -> [Block] {
+  if length(xml) == 0 then []
+  else match parsePreserveXml(xml) {
+    Ok(root) => {
+      let pts = filter(isSmartArtContentPt, findAll(root, "dgm:pt"));
+      flatMap(extractSmartArtPtBlocks, pts)
+    },
+    Err(_) => []
+  }
+}
+
+pure func isSmartArtContentPt(pt: XmlNode) -> bool {
+  let ptType = getOrElse(getAttr(pt, "type"), "");
+  ptType != "pres" && ptType != "parTrans" && ptType != "sibTrans" && ptType != "doc"
+}
+
+pure func extractSmartArtPtBlocks(pt: XmlNode) -> [Block] =
+  match findFirst(pt, "dgm:t") {
+    Some(tNode) =>
+      flatMap(\p. {
+        let text = trim(extractSimpleDrawingMLText(p));
+        if length(text) > 0 then [mkText(text, "smartart", 0)] else []
+      }, findAll(tNode, "a:p")),
+    None => []
+  }
+
+pure func extractSimpleDrawingMLText(p: XmlNode) -> string =
+  join("", map(\n. {
+    let tag = getTag(n);
+    if tag == "a:r" || tag == "a:fld"
+    then getOrElse(optMap(getText, findFirst(n, "a:t")), "")
+    else if tag == "a:br" then "\n"
+    else if tag == "a:tab" then "\t"
+    else ""
+  }, getChildren(p)))
+
+pure func parsePreserveXml(xml: string) -> Result[XmlNode, string] =
+  match parseLenient("<docparse-drawingml xml:space=\"preserve\">${xml}</docparse-drawingml>") {
+    Ok(wrapper) => match filter(\n. length(getTag(n)) > 0, getChildren(wrapper)) {
+      root :: [] => Ok(root),
+      _ => Err("XML must contain one root")
+    },
+    Err(msg) => Err(msg)
+  }
+
+pure func smartArtTestHelper(xml: string) -> string
+  tests [
+    ("<dgm:dataModel xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><dgm:ptLst><dgm:pt modelId=\"0\" type=\"doc\"/><dgm:pt modelId=\"1\"><dgm:t><a:p><a:r><a:t>Phase 1</a:t></a:r></a:p></dgm:t></dgm:pt><dgm:pt modelId=\"2\" type=\"pres\"><dgm:t><a:p><a:r><a:t>Duplicate</a:t></a:r></a:p></dgm:t></dgm:pt><dgm:pt modelId=\"3\"><dgm:t><a:p><a:r><a:t>Phase 2</a:t></a:r></a:p></dgm:t></dgm:pt></dgm:ptLst></dgm:dataModel>", "Phase 1|Phase 2")
+  ]
+{
+  join("|", map(\b. match b { TextBlock(t) => t.text, _ => "" }, parsePptxDiagramXml(xml)))
+}
+
+-- ============================================================
+-- Chart extraction (ppt/charts/chart*.xml)
+-- ============================================================
+
+type ChartSeries = {
+  name: string,
+  cats: [string],
+  vals: [string]
+}
+
+type ChartPoint = {
+  idx: int,
+  val: string
+}
+
+-- Parse a DrawingML chart XML part into blocks:
+--   - optional chart title as TextBlock(style="chart-title")
+--   - cached series data as a TableBlock (Category + one column per series)
+export pure func parsePptxChartXml(xml: string) -> [Block] {
+  if length(xml) == 0 then []
+  else match parsePreserveXml(xml) {
+    Ok(root) => {
+      let title = extractChartTitle(root);
+      let titleBlocks = if length(title) > 0 then [mkText(title, "chart-title", 0)] else [];
+      let seriesNodes = findAll(root, "c:ser");
+      let series = extractAllSeries(seriesNodes, 1);
+      let nonEmpty = filter(\s. listLength(s.vals) > 0, series);
+      let tableBlocks = match nonEmpty {
+        [] => [],
+        _ => [buildChartTable(nonEmpty)]
+      };
+      concat(titleBlocks, tableBlocks)
+    },
+    Err(_) => []
+  }
+}
+
+pure func extractChartTitle(root: XmlNode) -> string =
+  match findFirst(root, "c:title") {
+    Some(tNode) => {
+      let richText = trim(join(" ", filter(\s. length(trim(s)) > 0,
+        map(extractSimpleDrawingMLText, findAll(tNode, "a:p")))));
+      if length(richText) > 0 then richText
+      else trim(join(" ", filter(\s. length(trim(s)) > 0,
+        map(getText, findAll(tNode, "c:v")))))
+    },
+    None => ""
+  }
+
+pure func extractAllSeries(nodes: [XmlNode], idx: int) -> [ChartSeries] =
+  match nodes {
+    [] => [],
+    n :: rest => extractOneSeries(n, idx) :: extractAllSeries(rest, idx + 1)
+  }
+
+pure func extractOneSeries(ser: XmlNode, idx: int) -> ChartSeries {
+  let name = extractSeriesName(ser, idx);
+  let cats = extractSeriesCats(ser);
+  let vals = extractSeriesVals(ser);
+  { name: name, cats: cats, vals: vals }
+}
+
+pure func extractSeriesName(ser: XmlNode, idx: int) -> string =
+  match findFirst(ser, "c:tx") {
+    Some(tx) => {
+      let vs = filter(\s. length(trim(s)) > 0, map(getText, findAll(tx, "c:v")));
+      match vs {
+        v :: _ => trim(v),
+        [] => "Series ${intToStr(idx)}"
+      }
+    },
+    None => "Series ${intToStr(idx)}"
+  }
+
+pure func extractSeriesCats(ser: XmlNode) -> [string] =
+  match findFirst(ser, "c:cat") {
+    Some(cat) => match findFirst(cat, "c:multiLvlStrRef") {
+      Some(ml) => extractMultiLvlCats(ml),
+      None => extractChartPoints(cat)
+    },
+    None => match findFirst(ser, "c:xVal") {
+      Some(xv) => extractChartPoints(xv),
+      None => []
+    }
+  }
+
+pure func extractSeriesVals(ser: XmlNode) -> [string] =
+  match findFirst(ser, "c:val") {
+    Some(val) => extractChartPoints(val),
+    None => match findFirst(ser, "c:yVal") {
+      Some(yv) => extractChartPoints(yv),
+      None => []
+    }
+  }
+
+pure func extractChartPoints(container: XmlNode) -> [string] =
+  map(\p. p.val, extractIndexedChartPoints(container))
+
+-- Extract <c:pt idx="..."> elements sorted by numeric idx (works for strCache,
+-- numCache, strLit, and numLit containers).
+pure func extractIndexedChartPoints(container: XmlNode) -> [ChartPoint] {
+  let pts = findAll(container, "c:pt");
+  let indexed = indexChartPoints(pts, 0);
+  sortBy(\a b. a.idx - b.idx, indexed)
+}
+
+pure func indexChartPoints(pts: [XmlNode], fallbackIdx: int) -> [ChartPoint] =
+  match pts {
+    [] => [],
+    pt :: rest => {
+      let idx = match getAttr(pt, "idx") {
+        Some(s) => getOrElse(stringToInt(s), fallbackIdx),
+        None => fallbackIdx
+      };
+      let val = trim(getOrElse(optMap(getText, findFirst(pt, "c:v")), ""));
+      { idx: idx, val: val } :: indexChartPoints(rest, fallbackIdx + 1)
+    }
+  }
+
+-- Extract hierarchical <c:multiLvlStrRef> categories. OOXML stores <c:lvl>
+-- elements innermost-first, with outer group labels often sparse (only at
+-- group start indices). Combine outer-to-inner as "Outer / Inner".
+pure func extractMultiLvlCats(ml: XmlNode) -> [string] {
+  let lvls = findAll(ml, "c:lvl");
+  match lvls {
+    [] => [],
+    _ => {
+      let levelPts = map(extractIndexedChartPoints, lvls);
+      let maxCount = multiLvlCount(ml, levelPts);
+      let outerFirst = reverse(levelPts);
+      map(\i. join(" / ", collectMultiLvlParts(outerFirst, i)), range(0, maxCount))
+    }
+  }
+}
+
+pure func multiLvlCount(ml: XmlNode, levelPts: [[ChartPoint]]) -> int {
+  let maxFromPts = foldl(\acc pts.
+    foldl(\a p. if p.idx + 1 > a then p.idx + 1 else a, acc, pts), 0, levelPts);
+  match findFirst(ml, "c:ptCount") {
+    Some(pc) => match getAttr(pc, "val") {
+      Some(s) => {
+        let n = getOrElse(stringToInt(s), 0);
+        if n > maxFromPts then n else maxFromPts
+      },
+      None => maxFromPts
+    },
+    None => maxFromPts
+  }
+}
+
+pure func collectMultiLvlParts(levels: [[ChartPoint]], i: int) -> [string] =
+  match levels {
+    [] => [],
+    inner :: [] => {
+      let v = lookupChartPointExact(inner, i);
+      if length(v) > 0 then [v] else []
+    },
+    outer :: rest => {
+      let v = lookupChartPointCarry(outer, i, "");
+      let tail = collectMultiLvlParts(rest, i);
+      if length(v) > 0 then v :: tail else tail
+    }
+  }
+
+pure func lookupChartPointExact(pts: [ChartPoint], targetIdx: int) -> string =
+  match pts {
+    [] => "",
+    p :: rest =>
+      if p.idx == targetIdx then p.val
+      else if p.idx > targetIdx then ""
+      else lookupChartPointExact(rest, targetIdx)
+  }
+
+pure func lookupChartPointCarry(pts: [ChartPoint], targetIdx: int, last: string) -> string =
+  match pts {
+    [] => last,
+    p :: rest =>
+      if p.idx <= targetIdx then lookupChartPointCarry(rest, targetIdx, p.val)
+      else last
+  }
+
+pure func buildChartTable(series: [ChartSeries]) -> Block {
+  let cats = firstNonEmptyCats(series);
+  let maxVals = foldl(\acc s.
+    let n = listLength(s.vals) in if n > acc then n else acc, 0, series);
+  let rowCount = if listLength(cats) > maxVals then listLength(cats) else maxVals;
+  let headers = simpleCell("Category") :: map(\s. simpleCell(s.name), series);
+  let rows = map(\i. buildChartRow(i, cats, series), range(0, rowCount));
+  mkTable(rows, headers)
+}
+
+pure func firstNonEmptyCats(series: [ChartSeries]) -> [string] =
+  match series {
+    [] => [],
+    s :: rest => if listLength(s.cats) > 0 then s.cats else firstNonEmptyCats(rest)
+  }
+
+pure func buildChartRow(i: int, cats: [string], series: [ChartSeries]) -> [TableCell] {
+  let catLabel = match nth(cats, i) {
+    Some(c) => c,
+    None => intToStr(i + 1)
+  };
+  simpleCell(catLabel) :: map(\s. simpleCell(getOrElse(nth(s.vals, i), "")), series)
+}
+
+pure func chartTestHelper(xml: string) -> string
+  tests [
+    -- Basic single-series bar chart
+    ("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Q3 Revenue</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart><c:ser><c:tx><c:strRef><c:strCache><c:pt idx=\"0\"><c:v>2026</c:v></c:pt></c:strCache></c:strRef></c:tx><c:cat><c:strRef><c:strCache><c:pt idx=\"0\"><c:v>EMEA</c:v></c:pt><c:pt idx=\"1\"><c:v>APAC</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:pt idx=\"0\"><c:v>42.5</c:v></c:pt><c:pt idx=\"1\"><c:v>31.0</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>", "Q3 Revenue|Category,2026|EMEA=42.5;APAC=31.0"),
+    -- Out-of-order <c:pt idx="..."> points sorted numerically (including idx >= 10)
+    ("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart><c:plotArea><c:barChart><c:ser><c:tx><c:v>Sales</c:v></c:tx><c:cat><c:strLit><c:pt idx=\"2\"><c:v>Q3</c:v></c:pt><c:pt idx=\"0\"><c:v>Q1</c:v></c:pt><c:pt idx=\"1\"><c:v>Q2</c:v></c:pt></c:strLit></c:cat><c:val><c:numLit><c:pt idx=\"1\"><c:v>20</c:v></c:pt><c:pt idx=\"2\"><c:v>30</c:v></c:pt><c:pt idx=\"0\"><c:v>10</c:v></c:pt></c:numLit></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>", "Category,Sales|Q1=10;Q2=20;Q3=30"),
+    -- Multi-series chart with literal caches
+    ("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart><c:plotArea><c:lineChart><c:ser><c:tx><c:v>Actual</c:v></c:tx><c:cat><c:strLit><c:pt idx=\"0\"><c:v>North</c:v></c:pt><c:pt idx=\"1\"><c:v>South</c:v></c:pt></c:strLit></c:cat><c:val><c:numLit><c:pt idx=\"0\"><c:v>12</c:v></c:pt><c:pt idx=\"1\"><c:v>18</c:v></c:pt></c:numLit></c:val></c:ser><c:ser><c:tx><c:v>Budget</c:v></c:tx><c:val><c:numLit><c:pt idx=\"0\"><c:v>10</c:v></c:pt><c:pt idx=\"1\"><c:v>20</c:v></c:pt></c:numLit></c:val></c:ser></c:lineChart></c:plotArea></c:chart></c:chartSpace>", "Category,Actual,Budget|North=12=10;South=18=20"),
+    -- Multi-level category axis (<c:multiLvlStrRef>)
+    ("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart><c:plotArea><c:barChart><c:ser><c:tx><c:v>Rev</c:v></c:tx><c:cat><c:multiLvlStrRef><c:multiLvlStrCache><c:ptCount val=\"4\"/><c:lvl><c:pt idx=\"0\"><c:v>Q1</c:v></c:pt><c:pt idx=\"1\"><c:v>Q2</c:v></c:pt><c:pt idx=\"2\"><c:v>Q1</c:v></c:pt><c:pt idx=\"3\"><c:v>Q2</c:v></c:pt></c:lvl><c:lvl><c:pt idx=\"0\"><c:v>2025</c:v></c:pt><c:pt idx=\"2\"><c:v>2026</c:v></c:pt></c:lvl></c:multiLvlStrCache></c:multiLvlStrRef></c:cat><c:val><c:numCache><c:pt idx=\"0\"><c:v>10</c:v></c:pt><c:pt idx=\"1\"><c:v>12</c:v></c:pt><c:pt idx=\"2\"><c:v>15</c:v></c:pt><c:pt idx=\"3\"><c:v>18</c:v></c:pt></c:numCache></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>", "Category,Rev|2025 / Q1=10;2025 / Q2=12;2026 / Q1=15;2026 / Q2=18")
+  ]
+{
+  let blocks = parsePptxChartXml(xml);
+  join("|", map(\b. match b {
+    TextBlock(t) => t.text,
+    TableBlock(tb) =>
+      "${join(",", map(\c. c.text, tb.headers))}|${join(";", map(\r. join("=", map(\c. c.text, r)), tb.rows))}",
+    _ => ""
+  }, blocks))
+}

@@ -85,9 +85,15 @@
     { name: 'docparse/services/docx_parser', path: 'docparse/services/docx_parser.ail', formats: ['docx'] },
     { name: 'docparse/services/browser_docx', path: 'docparse/services/browser_docx.ail', formats: ['docx'],
       binds: ['parseDocxBody', 'parseDocxSection', 'parseMetadataXml', 'parseDocxBodyWithComments', 'parseDocxComments'] },
+    { name: 'docparse/services/pptx_extras', path: 'docparse/services/pptx_extras.ail', formats: ['pptx'] },
     { name: 'docparse/services/pptx_parser', path: 'docparse/services/pptx_parser.ail', formats: ['pptx'] },
     { name: 'docparse/services/browser_pptx', path: 'docparse/services/browser_pptx.ail', formats: ['pptx'],
-      binds: ['parsePptxSlide', 'orderPptxSlides', 'pptxNotesPartFor', 'parsePptxNotes'] },
+      binds: ['parsePptxSlide', 'parsePptxSlideWithRels', 'orderPptxSlides',
+              'pptxNotesPartFor', 'parsePptxNotes',
+              'pptxCommentTargetsFor', 'parsePptxComments',
+              'pptxChartTargetsFor', 'parsePptxChart',
+              'pptxDiagramTargetsFor', 'parsePptxDiagram',
+              'parsePptxMetadataXml'] },
     { name: 'docparse/services/xlsx_refs', path: 'docparse/services/xlsx_refs.ail', formats: ['xlsx'] },
     { name: 'docparse/services/xlsx_dates', path: 'docparse/services/xlsx_dates.ail', formats: ['xlsx'] },
     { name: 'docparse/services/xlsx_hyperlinks', path: 'docparse/services/xlsx_hyperlinks.ail', formats: ['xlsx'] },
@@ -1006,28 +1012,120 @@
 
     pipelineLog('xml', 'Found ' + slideEntries.length + ' slide(s)');
 
-    for (var i = 0; i < Math.min(slideEntries.length, MAX_SLIDES); i++) {
-      pipelineLog('slide', 'Parsing slide ' + (i + 1) + '/' + slideEntries.length);
-      setStatus('Parsing slide ' + (i + 1) + '/' + slideEntries.length + '...');
-      var xml = await zip.file(slideEntries[i]).async('string');
-      if (xml.length <= MAX_XML_SIZE) {
-        var r = engine.call('parsePptxSlide', xml);
-        if (r.success) allBlocks = allBlocks.concat(safeJsonParse(r.result, []));
-      }
-      // Speaker notes follow their slide, as on the server.
-      allBlocks = allBlocks.concat(await parsePptxSlideNotes(zip, slideEntries[i], i + 1));
+    if (slideEntries.length > MAX_SLIDES) {
+      allBlocks.push({
+        type: 'text',
+        style: 'warning',
+        level: 0,
+        text: 'Browser demo limit: parsed the first ' + MAX_SLIDES + ' of ' + slideEntries.length + ' slides in-browser (WASM). For full-deck processing and larger files, use the AILANG Parse CLI (`docparse deck.pptx`) or API.'
+      });
     }
+
+    // Load comment author tables once (legacy + modern PowerPoint comments)
+    var legacyAuthorsEntry = zip.file('ppt/commentAuthors.xml');
+    var legacyAuthorsXml = legacyAuthorsEntry ? await legacyAuthorsEntry.async('string') : '';
+    var modernAuthorsEntry = zip.file('ppt/authors.xml');
+    var modernAuthorsXml = modernAuthorsEntry ? await modernAuthorsEntry.async('string') : '';
+
+    var limit = Math.min(slideEntries.length, MAX_SLIDES);
+    for (var i = 0; i < limit; i++) {
+      var slideNo = i + 1;
+      pipelineLog('slide', 'Parsing slide ' + slideNo + '/' + slideEntries.length);
+      setStatus('Parsing slide ' + slideNo + '/' + slideEntries.length + '...');
+      var xml = await zip.file(slideEntries[i]).async('string');
+      var relsEntry = zip.file(slideEntries[i].replace(/^ppt\/slides\//, 'ppt/slides/_rels/') + '.rels');
+      var relsXml = relsEntry ? await relsEntry.async('string') : '';
+
+      var slideSections = [];
+      if (xml.length <= MAX_XML_SIZE) {
+        var r = engine.call('parsePptxSlideWithRels', xml, relsXml);
+        if (r.success) slideSections = safeJsonParse(r.result, []);
+      } else {
+        slideSections = [{
+          type: 'section',
+          kind: 'slide',
+          blocks: [{ type: 'text', style: 'warning', level: 0, text: 'Warning: slide ' + slideNo + ' XML exceeded browser size limit.' }]
+        }];
+      }
+      if (slideSections.length === 0) {
+        slideSections = [{ type: 'section', kind: 'slide', blocks: [] }];
+      }
+
+      // SmartArt diagrams and Charts belong inside the slide section, matching CLI.
+      var extraBlocks = await parsePptxSlideExtras(zip, relsXml);
+      if (extraBlocks.length > 0 && slideSections[0] && Array.isArray(slideSections[0].blocks)) {
+        slideSections[0].blocks = slideSections[0].blocks.concat(extraBlocks);
+      }
+
+      allBlocks = allBlocks.concat(slideSections);
+      // Speaker notes and comments follow their slide, as on the server.
+      allBlocks = allBlocks.concat(await parsePptxSlideNotes(zip, relsXml, slideNo));
+      allBlocks = allBlocks.concat(await parsePptxSlideComments(zip, relsXml, xml, slideNo, legacyAuthorsXml, modernAuthorsXml));
+    }
+
+    // Embedded images (ppt/media/*), appended as the CLI orchestrator does.
+    var mediaBlocks = await extractMediaBlocks(zip, 'ppt/media/');
+    if (mediaBlocks.length > 0) {
+      allBlocks = allBlocks.concat(mediaBlocks);
+      pipelineLog('xml', mediaBlocks.length + ' embedded image(s)');
+    }
+
+    // Presentation metadata (docProps/core.xml)
+    var coreEntry = zip.file('docProps/core.xml');
+    if (coreEntry) {
+      pipelineLog('meta', 'Extracting metadata...');
+      var mxml = await coreEntry.async('string');
+      var mr = engine.call('parsePptxMetadataXml', mxml);
+      if (mr.success) {
+        var meta = safeJsonParse(mr.result, {});
+        if (meta.title) updateInfoBar('title', meta.title);
+      }
+    }
+
     return allBlocks;
+  }
+
+  // Extract SmartArt diagrams and DrawingML charts referenced by a slide's rels.
+  async function parsePptxSlideExtras(zip, relsXml) {
+    if (!relsXml) return [];
+    var out = [];
+
+    var dgmRes = engine.call('pptxDiagramTargetsFor', relsXml);
+    if (dgmRes.success && dgmRes.result) {
+      var dgmParts = String(dgmRes.result).split('\n').filter(function (p) { return p.length > 0; });
+      for (var d = 0; d < dgmParts.length; d++) {
+        var dEntry = zip.file(dgmParts[d]);
+        if (!dEntry) continue;
+        var dXml = await dEntry.async('string');
+        if (dXml.length > MAX_XML_SIZE) continue;
+        var dr = engine.call('parsePptxDiagram', dXml);
+        if (dr.success) out = out.concat(safeJsonParse(dr.result, []));
+      }
+    }
+
+    var chartRes = engine.call('pptxChartTargetsFor', relsXml);
+    if (chartRes.success && chartRes.result) {
+      var chartParts = String(chartRes.result).split('\n').filter(function (p) { return p.length > 0; });
+      for (var c = 0; c < chartParts.length; c++) {
+        var cEntry = zip.file(chartParts[c]);
+        if (!cEntry) continue;
+        var cXml = await cEntry.async('string');
+        if (cXml.length > MAX_XML_SIZE) continue;
+        var cr = engine.call('parsePptxChart', cXml);
+        if (cr.success) out = out.concat(safeJsonParse(cr.result, []));
+      }
+    }
+
+    return out;
   }
 
   // The notes part belongs to a slide through the slide's OWN rels — notesSlideN
   // is not slideN's notes once a deck has been reordered or a slide has none —
   // so the part is resolved in AILANG (pptxNotesPartFor), never from the number.
   // slideNo is the deck position, which is what "Slide N" names on the server.
-  async function parsePptxSlideNotes(zip, slideEntry, slideNo) {
-    var relsEntry = zip.file(slideEntry.replace(/^ppt\/slides\//, 'ppt/slides/_rels/') + '.rels');
-    if (!relsEntry) return [];
-    var part = engine.call('pptxNotesPartFor', await relsEntry.async('string'));
+  async function parsePptxSlideNotes(zip, relsXml, slideNo) {
+    if (!relsXml) return [];
+    var part = engine.call('pptxNotesPartFor', relsXml);
     if (!part.success || !part.result) return [];
     var notesEntry = zip.file(String(part.result));
     if (!notesEntry) return [];
@@ -1035,6 +1133,24 @@
     if (notesXml.length > MAX_XML_SIZE) return [];
     var r = engine.call('parsePptxNotes', notesXml, slideNo);
     return r.success ? safeJsonParse(r.result, []) : [];
+  }
+
+  // Slide comments (legacy ppt/comments/comment*.xml + modern modernComment_*.xml)
+  async function parsePptxSlideComments(zip, relsXml, slideXml, slideNo, legacyAuthorsXml, modernAuthorsXml) {
+    if (!relsXml) return [];
+    var targetsRes = engine.call('pptxCommentTargetsFor', relsXml);
+    if (!targetsRes.success || !targetsRes.result) return [];
+    var targets = String(targetsRes.result).split('\n').filter(function (p) { return p.length > 0; });
+    var out = [];
+    for (var i = 0; i < targets.length; i++) {
+      var cEntry = zip.file(targets[i]);
+      if (!cEntry) continue;
+      var cXml = await cEntry.async('string');
+      if (cXml.length > MAX_XML_SIZE) continue;
+      var r = engine.call('parsePptxComments', cXml, legacyAuthorsXml, modernAuthorsXml, slideXml, slideNo);
+      if (r.success) out = out.concat(safeJsonParse(r.result, []));
+    }
+    return out;
   }
 
   // ── XLSX parsing ──
@@ -1603,6 +1719,31 @@
   }
 
   // ── PPTX preview with slide cards ──
+  function safeHref(url) {
+    if (typeof url !== 'string') return null;
+    var trimmed = url.trim();
+    return /^(https?:\/\/|mailto:)/i.test(trimmed) ? trimmed : null;
+  }
+
+  function renderRunsHtml(runs, fallbackText) {
+    if (!Array.isArray(runs) || runs.length === 0) return escHtml(fallbackText || '');
+    return runs.map(function (r) {
+      var html = escHtml(r && r.text != null ? String(r.text) : '');
+      if (!html) return '';
+      if (r.code) html = '<code>' + html + '</code>';
+      if (r.bold) html = '<strong>' + html + '</strong>';
+      if (r.italic) html = '<em>' + html + '</em>';
+      if (r.underline) html = '<u>' + html + '</u>';
+      if (r.strike) html = '<s>' + html + '</s>';
+      var href = safeHref(r.href);
+      if (href) {
+        var escUrl = escHtml(href).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        html = '<a href="' + escUrl + '" target="_blank" rel="noopener noreferrer">' + html + '</a>';
+      }
+      return html;
+    }).join('');
+  }
+
   async function renderPptxPreview(buffer, container) {
     if (!engine) {
       container.innerHTML = '<div class="office-preview-fallback">Loading WASM for preview...</div>';
@@ -1614,29 +1755,44 @@
       var slideEntries = await orderPptxSlideEntries(zip, Object.keys(zip.files)
         .filter(function (e) { return e.match(/^ppt\/slides\/slide\d+\.xml$/) && e.indexOf('_rels') === -1; }));
 
+      var legacyAuthorsEntry = zip.file('ppt/commentAuthors.xml');
+      var legacyAuthorsXml = legacyAuthorsEntry ? await legacyAuthorsEntry.async('string') : '';
+      var modernAuthorsEntry = zip.file('ppt/authors.xml');
+      var modernAuthorsXml = modernAuthorsEntry ? await modernAuthorsEntry.async('string') : '';
+
       var slides = [];
       for (var i = 0; i < Math.min(slideEntries.length, MAX_SLIDES); i++) {
         var xml = await zip.file(slideEntries[i]).async('string');
+        var relsEntry = zip.file(slideEntries[i].replace(/^ppt\/slides\//, 'ppt/slides/_rels/') + '.rels');
+        var relsXml = relsEntry ? await relsEntry.async('string') : '';
         if (xml && engine) {
-          var r = engine.call('parsePptxSlide', xml);
-          if (r.success) slides.push(safeJsonParse(r.result, []));
+          var r = engine.call('parsePptxSlideWithRels', xml, relsXml);
+          var sBlocks = r.success ? safeJsonParse(r.result, []) : [];
+          var extras = await parsePptxSlideExtras(zip, relsXml);
+          if (extras.length > 0 && sBlocks[0] && Array.isArray(sBlocks[0].blocks)) {
+            sBlocks[0].blocks = sBlocks[0].blocks.concat(extras);
+          }
+          var notes = await parsePptxSlideNotes(zip, relsXml, i + 1);
+          var comments = await parsePptxSlideComments(zip, relsXml, xml, i + 1, legacyAuthorsXml, modernAuthorsXml);
+          slides.push({ blocks: sBlocks, notes: notes, comments: comments });
         }
       }
 
       var html = '<div class="pptx-slides">';
-      slides.forEach(function (slideBlocks, i) {
+      slides.forEach(function (slideObj, i) {
+        var blocks = Array.isArray(slideObj.blocks) ? slideObj.blocks : [slideObj.blocks];
+        var isHidden = blocks.length > 0 && blocks[0] && blocks[0].type === 'section' && blocks[0].name === 'Hidden';
         html += '<div class="pptx-slide">';
-        html += '<div class="pptx-slide-number">Slide ' + (i + 1) + '</div>';
+        html += '<div class="pptx-slide-number">Slide ' + (i + 1) + (isHidden ? ' \u00B7 Hidden' : '') + '</div>';
         html += '<div class="pptx-slide-content">';
-        var blocks = Array.isArray(slideBlocks) ? slideBlocks : [slideBlocks];
         blocks.forEach(function (block) {
           var innerBlocks = (block.type === 'section' && block.blocks) ? block.blocks : [block];
           innerBlocks.forEach(function (b) {
             if (b.type === 'heading') {
               var level = Math.min(b.level || 2, 4);
-              html += '<h' + level + '>' + escHtml(b.text || '') + '</h' + level + '>';
+              html += '<h' + level + '>' + renderRunsHtml(b.runs, b.text || '') + '</h' + level + '>';
             } else if (b.type === 'text' && (b.text || '').trim()) {
-              html += '<p>' + escHtml(b.text) + '</p>';
+              html += '<p>' + renderRunsHtml(b.runs, b.text) + '</p>';
             } else if (b.type === 'list') {
               var tag = b.ordered ? 'ol' : 'ul';
               html += '<' + tag + '>';
@@ -1647,8 +1803,38 @@
             }
           });
         });
+        if (slideObj.notes && slideObj.notes.length > 0) {
+          var noteTexts = [];
+          slideObj.notes.forEach(function (ns) {
+            (ns.blocks || []).forEach(function (nb) {
+              if (nb.text && nb.text.trim()) noteTexts.push(nb.text.trim());
+            });
+          });
+          if (noteTexts.length > 0) {
+            html += '<div class="pptx-slide-notes" style="margin-top:10px;padding:8px 10px;border-top:1px dashed var(--border);font-size:12px;opacity:0.85;"><strong>Speaker notes:</strong> ' + escHtml(noteTexts.join('\n')) + '</div>';
+          }
+        }
+        if (slideObj.comments && slideObj.comments.length > 0) {
+          var commentItems = [];
+          slideObj.comments.forEach(function (c) {
+            var cText = (c && c.text) ? String(c.text).trim() : '';
+            if (!cText && c && Array.isArray(c.blocks)) {
+              cText = c.blocks.map(function (cb) { return cb && cb.text ? String(cb.text).trim() : ''; }).filter(Boolean).join(' ');
+            }
+            if (cText) {
+              var author = c && c.author ? escHtml(c.author) : 'Comment';
+              commentItems.push('<div><strong>' + author + ':</strong> ' + escHtml(cText) + '</div>');
+            }
+          });
+          if (commentItems.length > 0) {
+            html += '<div class="pptx-slide-comments" style="margin-top:8px;padding:8px 10px;border-top:1px dashed var(--border);border-left:2px solid var(--dp-blue);background:rgba(37,99,235,0.04);font-size:12px;opacity:0.9;"><strong>Comments:</strong>' + commentItems.join('') + '</div>';
+          }
+        }
         html += '</div></div>';
       });
+      if (slideEntries.length > MAX_SLIDES) {
+        html += '<div class="office-preview-fallback" style="margin-top:12px;">Showing first ' + MAX_SLIDES + ' of ' + slideEntries.length + ' slides in browser preview. Use the CLI (<code>docparse deck.pptx</code>) or API for full-deck processing.</div>';
+      }
       html += '</div>';
       container.innerHTML = html;
     } catch (err) {

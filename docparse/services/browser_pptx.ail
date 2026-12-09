@@ -1,11 +1,14 @@
 module docparse/services/browser_pptx
 
-import std/json (encode, ja)
+import std/json (encode, ja, jo, kv, js)
 import std/string (length, join, split)
 import std/list (filter)
 import std/result (Ok, Err)
+import std/xml (parseLenient, findFirst, getText)
+import std/option (map as optMap, getOrElse)
 import docparse/types/document (mkSection)
-import docparse/services/pptx_parser (parsePptxContentXml, extractSlideBlocks, pptxNotesPart, pptxNotesSection)
+import docparse/services/pptx_parser (parsePptxContentXml, extractSlideBlocks, extractSlideBlocksWithRels, pptxSlideSection, pptxNotesPart, pptxNotesSection, pptxCommentTargets, pptxParseCommentsXml)
+import docparse/services/pptx_extras (pptxChartTargets, pptxDiagramTargets, parsePptxChartXml, parsePptxDiagramXml)
 import docparse/services/zip_extract (pptxOrderSlideEntries)
 import docparse/services/output_formatter (blocksToJson)
 
@@ -18,13 +21,17 @@ import docparse/services/output_formatter (blocksToJson)
 -- in; the parsing is the same AILANG the CLI runs.
 
 -- Parse a single PPTX slide XML -> JSON array of blocks
-export pure func parsePptxSlide(slideXml: string) -> string {
+export pure func parsePptxSlide(slideXml: string) -> string =
+  parsePptxSlideWithRels(slideXml, "")
+
+-- Parse a single PPTX slide XML + its slide rels (for hyperlinks) -> JSON array of blocks
+export pure func parsePptxSlideWithRels(slideXml: string, relsXml: string) -> string {
   if length(slideXml) == 0 then encode(ja([]))
   else match parsePptxContentXml(slideXml) {
     -- An empty slide still gets its section, as in pptx_parser: dropping it
     -- shifted every later slide down one position.
-    Ok(root) => encode(ja(blocksToJson([mkSection("slide", extractSlideBlocks(root))]))),
-    Err(_) => encode(ja([]))
+    Ok(root) => encode(ja(blocksToJson([pptxSlideSection(root, extractSlideBlocksWithRels(root, relsXml))]))),
+    Err(_) => encode(ja(blocksToJson([mkSection("slide", [])])))
   }
 }
 
@@ -48,3 +55,43 @@ export pure func pptxNotesPartFor(slideRelsXml: string) -> string =
 -- section. slideNo is the slide's DECK position (1-based), as on the server.
 export pure func parsePptxNotes(notesXml: string, slideNo: int) -> string =
   encode(ja(blocksToJson(pptxNotesSection(notesXml, slideNo))))
+
+-- Newline-joined ZIP paths of a slide's comment parts (legacy or modern).
+export pure func pptxCommentTargetsFor(slideRelsXml: string) -> string =
+  join("\n", pptxCommentTargets(slideRelsXml))
+
+-- Parse a slide comment part (legacy or modern) -> JSON array of comment blocks.
+export pure func parsePptxComments(commentXml: string, legacyAuthorsXml: string,
+                                   modernAuthorsXml: string, slideXml: string,
+                                   slideNo: int) -> string =
+  encode(ja(blocksToJson(pptxParseCommentsXml(commentXml, legacyAuthorsXml, modernAuthorsXml, slideXml, slideNo))))
+
+-- Newline-joined ZIP paths of a slide's DrawingML chart parts.
+export pure func pptxChartTargetsFor(slideRelsXml: string) -> string =
+  join("\n", pptxChartTargets(slideRelsXml))
+
+-- Parse a chart XML part -> JSON array of blocks (chart title + data table).
+export pure func parsePptxChart(chartXml: string) -> string =
+  encode(ja(blocksToJson(parsePptxChartXml(chartXml))))
+
+-- Newline-joined ZIP paths of a slide's SmartArt diagram data parts.
+export pure func pptxDiagramTargetsFor(slideRelsXml: string) -> string =
+  join("\n", pptxDiagramTargets(slideRelsXml))
+
+-- Parse a SmartArt diagram data XML part -> JSON array of text blocks.
+export pure func parsePptxDiagram(diagramXml: string) -> string =
+  encode(ja(blocksToJson(parsePptxDiagramXml(diagramXml))))
+
+-- Parse docProps/core.xml metadata -> JSON object {title, author, created, modified}
+export pure func parsePptxMetadataXml(coreXml: string) -> string {
+  if length(coreXml) == 0 then encode(jo([]))
+  else match parseLenient(coreXml) {
+    Ok(root) => encode(jo([
+      kv("title", js(getOrElse(optMap(getText, findFirst(root, "dc:title")), ""))),
+      kv("author", js(getOrElse(optMap(getText, findFirst(root, "dc:creator")), ""))),
+      kv("created", js(getOrElse(optMap(getText, findFirst(root, "dcterms:created")), ""))),
+      kv("modified", js(getOrElse(optMap(getText, findFirst(root, "dcterms:modified")), "")))
+    ])),
+    Err(_) => encode(jo([]))
+  }
+}

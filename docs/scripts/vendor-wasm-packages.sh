@@ -104,6 +104,7 @@ MODULES=(
   "services/zip_extract.ail"
   "services/omml.ail"
   "services/docx_parser.ail"
+  "services/pptx_extras.ail"
   "services/pptx_parser.ail"
   "services/xlsx_refs.ail"
   "services/xlsx_dates.ail"

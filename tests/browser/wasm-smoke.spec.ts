@@ -332,3 +332,54 @@ test("workbench XLSX: hyperlink targets stay on their sheet and sparse source ce
   expect(warnings).toHaveLength(want.warnings.length);
   for (const warning of want.warnings) expect(warnings.some((text: string) => text.includes(warning)), warning).toBe(true);
 });
+
+// ── PPTX WASM parity: comments, SmartArt, and table rowSpan ─────────────────
+
+test("workbench PPTX: modern comments extracted with author and text", async ({ page }) => {
+  test.setTimeout(180_000);
+  const blocks = await parseOnWorkbench(
+    page,
+    "data/test_files/challenge/challenge_pptx_modern_comments.pptx",
+  );
+  const comments = blocks.filter((b) => b.type === "comment");
+  expect(comments.length).toBeGreaterThan(0);
+  for (const c of comments) {
+    expect(String(c.author ?? "").trim().length, "comment author").toBeGreaterThan(0);
+    expect(String(c.text ?? "").trim().length, "comment text").toBeGreaterThan(0);
+  }
+});
+
+test("workbench PPTX: legacy comments extracted with author and text", async ({ page }) => {
+  test.setTimeout(180_000);
+  const blocks = await parseOnWorkbench(page, "data/test_files/poi_comment.pptx");
+  const comments = blocks.filter((b) => b.type === "comment");
+  expect(comments.length).toBeGreaterThan(0);
+  for (const c of comments) {
+    expect(String(c.author ?? "").trim().length, "comment author").toBeGreaterThan(0);
+    expect(String(c.text ?? "").trim().length, "comment text").toBeGreaterThan(0);
+  }
+});
+
+test("workbench PPTX: SmartArt diagram text extracted on Slide 4", async ({ page }) => {
+  test.setTimeout(180_000);
+  const blocks = await parseOnWorkbench(page, "data/test_files/pandoc_basic.pptx");
+  const slides = blocks.filter((b) => b.type === "section" && b.kind === "slide");
+  expect(slides.length).toBeGreaterThanOrEqual(4);
+  const texts = (slides[3].blocks ?? []).map((b: any) => b.text ?? "");
+  for (const needle of ["First", "Second", "and yet again"]) {
+    expect(texts, `Slide 4 missing SmartArt text ${JSON.stringify(needle)}`).toContain(needle);
+  }
+});
+
+test("workbench PPTX: merged table header preserves colSpan and rowSpan", async ({ page }) => {
+  test.setTimeout(180_000);
+  const blocks = await parseOnWorkbench(page, "data/test_files/python_pptx_table.pptx");
+  const slides = blocks.filter((b) => b.type === "section" && b.kind === "slide");
+  expect(slides.length).toBeGreaterThanOrEqual(2);
+  const table = (slides[1].blocks ?? []).find((b: any) => b.type === "table");
+  expect(table, "Slide 2 missing table").toBeTruthy();
+  const headerCell = table.headers?.[0];
+  expect(headerCell, "Slide 2 table missing first header cell").toBeTruthy();
+  expect(headerCell.colSpan).toBe(2);
+  expect(headerCell.rowSpan).toBe(2);
+});

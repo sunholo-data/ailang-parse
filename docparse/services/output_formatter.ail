@@ -286,7 +286,7 @@ export pure func cellsToJson(cells: [TableCell]) -> [Json]
 -- Merged/spanned/coloured/formatted cells use the object form. fill/color are emitted
 -- only when set, so a file without colour produces byte-identical JSON.
 export pure func cellToJson(cell: TableCell) -> Json {
-  if cell.colSpan == 1 && not cell.merged && length(cell.scope) == 0
+  if cell.colSpan == 1 && cell.rowSpan <= 1 && not cell.merged && length(cell.scope) == 0
        && length(cell.align) == 0 && length(cell.fill) == 0 && length(cell.color) == 0
        && length(cell.formula) == 0
        && listLength(cell.runs) == 0
@@ -297,9 +297,12 @@ export pure func cellToJson(cell: TableCell) -> Json {
       kv("colSpan", jnum(intToFloat(cell.colSpan))),
       kv("merged", jb(cell.merged))
     ];
+    let withRowSpan = if cell.rowSpan > 1
+                      then concat(base, [kv("rowSpan", jnum(intToFloat(cell.rowSpan)))])
+                      else base;
     let withScope = if length(cell.scope) > 0
-                    then concat(base, [kv("scope", js(cell.scope))])
-                    else base;
+                    then concat(withRowSpan, [kv("scope", js(cell.scope))])
+                    else withRowSpan;
     let withAlign = if length(cell.align) > 0
                     then concat(withScope, [kv("align", js(cell.align))])
                     else withScope;
