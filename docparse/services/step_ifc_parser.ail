@@ -323,8 +323,11 @@ pure func parsePointCoords(st: StepState, args: [string]) -> StepState {
 }
 
 -- Entities retained in the semantic index (skipping high-volume geometric noise).
-pure func shouldRetainEntity(kind: string, args: [string]) -> bool =
-  if kind == "IFCCARTESIANPOINT" || kind == "CARTESIAN_POINT" ||
+-- Geometry-only entities: never retained (the bounding box is folded in as
+-- they stream past). Its own predicate keeps shouldRetainEntity inside the
+-- in-browser type-check budget (tests/browser/module-budget.spec.ts).
+pure func stepIsGeometryOnly(kind: string) -> bool =
+  kind == "IFCCARTESIANPOINT" || kind == "CARTESIAN_POINT" ||
      kind == "IFCDIRECTION" || kind == "DIRECTION" ||
      kind == "IFCAXIS2PLACEMENT3D" || kind == "AXIS2_PLACEMENT_3D" ||
      kind == "IFCLOCALPLACEMENT" || kind == "IFCPOLYLINE" ||
@@ -334,6 +337,9 @@ pure func shouldRetainEntity(kind: string, args: [string]) -> bool =
      kind == "EDGE_CURVE" || kind == "ORIENTED_EDGE" || kind == "EDGE_LOOP" ||
      kind == "FACE_OUTER_BOUND" || kind == "ADVANCED_FACE" || kind == "LINE" ||
      kind == "VECTOR" || kind == "PLANE" || kind == "CIRCLE"
+
+pure func shouldRetainEntity(kind: string, args: [string]) -> bool =
+  if stepIsGeometryOnly(kind)
   then false
   else
     startsWith(kind, "IFCPROJECT") || startsWith(kind, "IFCSITE") ||
@@ -355,6 +361,20 @@ pure func bumpCount(st: StepState, kind: string) -> StepState =
     None => { st | counts: mapInsert(st.counts, kind, 1), countOrder: kind :: st.countOrder }
   }
 
+-- FILE_NAME(name, time_stamp, (authors), (organizations), preprocessor, originating_system, …)
+pure func stepApplyFileName(st: StepState, args: [string]) -> StepState {
+  let app = decodeStepString(nthStr(args, 5));
+  { st | fileName: decodeStepString(nthStr(args, 0)),
+         timestamp: decodeStepString(nthStr(args, 1)),
+         author: stepJoinNonEmpty(stepSplitArgs(stripParens(nthStr(args, 2)))),
+         org: stepJoinNonEmpty(stepSplitArgs(stripParens(nthStr(args, 3)))),
+         app: if length(app) > 0 then app else decodeStepString(nthStr(args, 4)) }
+}
+
+-- Decoded, non-empty values joined with ", ".
+pure func stepJoinNonEmpty(raw: [string]) -> string =
+  join(", ", filter(\s. length(s) > 0, map(decodeStepString, raw)))
+
 pure func parseHeaderStmt(st: StepState, stmt: string) -> StepState {
   let lp = find(stmt, "(");
   if lp <= 0 || not endsWith(stmt, ")") then st
@@ -365,18 +385,7 @@ pure func parseHeaderStmt(st: StepState, stmt: string) -> StepState {
       let descs = stepSplitArgs(stripParens(nthStr(args, 0)));
       { st | fileDesc: join("; ", map(decodeStepString, descs)) }
     }
-    else if head == "FILE_NAME" then {
-      let fn = decodeStepString(nthStr(args, 0));
-      let ts = decodeStepString(nthStr(args, 1));
-      let authors = stepSplitArgs(stripParens(nthStr(args, 2)));
-      let orgs = stepSplitArgs(stripParens(nthStr(args, 3)));
-      let app = decodeStepString(nthStr(args, 5));
-      let app2 = if length(app) > 0 then app else decodeStepString(nthStr(args, 4));
-      { st | fileName: fn, timestamp: ts,
-             author: join(", ", filter(\s. length(s) > 0, map(decodeStepString, authors))),
-             org: join(", ", filter(\s. length(s) > 0, map(decodeStepString, orgs))),
-             app: app2 }
-    }
+    else if head == "FILE_NAME" then stepApplyFileName(st, args)
     else if head == "FILE_SCHEMA" then {
       let schemas = stepSplitArgs(stripParens(nthStr(args, 0)));
       { st | schema: decodeStepString(nthStr(schemas, 0)) }
@@ -540,139 +549,153 @@ pure func isIfcElementKind(k: string) -> bool =
 
 pure func extractIfcPropRows(ents: [StepEntity], entMap: Map[int, StepEntity]) -> [[TableCell]] =
   foldl(\acc e.
-    if e.kind == "IFCRELDEFINESBYPROPERTIES" then {
-      let relIds = parseRefList(nthStr(e.args, 4));
-      let psetOpt = match parseRefId(nthStr(e.args, 5)) {
-        Some(pid) => mapLookup(entMap, pid),
-        None => None
-      };
-      match psetOpt {
-        None => acc,
-        Some(pset) => {
-          let psetName = decodeStepString(nthStr(pset.args, 2));
-          let propIds = if pset.kind == "IFCPROPERTYSET" then parseRefList(nthStr(pset.args, 4))
-            else if pset.kind == "IFCELEMENTQUANTITY" then parseRefList(nthStr(pset.args, 5))
-            else [];
-          let elemNames = map(\rid. match mapLookup(entMap, rid) {
-            Some(el) => {
-              let n = decodeStepString(nthStr(el.args, 2));
-              if length(n) > 0 then n else "${el.kind}#${show(rid)}"
-            },
-            None => "#${show(rid)}"
-          }, take(4, relIds));
-          let elemLabel = join(", ", elemNames);
-          foldl(\rows propId. match mapLookup(entMap, propId) {
-            None => rows,
-            Some(pe) =>
-              if pe.kind == "IFCPROPERTYSINGLEVALUE" then {
-                let pName = decodeStepString(nthStr(pe.args, 0));
-                let pVal = unwrapStepTypedValue(nthStr(pe.args, 2));
-                concat(rows, [[simpleCell(elemLabel), simpleCell(psetName), simpleCell(pName), simpleCell(pVal)]])
-              }
-              else if startsWith(pe.kind, "IFCQUANTITY") then {
-                let qName = decodeStepString(nthStr(pe.args, 0));
-                let qVal = unwrapStepTypedValue(nthStr(pe.args, 3));
-                concat(rows, [[simpleCell(elemLabel), simpleCell(psetName), simpleCell(qName), simpleCell(qVal)]])
-              }
-              else rows
-          }, acc, propIds)
-        }
-      }
-    }
+    if e.kind == "IFCRELDEFINESBYPROPERTIES" then ifcRelPropRows(acc, e, entMap)
     else acc, [], ents)
 
+-- Rows for one IFCRELDEFINESBYPROPERTIES: every property or quantity of its
+-- property set, labelled with (up to four of) the elements it applies to.
+pure func ifcRelPropRows(acc: [[TableCell]], e: StepEntity, entMap: Map[int, StepEntity]) -> [[TableCell]] {
+  let psetOpt = match parseRefId(nthStr(e.args, 5)) {
+    Some(pid) => mapLookup(entMap, pid),
+    None => None
+  };
+  match psetOpt {
+    None => acc,
+    Some(pset) => {
+      let psetName = decodeStepString(nthStr(pset.args, 2));
+      let propIds = if pset.kind == "IFCPROPERTYSET" then parseRefList(nthStr(pset.args, 4))
+        else if pset.kind == "IFCELEMENTQUANTITY" then parseRefList(nthStr(pset.args, 5))
+        else [];
+      let elemLabel = join(", ", map(\rid. ifcElementLabel(rid, entMap), take(4, parseRefList(nthStr(e.args, 4)))));
+      foldl(\rows propId. ifcAddPropRow(rows, propId, elemLabel, psetName, entMap), acc, propIds)
+    }
+  }
+}
+
+pure func ifcElementLabel(rid: int, entMap: Map[int, StepEntity]) -> string =
+  match mapLookup(entMap, rid) {
+    Some(el) => {
+      let n = decodeStepString(nthStr(el.args, 2));
+      if length(n) > 0 then n else "${el.kind}#${show(rid)}"
+    },
+    None => "#${show(rid)}"
+  }
+
+pure func ifcAddPropRow(rows: [[TableCell]], propId: int, elemLabel: string, psetName: string, entMap: Map[int, StepEntity]) -> [[TableCell]] =
+  match mapLookup(entMap, propId) {
+    None => rows,
+    Some(pe) =>
+      if pe.kind == "IFCPROPERTYSINGLEVALUE" then
+        concat(rows, [[simpleCell(elemLabel), simpleCell(psetName), simpleCell(decodeStepString(nthStr(pe.args, 0))), simpleCell(unwrapStepTypedValue(nthStr(pe.args, 2)))]])
+      else if startsWith(pe.kind, "IFCQUANTITY") then
+        concat(rows, [[simpleCell(elemLabel), simpleCell(psetName), simpleCell(decodeStepString(nthStr(pe.args, 0))), simpleCell(unwrapStepTypedValue(nthStr(pe.args, 3)))]])
+      else rows
+  }
+
+-- projectIfc and projectStep build each output section in its own typed
+-- helper. Written as one function each, they cost 83k and 76k of the
+-- module's 241k in-browser type-check steps (CI ceiling 100k,
+-- tests/browser/module-budget.spec.ts). Output is unchanged.
 pure func projectIfc(st: StepState) -> StepIfcParseResult {
-  let ids = reverse(st.entityIds);
-  let ents = reverse(foldl(\acc id. match mapLookup(st.entities, id) { Some(e) => e :: acc, None => acc }, [], ids));
+  let ents = stepOrderedEntities(st);
   let projEnt = foldl(\found e. if length(found) == 0 && e.kind == "IFCPROJECT" then decodeStepString(nthStr(e.args, 2)) else found, "", ents);
   let title = if length(projEnt) > 0 then projEnt else st.fileName;
   let meta = { title: title, author: st.author, created: st.timestamp, modified: "", pageCount: 1 };
+  let blocks = concat([ifcHeaderSection(st, title, collectIfcUnits(st, ents))],
+    concat(ifcSpatialBlocks(ents),
+    concat(ifcElementBlocks(ents, st.entities),
+    concat(ifcPropBlocks(ents, st.entities), [ifcInventorySection(st)]))));
+  { format: "ifc", metadata: meta, blocks: blocks, warnings: [] }
+}
 
-  let units = collectIfcUnits(st, ents);
-  let headerSec = mkSection("ifc-header", [
+-- Parsed entities in file order.
+pure func stepOrderedEntities(st: StepState) -> [StepEntity] =
+  reverse(foldl(\acc id. match mapLookup(st.entities, id) { Some(e) => e :: acc, None => acc }, [], reverse(st.entityIds)))
+
+-- A two-cell metadata row, and one that shows an entity-class count.
+pure func stepKvRow(label: string, value: string) -> [TableCell] = [simpleCell(label), simpleCell(value)]
+
+pure func stepCountRow(st: StepState, label: string, kind: string) -> [TableCell] =
+  stepKvRow(label, show(getCount(st, kind)))
+
+pure func ifcHeaderSection(st: StepState, title: string, units: string) -> Block =
+  mkSection("ifc-header", [
     mkHeading("BIM Model Metadata", 2),
     mkTable([
-      [simpleCell("IFC Schema"), simpleCell(st.schema)],
-      [simpleCell("Project Name"), simpleCell(title)],
-      [simpleCell("Authoring Application"), simpleCell(st.app)],
-      [simpleCell("Timestamp"), simpleCell(st.timestamp)],
-      [simpleCell("Units"), simpleCell(units)],
-      [simpleCell("Total Entities"), simpleCell(show(stepEntityCountNonNeg(st.totalEntities)))]
-    ], [simpleCell("Property"), simpleCell("Value")])
-  ]);
+      stepKvRow("IFC Schema", st.schema),
+      stepKvRow("Project Name", title),
+      stepKvRow("Authoring Application", st.app),
+      stepKvRow("Timestamp", st.timestamp),
+      stepKvRow("Units", units),
+      stepKvRow("Total Entities", show(stepEntityCountNonNeg(st.totalEntities)))
+    ], stepKvRow("Property", "Value"))
+  ])
 
-  let spatialEnts = filter(\e. isIfcSpatialKind(e.kind), ents);
-  let spatialBlocks = match spatialEnts {
-    [] => [],
-    _ => {
-      let rows = map(\e. {
-        let elev = if e.kind == "IFCBUILDINGSTOREY" then trim(nthStr(e.args, 9)) else "";
-        let cleanElev = if elev == "$" then "" else elev;
-        [
-          simpleCell(e.kind),
-          simpleCell(decodeStepString(nthStr(e.args, 2))),
-          simpleCell(decodeStepString(nthStr(e.args, 7))),
-          simpleCell(cleanElev)
-        ]
-      }, spatialEnts);
-      [mkSection("ifc-spatial", [
-        mkHeading("Spatial Hierarchy & Storeys", 2),
-        mkTable(rows, [simpleCell("IFC Class"), simpleCell("Name"), simpleCell("LongName"), simpleCell("Elevation")])
-      ])]
-    }
-  };
+pure func ifcSpatialRow(e: StepEntity) -> [TableCell] {
+  let elev = if e.kind == "IFCBUILDINGSTOREY" then trim(nthStr(e.args, 9)) else "";
+  let cleanElev = if elev == "$" then "" else elev;
+  [
+    simpleCell(e.kind),
+    simpleCell(decodeStepString(nthStr(e.args, 2))),
+    simpleCell(decodeStepString(nthStr(e.args, 7))),
+    simpleCell(cleanElev)
+  ]
+}
 
-  let containerMap = buildContainmentMap(ents, st.entities);
-  let matMap = buildMaterialMap(ents, st.entities);
-  let elemEnts = filter(\e. isIfcElementKind(e.kind), ents);
-  let elemBlocks = match elemEnts {
+pure func ifcSpatialBlocks(ents: [StepEntity]) -> [Block] =
+  match filter(\e. isIfcSpatialKind(e.kind), ents) {
     [] => [],
-    _ => {
-      let shown = take(500, elemEnts);
-      let rows = map(\e. {
-        let cont = match mapLookup(containerMap, e.id) { Some(c) => c, None => "" };
-        let mat = match mapLookup(matMap, e.id) { Some(m) => m, None => "" };
-        [
-          simpleCell(cont),
-          simpleCell(e.kind),
-          simpleCell(decodeStepString(nthStr(e.args, 0))),
-          simpleCell(decodeStepString(nthStr(e.args, 2))),
-          simpleCell(decodeStepString(nthStr(e.args, 4))),
-          simpleCell(mat)
-        ]
-      }, shown);
-      [mkSection("ifc-elements", [
-        mkHeading("Building & MEP Elements", 2),
-        mkTable(rows, [
-          simpleCell("Storey / Container"), simpleCell("IFC Class"), simpleCell("GlobalId"),
-          simpleCell("Name"), simpleCell("ObjectType"), simpleCell("Material")
-        ])
-      ])]
-    }
-  };
+    spatialEnts => [mkSection("ifc-spatial", [
+      mkHeading("Spatial Hierarchy & Storeys", 2),
+      mkTable(map(ifcSpatialRow, spatialEnts), [simpleCell("IFC Class"), simpleCell("Name"), simpleCell("LongName"), simpleCell("Elevation")])
+    ])]
+  }
 
-  let propRows = extractIfcPropRows(ents, st.entities);
-  let propBlocks = match propRows {
+pure func ifcElementRow(e: StepEntity, containerMap: Map[int, string], matMap: Map[int, string]) -> [TableCell] =
+  [
+    simpleCell(match mapLookup(containerMap, e.id) { Some(c) => c, None => "" }),
+    simpleCell(e.kind),
+    simpleCell(decodeStepString(nthStr(e.args, 0))),
+    simpleCell(decodeStepString(nthStr(e.args, 2))),
+    simpleCell(decodeStepString(nthStr(e.args, 4))),
+    simpleCell(match mapLookup(matMap, e.id) { Some(m) => m, None => "" })
+  ]
+
+pure func ifcElementBlocks(ents: [StepEntity], entities: Map[int, StepEntity]) -> [Block] {
+  let containerMap = buildContainmentMap(ents, entities);
+  let matMap = buildMaterialMap(ents, entities);
+  match filter(\e. isIfcElementKind(e.kind), ents) {
     [] => [],
-    _ => [mkSection("ifc-properties", [
+    elemEnts => [mkSection("ifc-elements", [
+      mkHeading("Building & MEP Elements", 2),
+      mkTable(map(\e. ifcElementRow(e, containerMap, matMap), take(500, elemEnts)), [
+        simpleCell("Storey / Container"), simpleCell("IFC Class"), simpleCell("GlobalId"),
+        simpleCell("Name"), simpleCell("ObjectType"), simpleCell("Material")
+      ])
+    ])]
+  }
+}
+
+pure func ifcPropBlocks(ents: [StepEntity], entities: Map[int, StepEntity]) -> [Block] =
+  match extractIfcPropRows(ents, entities) {
+    [] => [],
+    propRows => [mkSection("ifc-properties", [
       mkHeading("Property Sets & Quantities", 2),
       mkTable(take(500, propRows), [
         simpleCell("Element"), simpleCell("Property / Quantity Set"), simpleCell("Property"), simpleCell("Value")
       ])
     ])]
-  };
+  }
 
+pure func ifcInventorySection(st: StepState) -> Block {
   let invRows = concat(
     [[simpleCell("3D Coordinate Bounding Box"), simpleCell(fmtBbox(st))]],
     map(\k. [simpleCell(k), simpleCell(show(getCount(st, k)))], take(30, reverse(st.countOrder)))
   );
-  let invSec = mkSection("ifc-inventory", [
+  mkSection("ifc-inventory", [
     mkHeading("Entity Class Inventory & Extents", 2),
     mkTable(invRows, [simpleCell("Entity Class / Metric"), simpleCell("Count / Value")])
-  ]);
-
-  let blocks = concat([headerSec], concat(spatialBlocks, concat(elemBlocks, concat(propBlocks, [invSec]))));
-  { format: "ifc", metadata: meta, blocks: blocks, warnings: [] }
+  ])
 }
 
 -- =====================================================================
@@ -717,28 +740,31 @@ pure func collectStepUnits(ents: [StepEntity]) -> string {
 }
 
 pure func projectStep(st: StepState) -> StepIfcParseResult {
-  let ids = reverse(st.entityIds);
-  let ents = reverse(foldl(\acc id. match mapLookup(st.entities, id) { Some(e) => e :: acc, None => acc }, [], ids));
+  let ents = stepOrderedEntities(st);
   let meta = { title: st.fileName, author: st.author, created: st.timestamp, modified: "", pageCount: 1 };
+  let blocks = concat([stepHeaderSection(st, collectStepUnits(ents))],
+    concat(stepProductBlocks(ents), concat(stepAssemblyBlocks(ents, st.entities), [stepGeometrySection(st)])));
+  { format: "step", metadata: meta, blocks: blocks, warnings: [] }
+}
 
-  let units = collectStepUnits(ents);
-  let headerSec = mkSection("step-header", [
+pure func stepHeaderSection(st: StepState, units: string) -> Block =
+  mkSection("step-header", [
     mkHeading("STEP CAD Metadata", 2),
     mkTable([
-      [simpleCell("STEP Schema"), simpleCell(st.schema)],
-      [simpleCell("File Name"), simpleCell(st.fileName)],
-      [simpleCell("Originating CAD System"), simpleCell(st.app)],
-      [simpleCell("Author"), simpleCell(st.author)],
-      [simpleCell("Timestamp"), simpleCell(st.timestamp)],
-      [simpleCell("Units"), simpleCell(units)],
-      [simpleCell("Total Entities"), simpleCell(show(stepEntityCountNonNeg(st.totalEntities)))]
-    ], [simpleCell("Property"), simpleCell("Value")])
-  ]);
+      stepKvRow("STEP Schema", st.schema),
+      stepKvRow("File Name", st.fileName),
+      stepKvRow("Originating CAD System", st.app),
+      stepKvRow("Author", st.author),
+      stepKvRow("Timestamp", st.timestamp),
+      stepKvRow("Units", units),
+      stepKvRow("Total Entities", show(stepEntityCountNonNeg(st.totalEntities)))
+    ], stepKvRow("Property", "Value"))
+  ])
 
-  let products = filter(\e. e.kind == "PRODUCT", ents);
-  let prodBlocks = match products {
+pure func stepProductBlocks(ents: [StepEntity]) -> [Block] =
+  match filter(\e. e.kind == "PRODUCT", ents) {
     [] => [],
-    _ => {
+    products => {
       let rows = map(\e. [
         simpleCell(decodeStepString(nthStr(e.args, 0))),
         simpleCell(decodeStepString(nthStr(e.args, 1))),
@@ -749,49 +775,46 @@ pure func projectStep(st: StepState) -> StepIfcParseResult {
         mkTable(rows, [simpleCell("Product ID"), simpleCell("Name"), simpleCell("Description")])
       ])]
     }
-  };
+  }
 
-  let nauos = filter(\e. e.kind == "NEXT_ASSEMBLY_USAGE_OCCURRENCE", ents);
-  let asmBlocks = match nauos {
+-- A NEXT_ASSEMBLY_USAGE_OCCURRENCE reference, resolved to its product name
+-- when it is a #ref, else the raw argument.
+pure func stepResolveRefArg(e: StepEntity, i: int, entities: Map[int, StepEntity]) -> string =
+  match parseRefId(nthStr(e.args, i)) {
+    Some(rid) => resolveProductName(rid, entities),
+    None => nthStr(e.args, i)
+  }
+
+pure func stepAssemblyRow(e: StepEntity, entities: Map[int, StepEntity]) -> [TableCell] =
+  [
+    simpleCell(stepResolveRefArg(e, 3, entities)),
+    simpleCell(stepResolveRefArg(e, 4, entities)),
+    simpleCell(decodeStepString(nthStr(e.args, 0))),
+    simpleCell(decodeStepString(nthStr(e.args, 1)))
+  ]
+
+pure func stepAssemblyBlocks(ents: [StepEntity], entities: Map[int, StepEntity]) -> [Block] =
+  match filter(\e. e.kind == "NEXT_ASSEMBLY_USAGE_OCCURRENCE", ents) {
     [] => [],
-    _ => {
-      let rows = map(\e. {
-        let parent = match parseRefId(nthStr(e.args, 3)) {
-          Some(pid) => resolveProductName(pid, st.entities),
-          None => nthStr(e.args, 3)
-        };
-        let child = match parseRefId(nthStr(e.args, 4)) {
-          Some(cid) => resolveProductName(cid, st.entities),
-          None => nthStr(e.args, 4)
-        };
-        [
-          simpleCell(parent),
-          simpleCell(child),
-          simpleCell(decodeStepString(nthStr(e.args, 0))),
-          simpleCell(decodeStepString(nthStr(e.args, 1)))
-        ]
-      }, nauos);
-      [mkSection("step-assembly", [
-        mkHeading("Assembly Structure", 2),
-        mkTable(rows, [simpleCell("Parent Assembly"), simpleCell("Child Component"), simpleCell("Instance ID"), simpleCell("Reference Name")])
-      ])]
-    }
-  };
+    nauos => [mkSection("step-assembly", [
+      mkHeading("Assembly Structure", 2),
+      mkTable(map(\e. stepAssemblyRow(e, entities), nauos), [simpleCell("Parent Assembly"), simpleCell("Child Component"), simpleCell("Instance ID"), simpleCell("Reference Name")])
+    ])]
+  }
 
-  let geomSec = mkSection("step-geometry", [
+pure func stepGeometrySection(st: StepState) -> Block {
+  let surfaces = "${show(getCount(st, "PLANE"))} / ${show(getCount(st, "CYLINDRICAL_SURFACE"))} / ${show(getCount(st, "B_SPLINE_SURFACE_WITH_KNOTS"))}";
+  mkSection("step-geometry", [
     mkHeading("Solid / Surface & Coordinate Summary", 2),
     mkTable([
-      [simpleCell("3D Bounding Box"), simpleCell(fmtBbox(st))],
-      [simpleCell("Bounding Span (ΔX × ΔY × ΔZ)"), simpleCell(fmtSpan(st))],
-      [simpleCell("MANIFOLD_SOLID_BREP"), simpleCell(show(getCount(st, "MANIFOLD_SOLID_BREP")))],
-      [simpleCell("ADVANCED_FACE"), simpleCell(show(getCount(st, "ADVANCED_FACE")))],
-      [simpleCell("PLANE / CYLINDRICAL / B_SPLINE"), simpleCell("${show(getCount(st, "PLANE"))} / ${show(getCount(st, "CYLINDRICAL_SURFACE"))} / ${show(getCount(st, "B_SPLINE_SURFACE_WITH_KNOTS"))}")],
-      [simpleCell("CARTESIAN_POINT"), simpleCell(show(getCount(st, "CARTESIAN_POINT")))]
-    ], [simpleCell("Metric"), simpleCell("Value")])
-  ]);
-
-  let blocks = concat([headerSec], concat(prodBlocks, concat(asmBlocks, [geomSec])));
-  { format: "step", metadata: meta, blocks: blocks, warnings: [] }
+      stepKvRow("3D Bounding Box", fmtBbox(st)),
+      stepKvRow("Bounding Span (ΔX × ΔY × ΔZ)", fmtSpan(st)),
+      stepCountRow(st, "MANIFOLD_SOLID_BREP", "MANIFOLD_SOLID_BREP"),
+      stepCountRow(st, "ADVANCED_FACE", "ADVANCED_FACE"),
+      stepKvRow("PLANE / CYLINDRICAL / B_SPLINE", surfaces),
+      stepCountRow(st, "CARTESIAN_POINT", "CARTESIAN_POINT")
+    ], stepKvRow("Metric", "Value"))
+  ])
 }
 
 -- =====================================================================

@@ -125,6 +125,10 @@ pure func findPeak(vals: [float]) -> PeakSt =
     else { st | idx: st.idx + 1 },
     { idx: 0, peak: 0.0, peakIdx: 0 }, vals)
 
+-- parseIes is split into typed helpers so the in-browser type-checker stays
+-- inside its per-module budget: as one function with ~40 lets in a single
+-- scope it cost 117k of the module's 128k type-check steps (CI ceiling 100k,
+-- tests/browser/module-budget.spec.ts). Behaviour is unchanged.
 export pure func parseIes(content: string) -> Result[IesParseResult, string] {
   if length(trim(content)) == 0 then Err("empty IES file")
   else {
@@ -132,94 +136,125 @@ export pure func parseIes(content: string) -> Result[IesParseResult, string] {
     let st = foldl(stepIesLine, init, split(content, "\n"));
     if not st.foundTilt then Err("malformed IES file: missing TILT= header")
     else {
-      let bodyText = join(" ", reverse(st.numLines));
-      let allNums = parseFloats(words(bodyText));
-      -- Skip optional TILT=INCLUDE block: 4 lines (geom, nTilt, nTilt angles, nTilt mults)
-      let nums = if toUpper(st.tiltLine) == "TILT=INCLUDE" && listLength(allNums) >= 2 then {
-        let nTilt = floatToInt(nthF(allNums, 1));
-        let skip = if nTilt > 0 then 2 + 2 * nTilt else 2;
-        drop(skip, allNums)
-      } else allNums;
+      let nums = iesPhotometricNums(st);
       if listLength(nums) < 13 then
         Err("malformed IES file: photometric header requires at least 13 numeric values")
-      else {
-        let numLamps = floatToInt(nthF(nums, 0));
-        let lumensPerLamp = nthF(nums, 1);
-        let mult = nthF(nums, 2);
-        let nVert = floatToInt(nthF(nums, 3));
-        let nHoriz = floatToInt(nthF(nums, 4));
-        let photoType = floatToInt(nthF(nums, 5));
-        let unitsCode = floatToInt(nthF(nums, 6));
-        let width = nthF(nums, 7);
-        let len = nthF(nums, 8);
-        let height = nthF(nums, 9);
-        let ballast = nthF(nums, 10);
-        let inputWatts = nthF(nums, 12);
-
-        let safeVert = if nVert < 0 then 0 else nVert;
-        let safeHoriz = if nHoriz < 0 then 0 else nHoriz;
-        let rest = drop(13, nums);
-        let vertAngles = take(safeVert, rest);
-        let horizAngles = take(safeHoriz, drop(safeVert, rest));
-        let expectedCandela = iesMatrixSize(safeVert, safeHoriz);
-        let candelas = take(expectedCandela, drop(safeVert + safeHoriz, rest));
-
-        let pk = findPeak(candelas);
-        let scaledPeak = pk.peak * mult;
-        let nadir = nthF(candelas, 0) * mult;
-        let totalLumens = intToFloat(numLamps) * lumensPerLamp;
-        let unitStr = iesUnitsName(unitsCode);
-
-        let metaPairs = reverse(st.meta);
-        let findMeta = \k. foldl(\acc p. if length(acc) == 0 && toUpper(p.key) == k then p.value else acc, "", metaPairs);
-        let lumTitle = {
-          let m = findMeta("LUMINAIRE");
-          if length(m) > 0 then m else findMeta("LUMCAT")
-        };
-        let manuf = findMeta("MANUFAC");
-        let docMeta = { title: lumTitle, author: manuf, created: "", modified: "", pageCount: 1 };
-
-        let metaRows = concat(
-          [[simpleCell("IES Standard"), simpleCell(st.headerSpec)], [simpleCell("Tilt"), simpleCell(st.tiltLine)]],
-          map(\p. [simpleCell(p.key), simpleCell(p.value)], metaPairs)
-        );
-        let metaSec = mkSection("ies-metadata", [
-          mkHeading("Luminaire Metadata", 2),
-          mkTable(metaRows, [simpleCell("Keyword"), simpleCell("Value")])
-        ]);
-
-        let photoSec = mkSection("ies-photometry", [
-          mkHeading("Photometric & Electrical Summary", 2),
-          mkTable([
-            [simpleCell("Photometric Type"), simpleCell(iesPhotometricTypeName(photoType))],
-            [simpleCell("Dimension Units"), simpleCell(unitStr)],
-            [simpleCell("Luminous Opening (W × L × H)"), simpleCell("${fmtF(width)} × ${fmtF(len)} × ${fmtF(height)} ${unitStr}")],
-            [simpleCell("Lamps × Lumens/Lamp"), simpleCell("${show(numLamps)} × ${fmtF(lumensPerLamp)} lm (Total: ${fmtF(totalLumens)} lm)")],
-            [simpleCell("Input Watts"), simpleCell("${fmtF(inputWatts)} W")],
-            [simpleCell("Ballast Factor / Candela Multiplier"), simpleCell("${fmtF(ballast)} / ${fmtF(mult)}")],
-            [simpleCell("Grid (Vert × Horiz Angles)"), simpleCell("${show(safeVert)} × ${show(safeHoriz)}")],
-            [simpleCell("Nadir Candela (0°)"), simpleCell("${fmtF(nadir)} cd")],
-            [simpleCell("Peak Candela"), simpleCell("${fmtF(scaledPeak)} cd")]
-          ], [simpleCell("Metric"), simpleCell("Value")])
-        ]);
-
-        let distRows = map(\vi. {
-          let vAng = nthF(vertAngles, vi);
-          let c0 = nthF(candelas, vi) * mult;
-          [simpleCell("${fmtF(vAng)}°"), simpleCell("${fmtF(c0)} cd")]
-        }, take(20, makeRange(0, safeVert)));
-
-        let distBlocks = match distRows {
-          [] => [],
-          _ => [mkSection("ies-distribution", [
-            mkHeading("Candela Distribution (0° Horizontal Plane)", 2),
-            mkTableFull(distRows, [simpleCell("Vertical Angle"), simpleCell("Candela (scaled)")], "Vertical Candela Profile")
-          ])]
-        };
-
-        Ok({ metadata: docMeta, blocks: concat([metaSec, photoSec], distBlocks), warnings: [] })
-      }
+      else Ok(iesBuildResult(st, nums))
     }
+  }
+}
+
+-- Every number after the TILT= line, minus the optional TILT=INCLUDE block
+-- (4 lines: geometry, nTilt, nTilt angles, nTilt multipliers).
+pure func iesPhotometricNums(st: IesSplitSt) -> [float] {
+  let allNums = parseFloats(words(join(" ", reverse(st.numLines))));
+  if toUpper(st.tiltLine) == "TILT=INCLUDE" && listLength(allNums) >= 2 then {
+    let nTilt = floatToInt(nthF(allNums, 1));
+    let skip = if nTilt > 0 then 2 + 2 * nTilt else 2;
+    drop(skip, allNums)
+  } else allNums
+}
+
+-- The 13-value LM-63 photometric & electrical header.
+type IesHeader = {
+  numLamps: int,
+  lumensPerLamp: float,
+  mult: float,
+  nVert: int,
+  nHoriz: int,
+  photoType: int,
+  unitsCode: int,
+  width: float,
+  len: float,
+  height: float,
+  ballast: float,
+  inputWatts: float
+}
+
+pure func iesHeader(nums: [float]) -> IesHeader {
+  let nVert = floatToInt(nthF(nums, 3));
+  let nHoriz = floatToInt(nthF(nums, 4));
+  {
+    numLamps: floatToInt(nthF(nums, 0)),
+    lumensPerLamp: nthF(nums, 1),
+    mult: nthF(nums, 2),
+    nVert: if nVert < 0 then 0 else nVert,
+    nHoriz: if nHoriz < 0 then 0 else nHoriz,
+    photoType: floatToInt(nthF(nums, 5)),
+    unitsCode: floatToInt(nthF(nums, 6)),
+    width: nthF(nums, 7),
+    len: nthF(nums, 8),
+    height: nthF(nums, 9),
+    ballast: nthF(nums, 10),
+    inputWatts: nthF(nums, 12)
+  }
+}
+
+pure func iesBuildResult(st: IesSplitSt, nums: [float]) -> IesParseResult {
+  let h = iesHeader(nums);
+  let rest = drop(13, nums);
+  let vertAngles = take(h.nVert, rest);
+  let candelas = take(iesMatrixSize(h.nVert, h.nHoriz), drop(h.nVert + h.nHoriz, rest));
+  let metaPairs = reverse(st.meta);
+  let lumTitle = {
+    let m = iesFindMeta(metaPairs, "LUMINAIRE");
+    if length(m) > 0 then m else iesFindMeta(metaPairs, "LUMCAT")
+  };
+  let docMeta = { title: lumTitle, author: iesFindMeta(metaPairs, "MANUFAC"), created: "", modified: "", pageCount: 1 };
+  {
+    metadata: docMeta,
+    blocks: concat([iesMetaSection(st, metaPairs), iesPhotoSection(h, candelas)], iesDistBlocks(h, vertAngles, candelas)),
+    warnings: []
+  }
+}
+
+-- First [KEYWORD] value whose (upper-cased) key is k, or "".
+pure func iesFindMeta(pairs: [IesMetaPair], k: string) -> string =
+  foldl(\acc p. if length(acc) == 0 && toUpper(p.key) == k then p.value else acc, "", pairs)
+
+pure func iesMetaSection(st: IesSplitSt, metaPairs: [IesMetaPair]) -> Block {
+  let metaRows = concat(
+    [[simpleCell("IES Standard"), simpleCell(st.headerSpec)], [simpleCell("Tilt"), simpleCell(st.tiltLine)]],
+    map(\p. [simpleCell(p.key), simpleCell(p.value)], metaPairs)
+  );
+  mkSection("ies-metadata", [
+    mkHeading("Luminaire Metadata", 2),
+    mkTable(metaRows, [simpleCell("Keyword"), simpleCell("Value")])
+  ])
+}
+
+pure func iesPhotoSection(h: IesHeader, candelas: [float]) -> Block {
+  let scaledPeak = findPeak(candelas).peak * h.mult;
+  let nadir = nthF(candelas, 0) * h.mult;
+  let totalLumens = intToFloat(h.numLamps) * h.lumensPerLamp;
+  let unitStr = iesUnitsName(h.unitsCode);
+  mkSection("ies-photometry", [
+    mkHeading("Photometric & Electrical Summary", 2),
+    mkTable([
+      [simpleCell("Photometric Type"), simpleCell(iesPhotometricTypeName(h.photoType))],
+      [simpleCell("Dimension Units"), simpleCell(unitStr)],
+      [simpleCell("Luminous Opening (W × L × H)"), simpleCell("${fmtF(h.width)} × ${fmtF(h.len)} × ${fmtF(h.height)} ${unitStr}")],
+      [simpleCell("Lamps × Lumens/Lamp"), simpleCell("${show(h.numLamps)} × ${fmtF(h.lumensPerLamp)} lm (Total: ${fmtF(totalLumens)} lm)")],
+      [simpleCell("Input Watts"), simpleCell("${fmtF(h.inputWatts)} W")],
+      [simpleCell("Ballast Factor / Candela Multiplier"), simpleCell("${fmtF(h.ballast)} / ${fmtF(h.mult)}")],
+      [simpleCell("Grid (Vert × Horiz Angles)"), simpleCell("${show(h.nVert)} × ${show(h.nHoriz)}")],
+      [simpleCell("Nadir Candela (0°)"), simpleCell("${fmtF(nadir)} cd")],
+      [simpleCell("Peak Candela"), simpleCell("${fmtF(scaledPeak)} cd")]
+    ], [simpleCell("Metric"), simpleCell("Value")])
+  ])
+}
+
+pure func iesDistBlocks(h: IesHeader, vertAngles: [float], candelas: [float]) -> [Block] {
+  let distRows = map(\vi. [
+    simpleCell("${fmtF(nthF(vertAngles, vi))}°"),
+    simpleCell("${fmtF(nthF(candelas, vi) * h.mult)} cd")
+  ], take(20, makeRange(0, h.nVert)));
+  match distRows {
+    [] => [],
+    _ => [mkSection("ies-distribution", [
+      mkHeading("Candela Distribution (0° Horizontal Plane)", 2),
+      mkTableFull(distRows, [simpleCell("Vertical Angle"), simpleCell("Candela (scaled)")], "Vertical Candela Profile")
+    ])]
   }
 }
 
