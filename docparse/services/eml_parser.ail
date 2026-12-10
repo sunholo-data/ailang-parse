@@ -522,72 +522,74 @@ pure func emlAttachmentName(filename: string, contentId: string, mimeType: strin
 }
 
 -- Parse a single MIME part (has its own headers + body)
+-- One typed helper per kind of part: inline, these branches made this
+-- function 60k of the module's 99k in-browser type-check steps (CI ceiling
+-- 100k, tests/browser/module-budget.spec.ts). Behaviour is unchanged.
 pure func emlParseMimePart(part: string) -> [Block] {
   let splitResult = emlSplitHeaderBody(part);
   let headers = emlParseHeaders(splitResult.headers);
   let partCt = emlGetHeader(headers, "content-type");
   let partEnc = emlGetHeader(headers, "content-transfer-encoding");
-  let partCharset = emlExtractCharset(partCt);
   let disposition = emlGetHeader(headers, "content-disposition");
-  let lowerCt = toLower(partCt);
   let partMime = emlExtractMimeType(partCt);
   let partName = emlExtractFilename(disposition, partCt);
+  if emlIsAttachmentPart(disposition, partMime, partName) then
+    emlAttachmentPartBlocks(splitResult.body, partEnc, emlExtractCharset(partCt), partMime,
+      emlAttachmentName(partName, emlGetHeader(headers, "content-id"), partMime))
+  -- Nested multipart. Same params-stripped type check as emlParseBody --
+  -- see the comment there on RFC 2387's `type=` parameter.
+  else if startsWith(partMime, "multipart/") then emlNestedMultipartBlocks(splitResult.body, partCt, partMime)
+  else emlLeafPartBlocks(splitResult.body, partEnc, partCt, partMime, partName)
+}
 
-  if emlIsAttachmentPart(disposition, partMime, partName) then {
-    let mimeType = partMime;
-    let filename = emlAttachmentName(partName, emlGetHeader(headers, "content-id"), mimeType);
-    if emlIsParseableMime(mimeType) then {
-      -- Text-based attachment: decode and parse inline
-      let decoded = emlDecodeBody(splitResult.body, partEnc, partCharset);
-      let parsedBlocks = emlParseAttachmentContent(decoded, mimeType);
-      let metaBlock = mkText("${filename} (${mimeType})", "attachment-meta", 0);
-      -- A forwarded message also keeps its bytes (data + ext, like any other
-      -- kept attachment), ahead of the parsed content so the meta/data/ext
-      -- triple reads the same as everywhere else. orchStripAttachmentData
-      -- removes them under --no-attachment-data and leaves the parse.
-      let dataBlocks = if mimeType == "message/rfc822" then
-        [mkText(emlRfc822DataBase64(splitResult.body, partEnc), "attachment-data", 0),
-         mkText(emlResolvableExtension(mimeType), "attachment-ext", 0)]
-        else [];
-      [mkNamedSection("attachment", filename, metaBlock :: concat(dataBlocks, parsedBlocks))]
-    }
-    else if emlIsResolvableMime(mimeType) then {
-      -- Resolvable attachment (Office, PDF): preserve base64 for the second pass
-      let rawBody = emlStripBodyWhitespace(splitResult.body);
-      let ext = emlResolvableExtension(mimeType);
-      let metaBlock = mkText("${filename} (${mimeType})", "attachment-meta", 0);
-      let dataBlock = mkText(rawBody, "attachment-data", 0);
-      let extBlock = mkText(ext, "attachment-ext", 0);
-      [mkNamedSection("attachment", filename, [metaBlock, dataBlock, extBlock])]
-    }
-    else {
-      -- Binary attachment: placeholder
-      [mkText("[attachment: ${filename}, ${mimeType}]", "attachment", 0)]
-    }
+pure func emlAttachmentPartBlocks(body: string, partEnc: string, partCharset: string, mimeType: string, filename: string) -> [Block] {
+  if emlIsParseableMime(mimeType) then emlParsedAttachmentBlocks(body, partEnc, partCharset, mimeType, filename)
+  else if emlIsResolvableMime(mimeType) then {
+    -- Resolvable attachment (Office, PDF): preserve base64 for the second pass
+    let metaBlock = mkText("${filename} (${mimeType})", "attachment-meta", 0);
+    let dataBlock = mkText(emlStripBodyWhitespace(body), "attachment-data", 0);
+    let extBlock = mkText(emlResolvableExtension(mimeType), "attachment-ext", 0);
+    [mkNamedSection("attachment", filename, [metaBlock, dataBlock, extBlock])]
   }
-  else if startsWith(partMime, "multipart/") then {
-    -- Nested multipart. Same params-stripped type check as emlParseBody --
-    -- see the comment there on RFC 2387's `type=` parameter.
-    let baseType = partMime;
-    let boundary = emlExtractBoundary(partCt);
-    if length(boundary) == 0 then [mkText(splitResult.body, "Normal", 0)]
-    else {
-      let subParts = emlSplitMultipart(splitResult.body, boundary);
-      if baseType == "multipart/alternative" then
-        emlSelectAlternativePart(subParts)
-      else
-        flatMap(emlParseMimePart, subParts)
-    }
+  else {
+    -- Binary attachment: placeholder
+    [mkText("[attachment: ${filename}, ${mimeType}]", "attachment", 0)]
   }
-  else if contains(lowerCt, "text/html") then {
-    let decoded = emlDecodeBody(splitResult.body, partEnc, partCharset);
-    let htmlBlocks = parseHtml(decoded);
-    [mkSection("mime-part", htmlBlocks)]
+}
+
+-- Text-based attachment: decode and parse inline
+pure func emlParsedAttachmentBlocks(body: string, partEnc: string, partCharset: string, mimeType: string, filename: string) -> [Block] {
+  let parsedBlocks = emlParseAttachmentContent(emlDecodeBody(body, partEnc, partCharset), mimeType);
+  let metaBlock = mkText("${filename} (${mimeType})", "attachment-meta", 0);
+  -- A forwarded message also keeps its bytes (data + ext, like any other
+  -- kept attachment), ahead of the parsed content so the meta/data/ext
+  -- triple reads the same as everywhere else. orchStripAttachmentData
+  -- removes them under --no-attachment-data and leaves the parse.
+  let dataBlocks = if mimeType == "message/rfc822" then
+    [mkText(emlRfc822DataBase64(body, partEnc), "attachment-data", 0),
+     mkText(emlResolvableExtension(mimeType), "attachment-ext", 0)]
+    else [];
+  [mkNamedSection("attachment", filename, metaBlock :: concat(dataBlocks, parsedBlocks))]
+}
+
+pure func emlNestedMultipartBlocks(body: string, partCt: string, baseType: string) -> [Block] {
+  let boundary = emlExtractBoundary(partCt);
+  if length(boundary) == 0 then [mkText(body, "Normal", 0)]
+  else {
+    let subParts = emlSplitMultipart(body, boundary);
+    if baseType == "multipart/alternative" then
+      emlSelectAlternativePart(subParts)
+    else
+      flatMap(emlParseMimePart, subParts)
   }
-  else if contains(lowerCt, "text/") then {
-    let decoded = emlDecodeBody(splitResult.body, partEnc, partCharset);
-    [mkText(decoded, "Normal", 0)]
-  }
+}
+
+pure func emlLeafPartBlocks(body: string, partEnc: string, partCt: string, partMime: string, partName: string) -> [Block] {
+  let lowerCt = toLower(partCt);
+  if contains(lowerCt, "text/html") then
+    [mkSection("mime-part", parseHtml(emlDecodeBody(body, partEnc, emlExtractCharset(partCt))))]
+  else if contains(lowerCt, "text/") then
+    [mkText(emlDecodeBody(body, partEnc, emlExtractCharset(partCt)), "Normal", 0)]
   else {
     -- Binary/other content type whose bytes we have no way to keep: a named
     -- part reaches emlIsAttachmentPart above, so what lands here is an
