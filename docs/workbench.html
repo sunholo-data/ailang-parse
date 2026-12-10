@@ -1067,6 +1067,16 @@ body.wb { background: var(--bg); }
   color: #059669;
   background: rgba(5, 150, 105, 0.06);
 }
+/* Copy + LLM bundle buttons share the top-right corner of a panel */
+.wb-copy-actions {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 2;
+  display: flex;
+  gap: 6px;
+}
+.wb-copy-actions .wb-copy-btn { position: static; }
 /* JSON panel uses a dark background, so the button needs higher contrast */
 #wb-panel-json-wrap .wb-copy-btn {
   background: rgba(15, 23, 42, 0.85);
@@ -1083,6 +1093,77 @@ body.wb { background: var(--bg); }
   color: #34d399;
   background: rgba(5, 150, 105, 0.18);
 }
+
+/* "Includes N embedded images" bar above the Markdown / JSON panels */
+.wb-llm-callout {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+  padding: 9px 12px;
+  background: var(--primary-faded);
+  border: 1px solid rgba(0, 179, 122, 0.22);
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+.wb-llm-callout-text { flex: 1; min-width: 220px; }
+.wb-llm-callout-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #fff;
+  background: var(--primary);
+  border: 1px solid var(--primary-dark);
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.wb-llm-callout-btn:hover { background: var(--primary-dark); }
+.wb-llm-callout-btn svg { width: 12px; height: 12px; }
+.wb-linkish {
+  padding: 0;
+  font: inherit;
+  color: var(--text-secondary);
+  background: none;
+  border: 0;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.wb-linkish:hover { color: var(--primary-dark); }
+.wb-aikey.wb-flash { box-shadow: 0 0 0 2px var(--primary); transition: box-shadow 0.2s; }
+
+/* Per-image quick actions on the Blocks tab */
+.wb-img-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.wb-img-actions { display: inline-flex; gap: 6px; }
+.wb-img-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.wb-img-btn:hover { border-color: var(--primary); color: var(--primary-dark); }
+.wb-img-btn svg { width: 11px; height: 11px; }
 
 .wb-tabs {
   display: flex;
@@ -1508,6 +1589,18 @@ body.wb { background: var(--bg); }
   color: var(--blue);
 }
 .wb-action-label { flex: 1; }
+/* Live content badge on an action (e.g. "MD + 3 images") */
+.wb-action-badge {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--primary-dark);
+  background: var(--primary-faded);
+  padding: 1px 6px;
+  border-radius: 3px;
+  white-space: nowrap;
+}
+.wb-action-badge:empty { display: none; }
 .wb-action-shortcut {
   font-family: var(--font-mono);
   font-size: 9px;
@@ -2081,18 +2174,39 @@ body.wb { background: var(--bg); }
         <!-- Tab panels -->
         <div id="wb-panel-preview" style="display:none;"></div>
         <div id="wb-panel-blocks"></div>
-        <div class="wb-copy-wrap" id="wb-panel-json-wrap" style="display:none;">
-          <button class="wb-copy-btn" type="button" data-target="wb-panel-json" title="Copy JSON to clipboard">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-            <span>Copy</span>
+        <!-- Shown on Markdown / JSON when embedded images have no AI description -->
+        <div class="wb-llm-callout" id="wb-llm-callout" role="note" style="display:none;">
+          <span class="wb-llm-callout-text" id="wb-llm-callout-text"></span>
+          <button class="wb-llm-callout-btn" type="button" data-llm-bundle>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            Download LLM bundle (.zip)
           </button>
+          <button class="wb-linkish" type="button" id="wb-llm-callout-key" data-show-aikey>or add an AI key for in-browser descriptions</button>
+        </div>
+        <div class="wb-copy-wrap" id="wb-panel-json-wrap" style="display:none;">
+          <div class="wb-copy-actions">
+            <button class="wb-copy-btn" type="button" data-llm-bundle title="Download Markdown + extracted images + JSON as one .zip for ChatGPT / Claude / Gemini">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>LLM bundle (.zip)</span>
+            </button>
+            <button class="wb-copy-btn" type="button" data-target="wb-panel-json" title="Copy JSON to clipboard">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              <span>Copy</span>
+            </button>
+          </div>
           <pre id="wb-panel-json" style="margin:0; background: var(--bg-code); color: #e2e8f0; padding: 18px 20px; border-radius: var(--radius); font-family: var(--font-mono); font-size: 11px; line-height: 1.55; overflow: auto; white-space: pre-wrap; word-break: break-word;"></pre>
         </div>
         <div class="wb-copy-wrap" id="wb-panel-markdown-wrap" style="display:none;">
-          <button class="wb-copy-btn" type="button" data-target="wb-panel-markdown" title="Copy Markdown to clipboard">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-            <span>Copy</span>
-          </button>
+          <div class="wb-copy-actions">
+            <button class="wb-copy-btn" type="button" data-llm-bundle title="Download Markdown + extracted images + JSON as one .zip for ChatGPT / Claude / Gemini">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>LLM bundle (.zip)</span>
+            </button>
+            <button class="wb-copy-btn" type="button" data-target="wb-panel-markdown" title="Copy Markdown to clipboard">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              <span>Copy</span>
+            </button>
+          </div>
           <pre id="wb-panel-markdown" style="margin:0; background: var(--bg-card); border: 1px solid var(--border); padding: 20px 24px; border-radius: var(--radius); font-family: var(--font-mono); font-size: 12px; line-height: 1.7; overflow: auto; white-space: pre-wrap;"></pre>
         </div>
         <div id="wb-panel-a2ui" style="display:none;"></div>
@@ -2164,6 +2278,18 @@ body.wb { background: var(--bg); }
         <div class="wb-panel">
           <div class="wb-panel-title">Actions</div>
           <div class="wb-actions">
+            <button class="wb-action" data-action="llm-bundle" title="Markdown + extracted images + slim JSON in one .zip — upload it to ChatGPT, Claude or Gemini, no API key needed">
+              <div class="wb-action-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 8v13H3V8"/>
+                  <rect x="1" y="3" width="22" height="5"/>
+                  <line x1="10" y1="12" x2="14" y2="12"/>
+                </svg>
+              </div>
+              <span class="wb-action-label">Download LLM bundle (.zip)</span>
+              <span class="wb-action-badge" id="wb-llm-badge"></span>
+            </button>
+
             <button class="wb-action">
               <div class="wb-action-icon">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -2382,6 +2508,10 @@ body.wb { background: var(--bg); }
   var panelMarkdownWrap = $('wb-panel-markdown-wrap');
   var panelA2UI       = $('wb-panel-a2ui');
   var cliCmd          = $('wb-cli-cmd');
+  var llmCallout      = $('wb-llm-callout');
+  var llmCalloutText  = $('wb-llm-callout-text');
+  var llmCalloutKey   = $('wb-llm-callout-key');
+  var llmBadge        = $('wb-llm-badge');
 
   // ── Utilities ────────────────────────────────────────────────
   function escHtml(s) {
@@ -2626,6 +2756,7 @@ body.wb { background: var(--bg); }
     cliCmd.textContent = 'docparse ' + f.name;
 
     renderInsights(f);
+    updateLlmBadge(f);
     renderBlockFilters(f);
     renderTab(f);
   }
@@ -2638,16 +2769,22 @@ body.wb { background: var(--bg); }
     panelA2UI.style.display          = 'none';
     // Block filter pills only make sense on the Blocks tab.
     if (blockFilters) blockFilters.style.display = state.tab === 'blocks' ? '' : 'none';
+    updateLlmCallout(f);
 
     if (state.tab === 'blocks') {
       panelBlocks.style.display = '';
+      currentImages = imageIndexFor(f);
       panelBlocks.innerHTML = renderBlocksHtml(f.blocks);
       if (panelBlocks.querySelector('.wb-block-body--equation, .wb-block-body--bibitem, .wb-cite')) {
         wbTypesetMath(panelBlocks);
       }
     } else if (state.tab === 'json') {
       panelJsonWrap.style.display = '';
-      panelJson.textContent = JSON.stringify(f.blocks, null, 2);
+      // Embedded base64 payloads are replaced by their bundle imagePath:
+      // megabytes of base64 make the panel unusable and the copied JSON too
+      // big for any model's context. The bytes are one click away (per-image
+      // Download on the Blocks tab, or the LLM bundle).
+      panelJson.textContent = JSON.stringify(DPB.stripImageData(f.blocks, imageIndexFor(f)), null, 2);
     } else if (state.tab === 'markdown') {
       panelMarkdownWrap.style.display = '';
       panelMarkdown.textContent = blocksToMarkdown(f.blocks);
@@ -2816,12 +2953,25 @@ body.wb { background: var(--bg); }
       if (b.title) metaParts.push(escHtml(b.title));
       if (b.mime && b.mime !== 'image/unknown') metaParts.push(escHtml(b.mime));
       var caption = b.description || b.alt || '';
+      var entry = currentImages ? currentImages.lookup(b) : null;
+      var imgActions = entry
+        ? '<span class="wb-img-actions">' +
+            '<button class="wb-img-btn" type="button" data-img-action="download" data-img-n="' + entry.index + '" title="Save ' + escHtml(entry.name) + '">' +
+              '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>' +
+              'Download image</button>' +
+            (renderableImg
+              ? '<button class="wb-img-btn" type="button" data-img-action="copy" data-img-n="' + entry.index + '" title="Copy as PNG — paste straight into a chat">' +
+                  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>' +
+                  'Copy image</button>'
+              : '') +
+          '</span>'
+        : '';
       var hint = !caption
-        ? '<div style="margin-top:4px;font-size:11px;opacity:0.75;">No text description — add a Gemini API key in Workbench or run CLI with <code>describe</code> to generate AI visual descriptions.</div>'
+        ? '<div style="margin-top:6px;font-size:11px;opacity:0.85;">No text description — drop it into your LLM with the <button class="wb-linkish" type="button" data-llm-bundle>LLM bundle (.zip)</button>, or add a <button class="wb-linkish" type="button" data-show-aikey>Gemini API key in the Inspector</button> for automatic AI descriptions.</div>'
         : '<div style="margin-top:4px;color:var(--text-primary);font-family:var(--font-sans);font-size:13px;">' + escHtml(caption) + '</div>';
       return '<div class="wb-block-body" style="font-family: var(--font-mono); font-size: 12px; color: var(--text-muted);">' +
         imgTag +
-        '<div>[image' + (metaParts.length ? ' · ' + metaParts.join(' · ') : '') + ']</div>' +
+        '<div class="wb-img-meta"><span>[image' + (metaParts.length ? ' · ' + metaParts.join(' · ') : '') + ']</span>' + imgActions + '</div>' +
         hint +
       '</div>';
     }
@@ -2941,8 +3091,156 @@ body.wb { background: var(--bg); }
 
   var blocksToMarkdown = DPB.toMarkdown;
 
+  // ── LLM bundle ───────────────────────────────────────────────
+  // Markdown + extracted images + slim JSON in one .zip, built entirely in
+  // the browser with the already-loaded JSZip, so someone evaluating the
+  // parser can drop a deck with pictures into ChatGPT / Claude / Gemini
+  // without an API key. The file layout lives in DocParseBlocks.buildLlmBundle
+  // (unit-tested in docs/js/__tests__); this is only the UI around it.
+  var currentImages = null;   // image index for the Blocks tab being rendered
+
+  function imageIndexFor(f) {
+    if (!f._imgIndex || f._imgIndexBlocks !== f.blocks) {
+      f._imgIndex = DPB.indexImages(f.blocks);
+      f._imgIndexBlocks = f.blocks;
+    }
+    return f._imgIndex;
+  }
+
+  function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
+
+  function updateLlmBadge(f) {
+    if (!llmBadge) return;
+    if (!f || f.status !== 'done') { llmBadge.textContent = ''; return; }
+    var n = imageIndexFor(f).images.length;
+    llmBadge.textContent = n ? 'MD + ' + plural(n, 'image') : 'MD + JSON';
+  }
+
+  function updateLlmCallout(f) {
+    if (!llmCallout) return;
+    // Shown whenever the document has embedded images, not only undescribed
+    // ones: Copy gives text only, and alt text is not the picture. The AI-key
+    // link only appears while some image still has no description at all.
+    var idx = (state.tab === 'markdown' || state.tab === 'json') ? imageIndexFor(f) : null;
+    if (!idx || idx.images.length === 0) { llmCallout.style.display = 'none'; return; }
+    var n = idx.images.length;
+    llmCalloutText.innerHTML = 'Includes <strong>' + plural(n, 'embedded image') + '</strong>' +
+      (idx.undescribed > 0 && idx.undescribed < n ? ' (' + idx.undescribed + ' without a description)' : '') +
+      '. Download the LLM bundle (.zip) to upload Markdown + images together into ChatGPT / Claude / Gemini (no API key needed).';
+    llmCalloutKey.style.display = idx.undescribed > 0 ? '' : 'none';
+    llmCallout.style.display = '';
+  }
+
+  function base64ToBlob(b64, mime) {
+    var bin = atob(b64);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: mime || 'application/octet-stream' });
+  }
+
+  function saveBlob(blob, name) {
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  }
+
+  function downloadLlmBundle(f) {
+    if (!f || f.status !== 'done') { toast('Parse a document first.'); return; }
+    if (typeof window.JSZip !== 'function') { toast('ZIP writer did not load — reload the page and try again.', 'error'); return; }
+    var bundle = DPB.buildLlmBundle(f.blocks, f.name);
+    var zip = new window.JSZip();
+    bundle.files.forEach(function (file) {
+      if (file.base64 != null) zip.file(file.path, file.base64, { base64: true });
+      else zip.file(file.path, file.text);
+    });
+    zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } }).then(function (blob) {
+      saveBlob(blob, bundle.stem + '-llm-bundle.zip');
+      var n = bundle.images.length;
+      toast('Saved ' + bundle.stem + '-llm-bundle.zip · Markdown' + (n ? ' + ' + plural(n, 'image') : '') + ' + JSON', 'success');
+    }).catch(function (err) {
+      console.error('[workbench] LLM bundle failed', err);
+      toast('Could not build the bundle: ' + (err && err.message || err), 'error');
+    });
+  }
+
+  function imageEntry(n) {
+    var idx = currentImages;
+    return idx && idx.images[n - 1] ? idx.images[n - 1] : null;
+  }
+
+  // PNG is the one image type every browser clipboard accepts; anything
+  // else is redrawn through a canvas first.
+  function imageAsPngBlob(entry) {
+    if (entry.mime === 'image/png') return Promise.resolve(base64ToBlob(entry.base64, 'image/png'));
+    return new Promise(function (resolve, reject) {
+      var img = new Image();
+      img.onload = function () {
+        var c = document.createElement('canvas');
+        c.width = img.naturalWidth || 1;
+        c.height = img.naturalHeight || 1;
+        c.getContext('2d').drawImage(img, 0, 0);
+        c.toBlob(function (blob) { blob ? resolve(blob) : reject(new Error('canvas export failed')); }, 'image/png');
+      };
+      img.onerror = function () { reject(new Error('browser cannot decode ' + entry.mime)); };
+      img.src = 'data:' + entry.mime + ';base64,' + entry.base64;
+    });
+  }
+
+  function copyImage(entry) {
+    if (!navigator.clipboard || typeof navigator.clipboard.write !== 'function' || typeof window.ClipboardItem !== 'function') {
+      toast('This browser cannot copy images — use Download image instead.');
+      return;
+    }
+    // ClipboardItem takes the promise directly so Safari still counts the
+    // write as part of the click.
+    var item;
+    try { item = new ClipboardItem({ 'image/png': imageAsPngBlob(entry) }); }
+    catch (e) { toast('Copy failed — use Download image instead.', 'error'); return; }
+    navigator.clipboard.write([item]).then(function () {
+      toast('Image copied — paste it into your chat', 'success');
+    }).catch(function (err) {
+      console.warn('[workbench] image copy failed', err);
+      toast('Copy blocked by the browser — use Download image instead.', 'error');
+    });
+  }
+
+  function showAiKeyPanel() {
+    var panel = $('wb-aikey-panel');
+    if (!panel) return;
+    var rail = document.querySelector('.wb-rail--right');
+    if (rail && rail.offsetParent === null) rail.classList.add('open');   // mobile drawer
+    if (panel.offsetParent === null) {
+      toast('The AI key field is in the Inspector — widen the window to show it.');
+      return;
+    }
+    panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    var input = $('wb-aikey-input');
+    if (input) input.focus({ preventScroll: true });
+    panel.classList.add('wb-flash');
+    setTimeout(function () { panel.classList.remove('wb-flash'); }, 1400);
+  }
+
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest ? e.target.closest('[data-llm-bundle], [data-show-aikey], [data-img-action]') : null;
+    if (!t) return;
+    if (t.hasAttribute('data-llm-bundle')) { downloadLlmBundle(activeFile()); return; }
+    if (t.hasAttribute('data-show-aikey')) { showAiKeyPanel(); return; }
+    var entry = imageEntry(Number(t.getAttribute('data-img-n')));
+    if (!entry) { toast('Image data unavailable.'); return; }
+    if (t.getAttribute('data-img-action') === 'download') {
+      saveBlob(base64ToBlob(entry.base64, entry.mime), entry.name);
+    } else {
+      copyImage(entry);
+    }
+  });
+
   // ── Insights ─────────────────────────────────────────────────
   function resetInsights() {
+    updateLlmBadge(null);
     $('wb-i-changes').textContent = '0';
     $('wb-i-merged').textContent  = '0';
     $('wb-i-comments').textContent= '0';
@@ -3189,7 +3487,7 @@ body.wb { background: var(--bg); }
   // Reads textContent from the target <pre> and uses navigator.clipboard
   // when available, with a manual textarea fallback for old browsers.
   // Flips the button into a "Copied" state for 1.4s on success.
-  document.querySelectorAll('.wb-copy-btn').forEach(function (btn) {
+  document.querySelectorAll('.wb-copy-btn[data-target]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       var targetId = btn.getAttribute('data-target');
       var target = document.getElementById(targetId);
@@ -3330,7 +3628,9 @@ body.wb { background: var(--bg); }
       var label = a.querySelector('.wb-action-label').textContent;
       var f = activeFile();
       if (!f || f.status !== 'done') { toast('Parse a document first.'); return; }
-      if (label.indexOf('CLI') !== -1) {
+      if (a.getAttribute('data-action') === 'llm-bundle') {
+        downloadLlmBundle(f);
+      } else if (label.indexOf('CLI') !== -1) {
         navigator.clipboard.writeText('docparse ' + f.name);
         toast('Copied: docparse ' + f.name, 'success');
       } else if (label.indexOf('SDK') !== -1) {
