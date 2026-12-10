@@ -97,6 +97,14 @@ const WORKBENCH_CASES: { file: string; expect: string[] }[] = [
   { file: "../../data/test_files/comments.docx", expect: ['"type":"comment"', "I left a comment."] },
   { file: "../../data/test_files/track_changes_move.docx", expect: ['"changeType":"move-to"', "Here is the text to be moved."] },
   { file: "../../docs/assets/sample_rtf.rtf", expect: ["Sample RTF Document"] },
+  // The chart's embedded workbook (ppt/embeddings/*.xlsx via the chart's rels)
+  // is unzipped by JSZip and parsed by the browser XLSX path, nested in its
+  // slide as the CLI nests it (pptx_package): FC-8321 exists only there.
+  {
+    file: "../../data/test_files/challenge/challenge_pptx_procurement_tender.pptx",
+    expect: ['"kind":"embedded"', '"name":"Microsoft_Excel_Worksheet.xlsx"', "Workbook-only forecast reference: FC-8321.",
+             '"name":"Hidden"', "HIDDEN-628", "PR-4216"],
+  },
 ];
 
 const MARKDOWN_ROUNDTRIP = [

@@ -9,6 +9,23 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## Unreleased
+
+**Requires AILANG >= 0.61.0** (unchanged). PPTX embedded workbooks/documents, `--describe` images described in place, and a procurement-tender regression fixture. New exported module: `docparse/services/pptx_package` (CLI-only, so the browser's PPTX bundle does not load the XLSX/DOCX parsers; the Workbench loads them only when a deck actually embeds a package).
+
+### Added
+- **Embedded OOXML packages in PPTX (`pptx_package.ail`, `pptx_extras.ail`):** the workbook behind a native chart (`ppt/charts/_rels/chartN.xml.rels`, `.../relationships/package`) and `.xlsx`/`.docx` OLE objects linked from a slide (`.../package` or `.../oleObject`) are parsed with the standard XLSX/DOCX parsers and nested in their slide as `SectionBlock{kind:"embedded", name:"<file name>"}` — deterministic, no AI. This reaches cells the chart cache never shows (source notes, reference numbers). Each package is parsed once per slide, written to a temp file that is removed afterwards, capped at 32 MiB and 16 packages per slide (an explicit placeholder names anything skipped); binary `oleObject*.bin` payloads and external links are ignored. Markdown labels it `*Embedded: <name>*` without a slide-break rule; HTML uses `section-embedded`.
+- **Browser parity (`browser_pptx.ail`, `wasm-demo.js`):** new bindings `pptxPartRelsPathFor`, `pptxEmbeddedTargetsFor`, `pptxEmbeddedKindOf`, `pptxEmbeddedNameOf`; the Workbench unzips each embedded package with JSZip and runs it through its own XLSX/DOCX path, nesting the result exactly as the CLI does, and the PPTX Preview renders it inside its slide.
+
+### Fixed
+- **PPTX `--describe` duplicated the slide image and never described it (`orchestrator.ail`, `pptx_package.ail`):** every `ppt/media/*` entry was appended as an unanchored image after the last slide (16 blocks became 17) and the slide's own `ImageBlock` kept `data=""`, so the description went to the copy. Slide images are now resolved to temp files in place, keeping their alt text and ZIP-path title; only media no slide references is appended.
+- **Images inside sections were never described (`orchestrator.ail`):** `orchEnrich` counted images with the top-level-only `filterImages`, so a document whose images all sit inside sections counted 0 and skipped `describeImages` — PPTX after the fix above, and ODP already (`officeparser.odp`: 7 slide images, 0 described before, 7 now). Now counted recursively. `--describe` on such documents now makes the AI calls it was silently skipping.
+- **`--describe` "request failed" hint (`layout_ai.ail`):** ailang reports any transport failure (offline, VPN, proxy, DNS, timeout) as a bare `gemini error: request failed` and drops the cause (sunholo-data/ailang#2705); the warning now says it is the network path to the AI endpoint, not the model or credentials.
+
+### Verification
+- `benchmarks/check_pptx_integrity.py` grows from 11 to 36 checks — a synthetic embedded-package deck (chart workbook referenced twice, OLE `.docx`, ignored `.bin`, in-place vs unreferenced images under `describe` via `ailang --ai-stub`) and the new `data/test_files/challenge/challenge_pptx_procurement_tender.pptx` across eight layers — and now runs in CI. Pre-fix code fails 11 of them.
+- The fixture has an office-suite golden and a Workbench case in `tests/browser/wasm-smoke.spec.ts`.
+
 ## [v0.68.1](https://github.com/sunholo-data/ailang-parse/compare/v0.68.0...v0.68.1) — 2026-12-09
 
 **Requires AILANG >= 0.61.0** (unchanged). PPTX embedded image binding, Workbench thumbnails & AI description pass, explicit non-silent placeholders for unparsed objects, and Apache-2.0 license return.
