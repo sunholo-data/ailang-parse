@@ -30,6 +30,30 @@ separately — see `sdks/` for per-SDK changelogs.
 ### Not yet
 - Filling single-stream XDP forms, globally bound fields, repeating-subform instances beyond the first, and static-XFA widget appearances.
 
+### Embedded documents (phase 1)
+### Fixed
+- **Concurrent parses no longer share temp files.** The e-mail `--deep` path extracted
+  attachments to `/tmp/ailang_email_attach_<n>.<ext>`, ZIP `--deep` to
+  `/tmp/docparse-zip-<n>.<ext>` and DWG conversion to `/tmp/docparse-dwg-conv.dxf`: names every
+  parse on the host shared. Running six e-mails at once on v0.69.0, three parses crashed
+  (`removeFile: … no such file or directory`, another parse had deleted it) and one came back
+  without its attachment. The hosted API serves concurrent requests, so this was a live failure
+  mode. Temp names now include a hash of the container's own path.
+
+### Changed
+- **One embedded-document module** (`docparse/services/embedded_doc.ail`) owns the temp file,
+  the 32 MiB decoded-size cap (checked before decoding) and the cleanup for e-mail attachments,
+  ZIP `--deep` entries and PPTX embedded packages. Each caller passes its parser as a callback,
+  so no import cycles form and each caller keeps its own effects. An attachment or archive entry
+  over the cap is now named in its section, not decoded regardless (e-mail) or silently
+  dropped (ZIP). This is phase 1 of `design_docs/planned/v0_70_0/v0_70_0_embedded_documents.md`.
+
+### Verification
+- New CI gate `benchmarks/check_embedded_docs.py` (14 checks): e-mail → attached deck → workbook
+  behind its chart, three levels deep; ZIP `--deep` entries; sentinel files planted at the old
+  shared temp names must survive the parse byte-for-byte; six e-mails parsed concurrently each
+  return only their own attachment; no temp files left behind. v0.69.0 fails 8 of the 14.
+
 ## [v0.73.0](https://github.com/sunholo-data/ailang-parse/compare/v0.72.0...v0.73.0) — 2026-12-16
 
 **Requires AILANG >= 1.0.0** (unchanged). Deterministic offline image OCR with pixel coordinates (`--image-backend rapidocr`, `docparse-ocr/v1`) and CAD/BIM Z3 contract & edge-case coverage.
