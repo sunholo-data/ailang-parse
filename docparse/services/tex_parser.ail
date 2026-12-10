@@ -71,48 +71,52 @@ pure func texIsMacroNameChar(c: string) -> bool =
 
 pure func texCollectMacroLine(acc: [(string, string)], rawLine: string) -> [(string, string)] {
   let t = trim(rawLine);
-  let prefix =
-    if startsWith(t, "\\newcommand*{\\") then "\\newcommand*{\\"
-    else if startsWith(t, "\\newcommand{\\") then "\\newcommand{\\"
-    else if startsWith(t, "\\renewcommand*{\\") then "\\renewcommand*{\\"
-    else if startsWith(t, "\\renewcommand{\\") then "\\renewcommand{\\"
-    else "";
-  if length(prefix) > 0 then {
-    let nameStart = length(prefix);
-    let closeName = find(substring(t, nameStart, length(t)), "}");
-    if closeName <= 0 then acc
-    else {
-      let name = substring(t, nameStart, nameStart + closeName);
-      let afterName = trim(substring(t, nameStart + closeName + 1, length(t)));
-      -- Skip parameterized macros like [1]{...}, allow [0]{...} or direct {...}
-      let bodyPart = if startsWith(afterName, "[0]") then trim(substring(afterName, 3, length(afterName)))
-        else afterName;
-      if startsWith(bodyPart, "{") then {
-        let repl = texCleanMacroReplacement(texExtractBalancedBrace(bodyPart, 0));
-        if length(name) > 0 && length(repl) > 0 && length(repl) <= 120
-        then (name, repl) :: acc
-        else acc
-      }
-      else acc
-    }
-  }
-  else if startsWith(t, "\\def\\") then {
-    let rest = substring(t, 5, length(t));
-    let openB = find(rest, "{");
-    if openB <= 0 then acc
-    else {
-      let name = trim(substring(rest, 0, openB));
-      if contains(name, "#") || contains(name, " ") then acc
-      else {
-        let bodyPart = substring(rest, openB, length(rest));
-        let repl = texCleanMacroReplacement(texExtractBalancedBrace(bodyPart, 0));
-        if length(name) > 0 && length(repl) > 0 && length(repl) <= 120
-        then (name, repl) :: acc
-        else acc
-      }
-    }
-  }
+  let prefix = texNewcommandPrefix(t);
+  if length(prefix) > 0 then texCollectNewcommand(acc, t, prefix)
+  else if startsWith(t, "\\def\\") then texCollectDef(acc, t)
   else acc
+}
+
+pure func texNewcommandPrefix(t: string) -> string =
+  if startsWith(t, "\\newcommand*{\\") then "\\newcommand*{\\"
+  else if startsWith(t, "\\newcommand{\\") then "\\newcommand{\\"
+  else if startsWith(t, "\\renewcommand*{\\") then "\\renewcommand*{\\"
+  else if startsWith(t, "\\renewcommand{\\") then "\\renewcommand{\\"
+  else ""
+
+-- Keep a macro only when both sides are non-empty and the replacement is short.
+pure func texAddMacro(acc: [(string, string)], name: string, repl: string) -> [(string, string)] =
+  if length(name) > 0 && length(repl) > 0 && length(repl) <= 120
+  then (name, repl) :: acc
+  else acc
+
+-- \newcommand{\name}{body} / \renewcommand… (also the * forms).
+pure func texCollectNewcommand(acc: [(string, string)], t: string, prefix: string) -> [(string, string)] {
+  let nameStart = length(prefix);
+  let closeName = find(substring(t, nameStart, length(t)), "}");
+  if closeName <= 0 then acc
+  else {
+    let name = substring(t, nameStart, nameStart + closeName);
+    let afterName = trim(substring(t, nameStart + closeName + 1, length(t)));
+    -- Skip parameterized macros like [1]{...}, allow [0]{...} or direct {...}
+    let bodyPart = if startsWith(afterName, "[0]") then trim(substring(afterName, 3, length(afterName)))
+      else afterName;
+    if startsWith(bodyPart, "{") then
+      texAddMacro(acc, name, texCleanMacroReplacement(texExtractBalancedBrace(bodyPart, 0)))
+    else acc
+  }
+}
+
+-- \def\name{body} (parameterless only).
+pure func texCollectDef(acc: [(string, string)], t: string) -> [(string, string)] {
+  let rest = substring(t, 5, length(t));
+  let openB = find(rest, "{");
+  if openB <= 0 then acc
+  else {
+    let name = trim(substring(rest, 0, openB));
+    if contains(name, "#") || contains(name, " ") then acc
+    else texAddMacro(acc, name, texCleanMacroReplacement(texExtractBalancedBrace(substring(rest, openB, length(rest)), 0)))
+  }
 }
 
 pure func texExpandOneMacro(text: string, pair: (string, string)) -> string =
@@ -261,6 +265,22 @@ pure func texEmptyState() -> TexState
   figCaption: ""
 }
 
+-- A state with no accumulated text, list, table or figure: what every
+-- environment transition and heading builds. One typed constructor instead
+-- of 17 inline nine-field literals keeps the module inside its in-browser
+-- type-check budget (tests/browser/module-budget.spec.ts).
+pure func texModeState(blocks: [Block], mode: string, envName: string, buf: [string]) -> TexState = {
+  blocks: blocks,
+  mode: mode,
+  envName: envName,
+  buf: buf,
+  textLines: [],
+  listItems: [],
+  tableRows: [],
+  figPath: "",
+  figCaption: ""
+}
+
 -- ============================================================================
 -- Line processor — main state machine
 -- ============================================================================
@@ -296,25 +316,7 @@ pure func texHandleTopLevelLine(state: TexState, t: string) -> TexState {
   if length(t) == 0 then texFlushText(state)
 
   -- Ignored preamble leftovers that slipped past document-body extraction
-  else if startsWith(t, "\\newcommand") || startsWith(t, "\\renewcommand")
-       || startsWith(t, "\\def\\") || startsWith(t, "\\DeclareMathOperator")
-       || startsWith(t, "\\usepackage") || startsWith(t, "\\documentclass")
-       || startsWith(t, "\\bibliographystyle") || startsWith(t, "\\bibliography{")
-       || startsWith(t, "\\maketitle") || startsWith(t, "\\tableofcontents")
-       || startsWith(t, "\\label{") || startsWith(t, "\\pagestyle")
-       || startsWith(t, "\\thispagestyle") || startsWith(t, "\\clearpage")
-       || startsWith(t, "\\newpage") || startsWith(t, "\\vspace")
-       || startsWith(t, "\\hspace") || startsWith(t, "\\noindent")
-       || startsWith(t, "\\centering") || startsWith(t, "\\raggedright")
-       || startsWith(t, "\\raggedleft") || startsWith(t, "\\small")
-       || startsWith(t, "\\footnotesize") || startsWith(t, "\\scriptsize")
-       || startsWith(t, "\\tiny") || startsWith(t, "\\normalsize")
-       || startsWith(t, "\\large") || startsWith(t, "\\Large")
-       || startsWith(t, "\\LARGE") || startsWith(t, "\\huge")
-       || startsWith(t, "\\Huge") || startsWith(t, "\\par")
-       || startsWith(t, "\\bigskip") || startsWith(t, "\\medskip")
-       || startsWith(t, "\\smallskip") || startsWith(t, "\\hrule")
-       || startsWith(t, "\\hline") then state
+  else if texIsIgnoredTopLevel(t) then state
 
   -- Sectioning
   else if startsWith(t, "\\section*{") then texEmitHeading(state, t, "\\section*{", 1)
@@ -340,20 +342,35 @@ pure func texHandleTopLevelLine(state: TexState, t: string) -> TexState {
   -- Stray \end at top level (malformed) — ignore
   else if startsWith(t, "\\end{") then state
 
-  -- Regular text — accumulate
-  else {
-    blocks: state.blocks,
-    mode: state.mode,
-    envName: state.envName,
-    buf: state.buf,
-    -- Prepend (O(1)) then reverse on flush — avoids O(N^2) append chain.
-    textLines: [t] ++ state.textLines,
-    listItems: state.listItems,
-    tableRows: state.tableRows,
-    figPath: state.figPath,
-    figCaption: state.figCaption
-  }
+  -- Regular text — accumulate. Prepend (O(1)) then reverse on flush —
+  -- avoids O(N^2) append chain.
+  else { state | textLines: [t] ++ state.textLines }
 }
+
+-- Preamble leftovers and layout-only commands that slipped past
+-- document-body extraction; dropped at top level. Kept out of
+-- texHandleTopLevelLine: inline, this 37-way chain was the bulk of that
+-- function's in-browser type-check cost (tests/browser/module-budget.spec.ts).
+pure func texIsIgnoredTopLevel(t: string) -> bool =
+  startsWith(t, "\\newcommand") || startsWith(t, "\\renewcommand")
+  || startsWith(t, "\\def\\") || startsWith(t, "\\DeclareMathOperator")
+  || startsWith(t, "\\usepackage") || startsWith(t, "\\documentclass")
+  || startsWith(t, "\\bibliographystyle") || startsWith(t, "\\bibliography{")
+  || startsWith(t, "\\maketitle") || startsWith(t, "\\tableofcontents")
+  || startsWith(t, "\\label{") || startsWith(t, "\\pagestyle")
+  || startsWith(t, "\\thispagestyle") || startsWith(t, "\\clearpage")
+  || startsWith(t, "\\newpage") || startsWith(t, "\\vspace")
+  || startsWith(t, "\\hspace") || startsWith(t, "\\noindent")
+  || startsWith(t, "\\centering") || startsWith(t, "\\raggedright")
+  || startsWith(t, "\\raggedleft") || startsWith(t, "\\small")
+  || startsWith(t, "\\footnotesize") || startsWith(t, "\\scriptsize")
+  || startsWith(t, "\\tiny") || startsWith(t, "\\normalsize")
+  || startsWith(t, "\\large") || startsWith(t, "\\Large")
+  || startsWith(t, "\\LARGE") || startsWith(t, "\\huge")
+  || startsWith(t, "\\Huge") || startsWith(t, "\\par")
+  || startsWith(t, "\\bigskip") || startsWith(t, "\\medskip")
+  || startsWith(t, "\\smallskip") || startsWith(t, "\\hrule")
+  || startsWith(t, "\\hline")
 
 -- ---------------------------------------------------------------------------
 -- Headings
@@ -361,17 +378,7 @@ pure func texHandleTopLevelLine(state: TexState, t: string) -> TexState {
 pure func texEmitHeading(state: TexState, line: string, prefix: string, level: int) -> TexState {
   let flushed = texFlushText(state);
   let inner = texExtractBalancedBrace(line, length(prefix) - 1);
-  {
-    blocks: mkHeading(texCleanInline(inner), level) :: flushed.blocks,
-    mode: "none",
-    envName: "",
-    buf: [],
-    textLines: [],
-    listItems: [],
-    tableRows: [],
-    figPath: "",
-    figCaption: ""
-  }
+  texModeState(mkHeading(texCleanInline(inner), level) :: flushed.blocks, "none", "", [])
 }
 
 -- ---------------------------------------------------------------------------
@@ -380,11 +387,7 @@ pure func texEmitHeading(state: TexState, line: string, prefix: string, level: i
 pure func texHandleBeginEnv(state: TexState, t: string) -> TexState {
   let envName = texExtractBraceAt(t, 6);  -- after "\begin"
   let flushed = texFlushText(state);
-  if envName == "equation" || envName == "equation*" || envName == "align"
-     || envName == "align*" || envName == "gather" || envName == "gather*"
-     || envName == "multline" || envName == "multline*" || envName == "eqnarray"
-     || envName == "eqnarray*" || envName == "displaymath" || envName == "math"
-  then texEnterEquationWithOpener(flushed, envName, t)
+  if texIsEquationEnv(envName) then texEnterEquationWithOpener(flushed, envName, t)
   else if envName == "itemize" then texEnterEnvMode(flushed, "itemize", envName)
   else if envName == "enumerate" then texEnterEnvMode(flushed, "enumerate", envName)
   else if envName == "tabular" || envName == "tabularx" || envName == "longtable" || envName == "tabu"
@@ -397,23 +400,23 @@ pure func texHandleBeginEnv(state: TexState, t: string) -> TexState {
   -- Theorem-like envs: emit a labelled heading, then continue accumulating
   -- the body as regular text. Content between \begin and \end is not given a
   -- dedicated mode — the heading alone preserves the structural landmark.
-  else if texTheoremLabel(envName) != "" then
-    let label = texTheoremLabel(envName) in
-    let opt = texExtractOptionalAfterBegin(t, envName) in
-    let heading = if length(opt) == 0 then label else "${label} (${opt})" in
-    {
-      blocks: mkHeading(heading, 4) :: flushed.blocks,
-      mode: "none",
-      envName: "",
-      buf: [],
-      textLines: [],
-      listItems: [],
-      tableRows: [],
-      figPath: "",
-      figCaption: ""
-    }
+  else if texTheoremLabel(envName) != "" then texEnterTheorem(flushed, envName, t)
   -- Unknown env: treat as transparent (keep accumulating at top level)
   else flushed
+}
+
+pure func texIsEquationEnv(envName: string) -> bool =
+  envName == "equation" || envName == "equation*" || envName == "align"
+  || envName == "align*" || envName == "gather" || envName == "gather*"
+  || envName == "multline" || envName == "multline*" || envName == "eqnarray"
+  || envName == "eqnarray*" || envName == "displaymath" || envName == "math"
+
+-- "Theorem" or "Theorem (Uniqueness)" from \begin{thm}[Uniqueness], as a level-4 heading.
+pure func texEnterTheorem(flushed: TexState, envName: string, t: string) -> TexState {
+  let label = texTheoremLabel(envName);
+  let opt = texExtractOptionalAfterBegin(t, envName);
+  let heading = if length(opt) == 0 then label else "${label} (${opt})";
+  texModeState(mkHeading(heading, 4) :: flushed.blocks, "none", "", [])
 }
 
 -- Map theorem-like environment names to their display labels. Empty string =
@@ -451,31 +454,11 @@ pure func texExtractOptionalAfterBegin(line: string, envName: string) -> string 
   else ""
 }
 
-pure func texEnterEnvMode(state: TexState, mode: string, envName: string) -> TexState = {
-  blocks: state.blocks,
-  mode: mode,
-  envName: envName,
-  buf: [],
-  textLines: [],
-  listItems: [],
-  tableRows: [],
-  figPath: "",
-  figCaption: ""
-}
+pure func texEnterEnvMode(state: TexState, mode: string, envName: string) -> TexState = texModeState(state.blocks, mode, envName, [])
 
 -- Enter equation mode, capturing the \begin{ENV} line so the emitted block
 -- includes both opening and closing env markers.
-pure func texEnterEquationWithOpener(state: TexState, envName: string, openerLine: string) -> TexState = {
-  blocks: state.blocks,
-  mode: "equation",
-  envName: envName,
-  buf: [openerLine],
-  textLines: [],
-  listItems: [],
-  tableRows: [],
-  figPath: "",
-  figCaption: ""
-}
+pure func texEnterEquationWithOpener(state: TexState, envName: string, openerLine: string) -> TexState = texModeState(state.blocks, "equation", envName, [openerLine])
 
 pure func texEnterEquation(state: TexState, opener: string, t: string) -> TexState {
   let flushed = texFlushText(state);
@@ -485,28 +468,8 @@ pure func texEnterEquation(state: TexState, opener: string, t: string) -> TexSta
   if contains(afterOpener, closer) then
     let eqEnd = find(afterOpener, closer) in
     let eqText = substring(afterOpener, 0, eqEnd) in
-    {
-      blocks: mkText("${opener}${eqText}${closer}", "equation-display", 0) :: flushed.blocks,
-      mode: "none",
-      envName: "",
-      buf: [],
-      textLines: [],
-      listItems: [],
-      tableRows: [],
-      figPath: "",
-      figCaption: ""
-    }
-  else {
-    blocks: flushed.blocks,
-    mode: "equation",
-    envName: opener,
-    buf: [t],
-    textLines: [],
-    listItems: [],
-    tableRows: [],
-    figPath: "",
-    figCaption: ""
-  }
+    texModeState(mkText("${opener}${eqText}${closer}", "equation-display", 0) :: flushed.blocks, "none", "", [])
+  else texModeState(flushed.blocks, "equation", opener, [t])
 }
 
 -- ---------------------------------------------------------------------------
@@ -520,28 +483,8 @@ pure func texHandleEquationLine(state: TexState, line: string, t: string) -> Tex
   if isClose then {
     -- buf is stored reversed (prepend O(1)) — reverse before joining.
     let raw = texJoinLines(reverse([line] ++ state.buf)) in
-    {
-      blocks: mkText(raw, "equation-display", 0) :: state.blocks,
-      mode: "none",
-      envName: "",
-      buf: [],
-      textLines: [],
-      listItems: [],
-      tableRows: [],
-      figPath: "",
-      figCaption: ""
-    }
-  } else {
-    blocks: state.blocks,
-    mode: "equation",
-    envName: state.envName,
-    buf: [line] ++ state.buf,
-    textLines: [],
-    listItems: [],
-    tableRows: [],
-    figPath: "",
-    figCaption: ""
-  }
+    texModeState(mkText(raw, "equation-display", 0) :: state.blocks, "none", "", [])
+  } else texModeState(state.blocks, "equation", state.envName, [line] ++ state.buf)
 }
 
 -- ---------------------------------------------------------------------------
@@ -550,28 +493,8 @@ pure func texHandleEquationLine(state: TexState, line: string, t: string) -> Tex
 pure func texHandleVerbatimLine(state: TexState, line: string, t: string) -> TexState {
   if startsWith(t, "\\end{${state.envName}}") then
     let raw = texJoinLines(reverse(state.buf)) in
-    {
-      blocks: mkText(raw, "verbatim", 0) :: state.blocks,
-      mode: "none",
-      envName: "",
-      buf: [],
-      textLines: [],
-      listItems: [],
-      tableRows: [],
-      figPath: "",
-      figCaption: ""
-    }
-  else {
-    blocks: state.blocks,
-    mode: state.mode,
-    envName: state.envName,
-    buf: [line] ++ state.buf,
-    textLines: [],
-    listItems: [],
-    tableRows: [],
-    figPath: "",
-    figCaption: ""
-  }
+    texModeState(mkText(raw, "verbatim", 0) :: state.blocks, "none", "", [])
+  else texModeState(state.blocks, state.mode, state.envName, [line] ++ state.buf)
 }
 
 -- ---------------------------------------------------------------------------
@@ -580,50 +503,21 @@ pure func texHandleVerbatimLine(state: TexState, line: string, t: string) -> Tex
 pure func texHandleListLine(state: TexState, line: string, t: string) -> TexState {
   if startsWith(t, "\\end{${state.envName}}") then
     let ordered = state.envName == "enumerate" in
-    {
-      blocks: mkList(map(texCleanInline, reverse(state.listItems)), ordered) :: state.blocks,
-      mode: "none",
-      envName: "",
-      buf: [],
-      textLines: [],
-      listItems: [],
-      tableRows: [],
-      figPath: "",
-      figCaption: ""
-    }
+    texModeState(mkList(map(texCleanInline, reverse(state.listItems)), ordered) :: state.blocks, "none", "", [])
   else if startsWith(t, "\\item") then
     let after = if startsWith(t, "\\item ") then substring(t, 6, length(t))
                 else if length(t) > 5 then substring(t, 5, length(t))
                 else "" in
-    {
-      blocks: state.blocks,
-      mode: state.mode,
-      envName: state.envName,
-      buf: [],
-      textLines: [],
-      listItems: [after] ++ state.listItems,
-      tableRows: [],
-      figPath: "",
-      figCaption: ""
-    }
+    texListItemsState(state, [after] ++ state.listItems)
   else if listLength(state.listItems) == 0 then state
-  else {
-    -- Continuation of previous item
-    let items = state.listItems in
-    let lastIdx = listLength(items) - 1 in
-    let updated = texUpdateLastItem(items, t) in
-    {
-      blocks: state.blocks,
-      mode: state.mode,
-      envName: state.envName,
-      buf: [],
-      textLines: [],
-      listItems: updated,
-      tableRows: [],
-      figPath: "",
-      figCaption: ""
-    }
-  }
+  -- Continuation of previous item
+  else texListItemsState(state, texUpdateLastItem(state.listItems, t))
+}
+
+-- Same block list and environment, only the given list items accumulated.
+pure func texListItemsState(state: TexState, items: [string]) -> TexState {
+  let base = texModeState(state.blocks, state.mode, state.envName, []);
+  { base | listItems: items }
 }
 
 -- listItems is stored reversed (most-recent item at head); "last" visible
@@ -646,17 +540,7 @@ pure func texHandleTabularLine(state: TexState, line: string, t: string) -> TexS
       headerRow :: bodyRows => {
         let header = map(\s. simpleCell(texCleanInline(s)), headerRow) in
         let body = map(\r. map(\s. simpleCell(texCleanInline(s)), r), bodyRows) in
-        {
-          blocks: mkTable(body, header) :: state.blocks,
-          mode: "none",
-          envName: "",
-          buf: [],
-          textLines: [],
-          listItems: [],
-          tableRows: [],
-          figPath: "",
-          figCaption: ""
-        }
+        texModeState(mkTable(body, header) :: state.blocks, "none", "", [])
       }
     }
   else if startsWith(t, "\\hline") || startsWith(t, "\\toprule") || startsWith(t, "\\midrule") || startsWith(t, "\\bottomrule") then state
@@ -707,17 +591,7 @@ pure func texAbsorbTabularSegs(state: TexState, segs: [string]) -> TexState =
 -- ---------------------------------------------------------------------------
 pure func texHandleFigureLine(state: TexState, line: string, t: string) -> TexState {
   if startsWith(t, "\\end{${state.envName}}") then
-    {
-      blocks: mkImage(state.figPath, texCleanInline(state.figCaption), "image/*") :: state.blocks,
-      mode: "none",
-      envName: "",
-      buf: [],
-      textLines: [],
-      listItems: [],
-      tableRows: [],
-      figPath: "",
-      figCaption: ""
-    }
+    texModeState(mkImage(state.figPath, texCleanInline(state.figCaption), "image/*") :: state.blocks, "none", "", [])
   else if contains(t, "\\includegraphics") then
     let incIdx = find(t, "\\includegraphics") in
     let rest = substring(t, incIdx, length(t)) in
@@ -761,29 +635,9 @@ pure func texHandleFigureLine(state: TexState, line: string, t: string) -> TexSt
 pure func texHandleAbstractLine(state: TexState, line: string, t: string) -> TexState {
   if startsWith(t, "\\end{abstract}") then {
     let text = texCleanInline(texJoinLines(reverse(state.buf))) in
-    {
-      blocks: mkSection("abstract", [mkText(text, "abstract", 0)]) :: state.blocks,
-      mode: "none",
-      envName: "",
-      buf: [],
-      textLines: [],
-      listItems: [],
-      tableRows: [],
-      figPath: "",
-      figCaption: ""
-    }
+    texModeState(mkSection("abstract", [mkText(text, "abstract", 0)]) :: state.blocks, "none", "", [])
   } else if length(t) == 0 then state
-  else {
-    blocks: state.blocks,
-    mode: state.mode,
-    envName: state.envName,
-    buf: [t] ++ state.buf,
-    textLines: [],
-    listItems: [],
-    tableRows: [],
-    figPath: "",
-    figCaption: ""
-  }
+  else texModeState(state.blocks, state.mode, state.envName, [t] ++ state.buf)
 }
 
 -- ---------------------------------------------------------------------------
@@ -792,17 +646,7 @@ pure func texHandleAbstractLine(state: TexState, line: string, t: string) -> Tex
 pure func texHandleBiblioLine(state: TexState, line: string, t: string) -> TexState {
   if startsWith(t, "\\end{thebibliography}") then
     let entries = map(\s. mkText(texCleanInline(s), "bibitem", 0), reverse(state.listItems)) in
-    {
-      blocks: mkSection("bibliography", entries) :: state.blocks,
-      mode: "none",
-      envName: "",
-      buf: [],
-      textLines: [],
-      listItems: [],
-      tableRows: [],
-      figPath: "",
-      figCaption: ""
-    }
+    texModeState(mkSection("bibliography", entries) :: state.blocks, "none", "", [])
   else if startsWith(t, "\\bibitem") then
     -- Extract optional [] and {key}, then the body starts after
     let body = texBibitemBody(t) in
@@ -879,27 +723,7 @@ pure func texFlushText(state: TexState) -> TexState
   else {
     -- textLines is stored reversed (prepend on append) — reverse before joining.
     let text = texCleanInline(texJoinLines(reverse(state.textLines))) in
-    if length(trim(text)) == 0 then {
-      blocks: state.blocks,
-      mode: state.mode,
-      envName: state.envName,
-      buf: state.buf,
-      textLines: [],
-      listItems: state.listItems,
-      tableRows: state.tableRows,
-      figPath: state.figPath,
-      figCaption: state.figCaption
-    } else {
-      blocks: mkText(text, "paragraph", 0) :: state.blocks,
-      mode: state.mode,
-      envName: state.envName,
-      buf: state.buf,
-      textLines: [],
-      listItems: state.listItems,
-      tableRows: state.tableRows,
-      figPath: state.figPath,
-      figCaption: state.figCaption
-    }
+    if length(trim(text)) == 0 then { state | textLines: [] } else { state | blocks: mkText(text, "paragraph", 0) :: state.blocks, textLines: [] }
   }
 }
 

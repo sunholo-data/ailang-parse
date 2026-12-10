@@ -491,71 +491,73 @@ pure func flushPendingInsert(st: DxfState) -> DxfState =
     }
   }
 
+-- One typed helper per entity kind: inline, these branches cost 45k of the
+-- module's 144k in-browser type-check steps (CI ceiling 100k,
+-- tests/browser/module-budget.spec.ts). Behaviour is unchanged.
 pure func flushEntity(st: DxfState) -> DxfState {
   let e = st.ent;
   if length(e.kind) == 0 then st
-  else {
-    let hasP1 = e.hasX && e.hasY;
-    let hasP2 = e.hasX2 && e.hasY2;
-    if e.kind == "ATTRIB" then {
-      let val = cleanDxfText(e.text);
-      let attr = { tag: e.tag, value: val };
-      match st.pendingInsert {
-        Some(ins) =>
-          { st | ent: emptyCurEnt(),
-                 pendingInsert: Some({ ins | attrs: attr :: ins.attrs }) },
-        None => { st | ent: emptyCurEnt() }
-      }
-    }
-    else if e.kind == "VERTEX" then {
-      -- Update bounding box on layer without counting vertices as separate entities
-      let stats2 = bumpLayerStat(st.layerStats, e.layer, 0, 0, 0, 0, hasP1, e.x, e.y, false, 0.0, 0.0);
-      { st | ent: emptyCurEnt(), layerStats: stats2 }
-    }
-    else {
-      -- Any non-ATTRIB entity flushes a previously open INSERT sequence
-      let st0 = flushPendingInsert(st);
-      if e.kind == "INSERT" then {
-        let ins = {
-          blockName: e.blockName, layer: e.layer,
-          x: e.x, y: e.y, hasPos: hasP1, attrs: []
-        };
-        let stats2 = bumpLayerStat(st0.layerStats, e.layer, 0, 1, 0, 0, hasP1, e.x, e.y, false, 0.0, 0.0);
-        if e.hasAttrs then
-          { st0 | ent: emptyCurEnt(), pendingInsert: Some(ins),
-                  layerStats: stats2, totalEntities: st0.totalEntities + 1 }
-        else
-          { st0 | ent: emptyCurEnt(), inserts: ins :: st0.inserts,
-                  layerStats: stats2, totalEntities: st0.totalEntities + 1 }
-      }
-      else if e.kind == "TEXT" || e.kind == "MTEXT" || e.kind == "LEADER" || e.kind == "MULTILEADER" then {
-        let txt = entFullText(e);
-        let stats2 = bumpLayerStat(st0.layerStats, e.layer, 1, 0, 0, 0, hasP1, e.x, e.y, false, 0.0, 0.0);
-        let notes2 = if length(txt) > 0
-          then { layer: e.layer, text: txt, x: e.x, y: e.y } :: st0.notes
-          else st0.notes;
-        { st0 | ent: emptyCurEnt(), notes: notes2,
-                layerStats: stats2, totalEntities: st0.totalEntities + 1 }
-      }
-      else if e.kind == "DIMENSION" then {
-        let dim = {
-          layer: e.layer,
-          explicitText: cleanDxfText(e.text),
-          measurement: trim(e.measurement),
-          x: e.x, y: e.y, hasPos: hasP1
-        };
-        let stats2 = bumpLayerStat(st0.layerStats, e.layer, 0, 0, 1, 0, hasP1, e.x, e.y, hasP2, e.x2, e.y2);
-        { st0 | ent: emptyCurEnt(), dims: dim :: st0.dims,
-                layerStats: stats2, totalEntities: st0.totalEntities + 1 }
-      }
-      else if isGeomEntity(e.kind) then {
-        let stats2 = bumpLayerStat(st0.layerStats, e.layer, 0, 0, 0, 1, hasP1, e.x, e.y, hasP2, e.x2, e.y2);
-        { st0 | ent: emptyCurEnt(), layerStats: stats2, totalEntities: st0.totalEntities + 1 }
-      }
-      else
-        { st0 | ent: emptyCurEnt(), totalEntities: st0.totalEntities + 1 }
-    }
+  else if e.kind == "ATTRIB" then dxfFlushAttrib(st, e)
+  else if e.kind == "VERTEX" then {
+    -- Update bounding box on layer without counting vertices as separate entities
+    let stats2 = bumpLayerStat(st.layerStats, e.layer, 0, 0, 0, 0, e.hasX && e.hasY, e.x, e.y, false, 0.0, 0.0);
+    { st | ent: emptyCurEnt(), layerStats: stats2 }
   }
+  -- Any non-ATTRIB entity flushes a previously open INSERT sequence
+  else dxfFlushCounted(flushPendingInsert(st), e)
+}
+
+pure func dxfFlushAttrib(st: DxfState, e: DxfCurEnt) -> DxfState {
+  let attr = { tag: e.tag, value: cleanDxfText(e.text) };
+  match st.pendingInsert {
+    Some(ins) =>
+      { st | ent: emptyCurEnt(),
+             pendingInsert: Some({ ins | attrs: attr :: ins.attrs }) },
+    None => { st | ent: emptyCurEnt() }
+  }
+}
+
+-- Entities that count towards totalEntities (everything but ATTRIB/VERTEX).
+pure func dxfFlushCounted(st0: DxfState, e: DxfCurEnt) -> DxfState {
+  let counted = { st0 | ent: emptyCurEnt(), totalEntities: st0.totalEntities + 1 };
+  if e.kind == "INSERT" then dxfFlushInsert(counted, e)
+  else if e.kind == "TEXT" || e.kind == "MTEXT" || e.kind == "LEADER" || e.kind == "MULTILEADER" then dxfFlushNote(counted, e)
+  else if e.kind == "DIMENSION" then dxfFlushDim(counted, e)
+  else if isGeomEntity(e.kind) then
+    { counted | layerStats: bumpLayerStat(counted.layerStats, e.layer, 0, 0, 0, 1, e.hasX && e.hasY, e.x, e.y, e.hasX2 && e.hasY2, e.x2, e.y2) }
+  else counted
+}
+
+pure func dxfFlushInsert(st: DxfState, e: DxfCurEnt) -> DxfState {
+  let hasP1 = e.hasX && e.hasY;
+  let ins = {
+    blockName: e.blockName, layer: e.layer,
+    x: e.x, y: e.y, hasPos: hasP1, attrs: []
+  };
+  let stats2 = bumpLayerStat(st.layerStats, e.layer, 0, 1, 0, 0, hasP1, e.x, e.y, false, 0.0, 0.0);
+  if e.hasAttrs then { st | pendingInsert: Some(ins), layerStats: stats2 }
+  else { st | inserts: ins :: st.inserts, layerStats: stats2 }
+}
+
+pure func dxfFlushNote(st: DxfState, e: DxfCurEnt) -> DxfState {
+  let txt = entFullText(e);
+  let stats2 = bumpLayerStat(st.layerStats, e.layer, 1, 0, 0, 0, e.hasX && e.hasY, e.x, e.y, false, 0.0, 0.0);
+  let notes2 = if length(txt) > 0
+    then { layer: e.layer, text: txt, x: e.x, y: e.y } :: st.notes
+    else st.notes;
+  { st | notes: notes2, layerStats: stats2 }
+}
+
+pure func dxfFlushDim(st: DxfState, e: DxfCurEnt) -> DxfState {
+  let hasP1 = e.hasX && e.hasY;
+  let dim = {
+    layer: e.layer,
+    explicitText: cleanDxfText(e.text),
+    measurement: trim(e.measurement),
+    x: e.x, y: e.y, hasPos: hasP1
+  };
+  let stats2 = bumpLayerStat(st.layerStats, e.layer, 0, 0, 1, 0, hasP1, e.x, e.y, e.hasX2 && e.hasY2, e.x2, e.y2);
+  { st | dims: dim :: st.dims, layerStats: stats2 }
 }
 
 -- =====================================================================
@@ -819,8 +821,15 @@ pure func buildInsertsSection(inserts: [DxfInsert], blockTexts: [DxfBlockText]) 
   let attributed = filter(\ins. listLength(ins.attrs) > 0, visibleInserts);
   let unattributed = filter(\ins. listLength(ins.attrs) == 0, visibleInserts);
   let unattrCounts = foldl(\acc ins. bumpUnattr(acc, ins.blockName, ins.layer), [], unattributed);
+  let inner = concat(dxfAttributedTable(attributed), concat(dxfUnattrTable(unattrCounts), dxfStaticTextTable(blockTexts)));
+  match inner {
+    [] => [],
+    _ => [mkSection("drawing-inserts", mkHeading("Block References & Title Block Attributes", 2) :: inner)]
+  }
+}
 
-  let attrBlocks = match attributed {
+pure func dxfAttributedTable(attributed: [DxfInsert]) -> [Block] =
+  match attributed {
     [] => [],
     _ => {
       let hdrs = [simpleCell("Block"), simpleCell("Layer"), simpleCell("Position (X, Y)"), simpleCell("Attributes")];
@@ -832,9 +841,10 @@ pure func buildInsertsSection(inserts: [DxfInsert], blockTexts: [DxfBlockText]) 
       ], attributed);
       [mkTableFull(rows, hdrs, "Attributed Block References")]
     }
-  };
+  }
 
-  let unattrBlocks = match unattrCounts {
+pure func dxfUnattrTable(unattrCounts: [UnattrCount]) -> [Block] =
+  match unattrCounts {
     [] => [],
     _ => {
       let hdrs = [simpleCell("Block"), simpleCell("Layer"), simpleCell("Count")];
@@ -845,9 +855,10 @@ pure func buildInsertsSection(inserts: [DxfInsert], blockTexts: [DxfBlockText]) 
       ], unattrCounts);
       [mkTableFull(rows, hdrs, "Block Reference Counts")]
     }
-  };
+  }
 
-  let staticBlocks = match blockTexts {
+pure func dxfStaticTextTable(blockTexts: [DxfBlockText]) -> [Block] =
+  match blockTexts {
     [] => [],
     _ => {
       let hdrs = [simpleCell("Block Definition"), simpleCell("Layer"), simpleCell("Static Text / Default")];
@@ -858,14 +869,7 @@ pure func buildInsertsSection(inserts: [DxfInsert], blockTexts: [DxfBlockText]) 
       ], blockTexts);
       [mkTableFull(rows, hdrs, "Block Definition Static Text")]
     }
-  };
-
-  let inner = concat(attrBlocks, concat(unattrBlocks, staticBlocks));
-  match inner {
-    [] => [],
-    _ => [mkSection("drawing-inserts", mkHeading("Block References & Title Block Attributes", 2) :: inner)]
   }
-}
 
 pure func buildNotesSection(notes: [DxfNote]) -> [Block] =
   match notes {
@@ -937,26 +941,7 @@ pure func buildLayersSection(layers: [DxfLayer], stats: [DxfLayerStat]) -> [Bloc
         simpleCell("Notes"), simpleCell("Inserts"), simpleCell("Dims"), simpleCell("Geometry"),
         simpleCell("Bounding Box")
       ];
-      let rows = map(\lname. {
-        let defOpt = findLayerDef(layers, lname);
-        let stOpt = findLayerStat(stats, lname);
-        let stateStr = match defOpt { Some(l) => layerStateLabel(l), None => "On" };
-        let colorStr = match defOpt { Some(l) => show(absInt(l.color)), None => "" };
-        let ltStr = match defOpt { Some(l) => l.linetype, None => "" };
-        let tCnt = match stOpt { Some(s) => show(s.textCount), None => "0" };
-        let iCnt = match stOpt { Some(s) => show(s.insertCount), None => "0" };
-        let dCnt = match stOpt { Some(s) => show(s.dimCount), None => "0" };
-        let gCnt = match stOpt { Some(s) => show(s.geomCount), None => "0" };
-        let bboxStr = match stOpt {
-          Some(s) => if s.hasBbox then "${fmtPoint(s.minX, s.minY)} .. ${fmtPoint(s.maxX, s.maxY)}" else "",
-          None => ""
-        };
-        [
-          simpleCell(lname), simpleCell(stateStr), simpleCell(colorStr), simpleCell(ltStr),
-          simpleCell(tCnt), simpleCell(iCnt), simpleCell(dCnt), simpleCell(gCnt),
-          simpleCell(bboxStr)
-        ]
-      }, allNames);
+      let rows = map(\lname. dxfLayerRow(lname, findLayerDef(layers, lname), findLayerStat(stats, lname)), allNames);
       [mkSection("drawing-layers", [
         mkHeading("Layer & Geometry Summary", 2),
         mkTable(rows, hdrs)
@@ -964,6 +949,26 @@ pure func buildLayersSection(layers: [DxfLayer], stats: [DxfLayerStat]) -> [Bloc
     }
   }
 }
+
+-- One row of the layer summary: the layer's TABLES definition (if any) and
+-- the entity statistics gathered for it (if any).
+pure func dxfLayerRow(lname: string, defOpt: Option[DxfLayer], stOpt: Option[DxfLayerStat]) -> [TableCell] =
+  concat([
+    simpleCell(lname),
+    simpleCell(match defOpt { Some(l) => layerStateLabel(l), None => "On" }),
+    simpleCell(match defOpt { Some(l) => show(absInt(l.color)), None => "" }),
+    simpleCell(match defOpt { Some(l) => l.linetype, None => "" })
+  ], dxfLayerStatCells(stOpt))
+
+pure func dxfLayerStatCells(stOpt: Option[DxfLayerStat]) -> [TableCell] =
+  match stOpt {
+    Some(s) => [
+      simpleCell(show(s.textCount)), simpleCell(show(s.insertCount)),
+      simpleCell(show(s.dimCount)), simpleCell(show(s.geomCount)),
+      simpleCell(if s.hasBbox then "${fmtPoint(s.minX, s.minY)} .. ${fmtPoint(s.maxX, s.maxY)}" else "")
+    ],
+    None => [simpleCell("0"), simpleCell("0"), simpleCell("0"), simpleCell("0"), simpleCell("")]
+  }
 
 -- =====================================================================
 -- Main entry point

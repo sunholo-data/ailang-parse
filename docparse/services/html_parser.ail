@@ -193,22 +193,25 @@ pure func htmlProcessNode(node: XmlNode) -> [Block] {
 }
 
 -- Element-only dispatch (text + comment cases handled by the caller).
+--
+-- Each branch is one call into a typed helper below. Written inline, the
+-- branches' `let … in` bodies cost 73k of the module's 102k in-browser
+-- type-check steps (CI ceiling 100k, tests/browser/module-budget.spec.ts);
+-- the checker re-solves the whole chain's context per branch. Dispatch
+-- order and behaviour are unchanged.
 pure func htmlProcessElement(node: XmlNode) -> [Block] {
   let tag = getTag(node);
 
   -- Headings (rare per node but block-level elements).
-  if tag == "h1" then [mkHeadingRuns(htmlDeepText(node), 1, htmlRunsFor(node))]
-  else if tag == "h2" then [mkHeadingRuns(htmlDeepText(node), 2, htmlRunsFor(node))]
-  else if tag == "h3" then [mkHeadingRuns(htmlDeepText(node), 3, htmlRunsFor(node))]
-  else if tag == "h4" then [mkHeadingRuns(htmlDeepText(node), 4, htmlRunsFor(node))]
-  else if tag == "h5" then [mkHeadingRuns(htmlDeepText(node), 5, htmlRunsFor(node))]
-  else if tag == "h6" then [mkHeadingRuns(htmlDeepText(node), 6, htmlRunsFor(node))]
+  if tag == "h1" then htmlHeadingBlocks(node, 1)
+  else if tag == "h2" then htmlHeadingBlocks(node, 2)
+  else if tag == "h3" then htmlHeadingBlocks(node, 3)
+  else if tag == "h4" then htmlHeadingBlocks(node, 4)
+  else if tag == "h5" then htmlHeadingBlocks(node, 5)
+  else if tag == "h6" then htmlHeadingBlocks(node, 6)
 
   -- Paragraphs
-  else if tag == "p" then
-    let text = trim(htmlDeepText(node)) in
-    if length(text) > 0 then [mkTextRuns(text, "normal", 0, htmlRunsFor(node))]
-    else []
+  else if tag == "p" then htmlParagraphBlocks(node)
 
   -- Tables (html_layout reads print-laid-out ones and drops empty spacers)
   else if tag == "table" then htmlLayoutTableBlocks(node, htmlParseTable, htmlDeepText)
@@ -223,130 +226,66 @@ pure func htmlProcessElement(node: XmlNode) -> [Block] {
   -- string. Width and height parse the raw attribute value as an
   -- integer; non-numeric values (e.g. "100%") fall back to 0 because
   -- we don't model fractional/percentage sizes.
-  else if tag == "img" then
-    [htmlParseImg(node, "")]
+  else if tag == "img" then [htmlParseImg(node, "")]
 
-  -- Anchors (<a href>) — HTML5 treats <a> as a "transparent" element
-  -- that may wrap block-level content (e.g. `<a class="card"><img><h3>title</h3></a>`).
-  -- Strategy: recurse into children to surface any block content (images,
-  -- headings, nested structure), and ALSO emit a LinkBlock if href is
-  -- present so the URL is captured. Anchors without href (named anchors,
-  -- placeholders) collapse to text/blocks via children-recursion alone.
-  else if tag == "a" then
-    let href = getOrElse(getAttr(node, "href"), "") in
-    let title = getOrElse(getAttr(node, "title"), "") in
-    let inner = htmlProcessChildrenOf(node) in
-    let linkText = trim(htmlDeepText(node)) in
-    let textOnly = htmlBlocksAreTextOnly(inner) in
-    if length(href) > 0 then
-      -- Has href: anchor is a real link.
-      -- If the inner content is just text, emit a single LinkBlock
-      -- carrying both the visible text and the URL.
-      -- If the inner content has structure (img, heading, nested blocks),
-      -- emit the structured blocks first, then a LinkBlock describing
-      -- the link itself (with the visible text or a "(link)" placeholder
-      -- if the text is empty).
-      if textOnly then
-        if length(linkText) > 0
-        then [LinkBlock({text: linkText, href: href, title: title})]
-        else []
-      else
-        concat(inner, [LinkBlock({text: if length(linkText) > 0 then linkText else "(link)", href: href, title: title})])
-    else
-      -- No href: not really a link. Just produce inner content or text.
-      if listLength(inner) > 0 then inner
-      else if length(linkText) > 0 then [mkText(linkText, "normal", 0)]
-      else []
+  -- Anchors (<a href>) — see htmlAnchorBlocks.
+  else if tag == "a" then htmlAnchorBlocks(node)
 
   -- Semantic sections — recurse into children wrapped in SectionBlock
   else if tag == "article" || tag == "section" || tag == "main" ||
-          tag == "aside" || tag == "nav" then
-    let blocks = htmlProcessChildrenOf(node) in
-    if listLength(blocks) > 0 then [mkSection(tag, blocks)]
-    else []
+          tag == "aside" || tag == "nav" then htmlSectionBlocks(node, tag)
 
   -- Header/footer sections
-  else if tag == "header" || tag == "footer" then
-    let blocks = htmlProcessChildrenOf(node) in
-    if listLength(blocks) > 0 then [mkSection(tag, blocks)]
-    else []
+  else if tag == "header" || tag == "footer" then htmlSectionBlocks(node, tag)
 
   -- <div>: html_layout reads page-layout HTML (EDGAR filings) and hands any
   -- other div back to htmlProcessChildrenOf.
   else if tag == "div" then htmlLayoutDiv(node, htmlProcessNode, htmlDeepText, htmlProcessChildrenOf)
 
   -- Block-level containers that flatten into the parent stream.
-  else if tag == "div" || tag == "blockquote" ||
-          tag == "fieldset" || tag == "form" then
+  else if tag == "blockquote" || tag == "fieldset" || tag == "form" then
     htmlProcessChildrenOf(node)
 
   -- <figure>/<figcaption>: a figure is an image (or other media) with
   -- an attached caption. Emit a SectionBlock(kind: "figure") so the
   -- caption stays paired with the image instead of floating away.
-  else if tag == "figure" then
-    let blocks = htmlProcessChildrenOf(node) in
-    if listLength(blocks) > 0 then [mkSection("figure", blocks)]
-    else []
+  else if tag == "figure" then htmlSectionBlocks(node, "figure")
 
   -- <figcaption>: the caption inside a <figure>. Promoted to a small
   -- TextBlock with the "caption" style so consumers can recognise it.
-  else if tag == "figcaption" then
-    let text = trim(htmlDeepText(node)) in
-    if length(text) > 0 then [mkText(text, "caption", 0)]
-    else []
+  else if tag == "figcaption" then htmlTrimmedTextBlocks(node, "caption")
 
   -- <address>: contact info / authorship block. Treated as its own
   -- semantic section so it can be surfaced separately from body text.
-  else if tag == "address" then
-    let blocks = htmlProcessChildrenOf(node) in
-    if listLength(blocks) > 0 then [mkSection("address", blocks)]
-    else {
-      let text = trim(htmlDeepText(node)) in
-      if length(text) > 0 then [mkText(text, "address", 0)]
-      else []
-    }
+  else if tag == "address" then htmlAddressBlocks(node)
 
   -- <details>/<summary>: collapsible disclosure widget. Treat as a
   -- SectionBlock(kind: "details") so the structure is preserved; the
   -- <summary> child (if present) renders as a level-3 heading inside.
-  else if tag == "details" then
-    let blocks = htmlProcessChildrenOf(node) in
-    if listLength(blocks) > 0 then [mkSection("details", blocks)]
-    else []
+  else if tag == "details" then htmlSectionBlocks(node, "details")
 
   -- <summary>: the disclosure caption inside a <details>. Promote to a
   -- heading so it stands out from the details body.
-  else if tag == "summary" then
-    let text = trim(htmlDeepText(node)) in
-    if length(text) > 0 then [mkHeading(text, 3)]
-    else []
+  else if tag == "summary" then htmlSummaryBlocks(node)
 
   -- <picture> for responsive images: HTML5 picks one <source srcset>
   -- candidate at runtime and falls back to the <img> child. We collect
   -- all <source srcset> values (comma-joined) and attach them to the
   -- fallback <img>'s srcset attribute, then emit the <img> as a single
   -- ImageBlock. Any <img>'s own srcset takes priority and is preserved.
-  else if tag == "picture" then
-    htmlParsePicture(node)
+  else if tag == "picture" then htmlParsePicture(node)
 
   -- Pre/code blocks → TextBlock with code style. If the <pre> wraps a
   -- single <code class="language-X"> child, the language tag is
   -- captured as `code-X` in the style field; otherwise the style is
   -- just `code`.
-  else if tag == "pre" then
-    let text = htmlDeepText(node) in
-    if length(text) > 0
-    then [mkText(text, htmlPreCodeStyle(node), 0)]
-    else []
+  else if tag == "pre" then htmlPreBlocks(node)
 
   -- Definition lists
   else if tag == "dl" then htmlParseDl(node)
 
   -- Skip non-content embedded/chrome tags (incl. inline SVG paths & canvas)
-  else if tag == "script" || tag == "style" || tag == "head" ||
-          tag == "meta" || tag == "link" || tag == "noscript" ||
-          tag == "template" || tag == "svg" || tag == "canvas" ||
-          tag == "iframe" then []
+  else if htmlIsSkippedTag(tag) then []
 
   -- Horizontal rule → section break marker
   else if tag == "hr" then [mkText("---", "separator", 0)]
@@ -361,18 +300,97 @@ pure func htmlProcessElement(node: XmlNode) -> [Block] {
   -- rather than flattened to one text blob.
   else if contains(tag, "-") || tag == "hgroup" || tag == "search" ||
           tag == "dialog" || tag == "center" || tag == "slot" then
-    let inner = htmlProcessChildrenOf(node) in
-    if listLength(inner) > 0 then inner
-    else
-      let text = trim(htmlDeepText(node)) in
-      if length(text) > 0 then [mkText(text, "normal", 0)]
-      else []
+    htmlChildrenOrText(node)
 
   -- Fallback: inline/form elements (<select>, <label>, <button>, <span>, etc.)
+  else htmlTrimmedTextBlocks(node, "normal")
+}
+
+pure func htmlIsSkippedTag(tag: string) -> bool =
+  tag == "script" || tag == "style" || tag == "head" ||
+  tag == "meta" || tag == "link" || tag == "noscript" ||
+  tag == "template" || tag == "svg" || tag == "canvas" ||
+  tag == "iframe"
+
+pure func htmlHeadingBlocks(node: XmlNode, level: int) -> [Block] =
+  [mkHeadingRuns(htmlDeepText(node), level, htmlRunsFor(node))]
+
+pure func htmlParagraphBlocks(node: XmlNode) -> [Block] {
+  let text = trim(htmlDeepText(node));
+  if length(text) > 0 then [mkTextRuns(text, "normal", 0, htmlRunsFor(node))]
+  else []
+}
+
+-- The node's trimmed deep text as one TextBlock of `style`, or nothing.
+pure func htmlTrimmedTextBlocks(node: XmlNode, style: string) -> [Block] {
+  let text = trim(htmlDeepText(node));
+  if length(text) > 0 then [mkText(text, style, 0)]
+  else []
+}
+
+-- The node's children wrapped in a SectionBlock of `kind`, or nothing.
+pure func htmlSectionBlocks(node: XmlNode, kind: string) -> [Block] {
+  let blocks = htmlProcessChildrenOf(node);
+  if listLength(blocks) > 0 then [mkSection(kind, blocks)]
+  else []
+}
+
+pure func htmlAddressBlocks(node: XmlNode) -> [Block] {
+  let blocks = htmlProcessChildrenOf(node);
+  if listLength(blocks) > 0 then [mkSection("address", blocks)]
+  else htmlTrimmedTextBlocks(node, "address")
+}
+
+pure func htmlSummaryBlocks(node: XmlNode) -> [Block] {
+  let text = trim(htmlDeepText(node));
+  if length(text) > 0 then [mkHeading(text, 3)]
+  else []
+}
+
+pure func htmlPreBlocks(node: XmlNode) -> [Block] {
+  let text = htmlDeepText(node);
+  if length(text) > 0 then [mkText(text, htmlPreCodeStyle(node), 0)]
+  else []
+}
+
+-- Children's blocks if there are any, else the trimmed deep text.
+pure func htmlChildrenOrText(node: XmlNode) -> [Block] {
+  let inner = htmlProcessChildrenOf(node);
+  if listLength(inner) > 0 then inner
+  else htmlTrimmedTextBlocks(node, "normal")
+}
+
+-- Anchors (<a href>) — HTML5 treats <a> as a "transparent" element
+-- that may wrap block-level content (e.g. `<a class="card"><img><h3>title</h3></a>`).
+-- Strategy: recurse into children to surface any block content (images,
+-- headings, nested structure), and ALSO emit a LinkBlock if href is
+-- present so the URL is captured. Anchors without href (named anchors,
+-- placeholders) collapse to text/blocks via children-recursion alone.
+pure func htmlAnchorBlocks(node: XmlNode) -> [Block] {
+  let href = getOrElse(getAttr(node, "href"), "");
+  let inner = htmlProcessChildrenOf(node);
+  let linkText = trim(htmlDeepText(node));
+  if length(href) > 0 then
+    htmlLinkBlocks(inner, linkText, href, getOrElse(getAttr(node, "title"), ""))
   else
-    let text = trim(htmlDeepText(node)) in
-    if length(text) > 0 then [mkText(text, "normal", 0)]
+    -- No href: not really a link. Just produce inner content or text.
+    if listLength(inner) > 0 then inner
+    else if length(linkText) > 0 then [mkText(linkText, "normal", 0)]
     else []
+}
+
+-- Has href: the anchor is a real link. If the inner content is just text,
+-- emit a single LinkBlock carrying both the visible text and the URL. If it
+-- has structure (img, heading, nested blocks), emit the structured blocks
+-- first, then a LinkBlock describing the link itself (with the visible text
+-- or a "(link)" placeholder if the text is empty).
+pure func htmlLinkBlocks(inner: [Block], linkText: string, href: string, title: string) -> [Block] {
+  if htmlBlocksAreTextOnly(inner) then
+    if length(linkText) > 0
+    then [LinkBlock({text: linkText, href: href, title: title})]
+    else []
+  else
+    concat(inner, [LinkBlock({text: if length(linkText) > 0 then linkText else "(link)", href: href, title: title})])
 }
 
 -- Parse an <img> node into a Block. `inheritedSrcset` is non-empty
