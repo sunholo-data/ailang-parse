@@ -311,3 +311,128 @@ test('golden: ailang_formats.csv — single table renders as markdown', () => {
   assert.match(md, /\|/); // pipes present → table emitted
   assert.match(md, /---/); // separator row present
 });
+
+// ── LLM bundle (workbench "Download LLM bundle (.zip)") ────────────────
+// The bundle is what a person with no API key drops into ChatGPT / Claude /
+// Gemini, so the properties pinned here are the ones that matter there: every
+// embedded image becomes exactly one file the Markdown points at, and no
+// base64 survives into the Markdown or the JSON.
+
+// 1×1 PNG and 1×1 GIF, real bytes.
+const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+const GIF_B64 = 'R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==';
+
+function deckWithImages() {
+  return [
+    { type: 'section', kind: 'slide', blocks: [
+      { type: 'heading', level: 1, text: 'Intro' },
+    ] },
+    { type: 'section', kind: 'slide', blocks: [
+      { type: 'heading', level: 1, text: 'Pilot results' },
+      { type: 'image', title: 'ppt/media/image1.png', mime: 'image/png', description: '', data: PNG_B64, dataLength: PNG_B64.length },
+      // Same picture reused on the slide: one file, not two.
+      { type: 'image', title: 'ppt/media/image1.png', mime: 'image/png', description: '', data: PNG_B64, dataLength: PNG_B64.length },
+    ] },
+    { type: 'section', kind: 'slide', blocks: [
+      // data: URL form, different bytes, colliding basename after slugging.
+      { type: 'image', title: 'ppt/media/image1.gif', mime: 'image/unknown', description: 'Pilot validation results', data: 'data:image/gif;base64,' + GIF_B64 },
+      // No payload: stays a plain reference, no file.
+      { type: 'image', title: 'https://example.com/logo.png', mime: 'image/png', description: '' },
+    ] },
+  ];
+}
+
+test('imagePayload accepts raw base64 and data: URLs, rejects junk', () => {
+  assert.equal(DPB.imagePayload({ type: 'image', mime: 'image/png', data: PNG_B64 }).base64, PNG_B64);
+  const p = DPB.imagePayload({ type: 'image', mime: 'image/png', src: 'data:image/gif;base64,' + GIF_B64 });
+  assert.equal(p.mime, 'image/gif', 'data: URL mime describes the bytes');
+  assert.equal(p.base64, GIF_B64);
+  assert.equal(p.bytes, Buffer.from(GIF_B64, 'base64').length);
+  assert.equal(DPB.imagePayload({ type: 'image', data: 'not base64!' }), null);
+  assert.equal(DPB.imagePayload({ type: 'image', src: 'https://example.com/a.png' }), null);
+  assert.equal(DPB.imagePayload({ type: 'image', src: 'data:image/svg+xml,%3Csvg%3E' }), null);
+});
+
+test('indexImages: one file per distinct payload, named by slide, deduplicated', () => {
+  const idx = DPB.indexImages(deckWithImages());
+  assert.deepEqual(idx.images.map((e) => e.path), [
+    'images/slide-2-image1.png',
+    'images/slide-3-image1.gif',
+  ]);
+  assert.equal(idx.images[0].occurrences, 2);
+  assert.equal(idx.undescribed, 1, 'only the PNG lacks a description');
+  // lookup works on flatten() clones too — the workbench renders clones.
+  const blocks = deckWithImages();
+  const idx2 = DPB.indexImages(blocks);
+  const flatClone = DPB.flatten(blocks).find((b) => b.type === 'image');
+  assert.equal(idx2.lookup(flatClone).path, 'images/slide-2-image1.png');
+});
+
+test('indexImages: colliding names get a numeric suffix', () => {
+  const idx = DPB.indexImages([
+    { type: 'image', title: 'word/media/image1.png', mime: 'image/png', data: PNG_B64 },
+    { type: 'image', title: 'word/media/image1.png', mime: 'image/png', data: GIF_B64 },
+    // Untitled, and the same bytes as the first: no third file.
+    { type: 'image', mime: 'image/png', data: PNG_B64 },
+  ]);
+  assert.deepEqual(idx.images.map((e) => e.name), ['image1.png', 'image1-2.png']);
+});
+
+test('buildLlmBundle: markdown points at images/, never carries base64', () => {
+  const bundle = DPB.buildLlmBundle(deckWithImages(), 'Tender deck.pptx');
+  assert.equal(bundle.stem, 'Tender deck');
+  assert.deepEqual(bundle.files.map((f) => f.path), [
+    'Tender deck.md', 'Tender deck.json', 'README.txt',
+    'images/slide-2-image1.png', 'images/slide-3-image1.gif',
+  ]);
+  const md = bundle.markdown;
+  assert.ok(md.includes('![Image 1 (slide 2)](images/slide-2-image1.png)'), md);
+  assert.ok(md.includes('![Pilot validation results](images/slide-3-image1.gif)'), md);
+  assert.ok(!md.includes(PNG_B64) && !md.includes(GIF_B64), 'no base64 in markdown');
+  assert.ok(!/Gemini API key/.test(md.split('example.com')[0]), 'bundled images need no API-key nag');
+  // Slide structure from toMarkdown survives.
+  assert.match(md, /^# Intro/m);
+  assert.match(md, /^---$/m);
+});
+
+test('buildLlmBundle: JSON replaces payloads with imagePath and keeps the rest', () => {
+  const blocks = deckWithImages();
+  const bundle = DPB.buildLlmBundle(blocks, 'deck.pptx');
+  const text = bundle.files.find((f) => f.path === 'deck.json').text;
+  assert.ok(!text.includes(PNG_B64) && !text.includes(GIF_B64), 'no base64 in JSON');
+  const json = JSON.parse(text);
+  const imgs = json.blocks.flatMap((s) => s.blocks || []).filter((b) => b.type === 'image');
+  assert.deepEqual(imgs.map((b) => b.imagePath), [
+    'images/slide-2-image1.png', 'images/slide-2-image1.png', 'images/slide-3-image1.gif', undefined,
+  ]);
+  assert.equal(imgs[0].title, 'ppt/media/image1.png');
+  assert.equal(json.images.length, 2);
+  // Parser output is never mutated.
+  assert.equal(blocks[1].blocks[1].data, PNG_B64);
+});
+
+test('buildLlmBundle: image bytes decode to the original file', () => {
+  const bundle = DPB.buildLlmBundle(deckWithImages(), 'deck.pptx');
+  const png = bundle.files.find((f) => f.path.endsWith('.png'));
+  const bytes = Buffer.from(png.base64, 'base64');
+  assert.deepEqual([...bytes.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+});
+
+test('buildLlmBundle: README names the markdown file and the upload instruction', () => {
+  const bundle = DPB.buildLlmBundle(deckWithImages(), 'deck.pptx');
+  assert.match(bundle.readme, /Upload deck\.md \(and any files in images\/\) together into ChatGPT, Claude, or Gemini/);
+  assert.ok(bundle.readme.trim().split('\n').length <= 4);
+});
+
+test('buildLlmBundle: a document without images still bundles md + json', () => {
+  const blocks = loadFixture('comments_docx.json');
+  const bundle = DPB.buildLlmBundle(blocks, 'comments.docx');
+  assert.deepEqual(bundle.files.map((f) => f.path), ['comments.md', 'comments.json', 'README.txt']);
+  // With no images the bundle markdown is exactly the plain markdown.
+  assert.equal(bundle.markdown, DPB.toMarkdown(blocks));
+});
+
+test('toMarkdown without opts is unchanged for images (existing callers)', () => {
+  const md = DPB.toMarkdown([{ type: 'image', title: 'word/media/image1.png', mime: 'image/png', data: PNG_B64 }]);
+  assert.match(md, /^!\[Embedded image: word\/media\/image1\.png \(image\/png\)/);
+});

@@ -149,9 +149,14 @@
   // Preserves slide/sheet/chapter divisions, speaker-note labels, inline
   // formatting runs (bold, italic, strike, code, hyperlinks), and escapes
   // pipes/newlines inside table cells so PPTX/DOCX/XLSX tables stay valid.
-  function toMarkdown(blocks) {
+  //
+  // opts (optional):
+  //   imageMarkdown(b) — return a markdown string for an image block, or
+  //     null to fall back to the default rendering. The LLM bundle uses it
+  //     to point each embedded image at its extracted file in images/.
+  function toMarkdown(blocks, opts) {
     if (!Array.isArray(blocks)) return '';
-    var state = { slideNum: 0, divisionCount: 0 };
+    var state = { slideNum: 0, divisionCount: 0, opts: opts || {} };
     return renderBlockListMd(blocks, state);
   }
 
@@ -161,6 +166,10 @@
       if (!b || typeof b !== 'object') return '';
       if (typeOf(b) === 'section' && Array.isArray(b.blocks)) {
         return renderSectionMd(b, state);
+      }
+      if (typeOf(b) === 'image' && state.opts.imageMarkdown) {
+        var custom = state.opts.imageMarkdown(b);
+        if (custom != null) return custom;
       }
       return blockToMarkdown(b);
     }).filter(Boolean).join('\n\n');
@@ -281,6 +290,232 @@
     return txt;
   }
 
+  // ── LLM bundle ──────────────────────────────────────────────────────
+  // A parsed document as something a person can drop straight into
+  // ChatGPT / Claude / Gemini with no API key: Markdown whose image
+  // blocks reference extracted files in images/, the images themselves,
+  // and a JSON copy of the blocks with the base64 payloads replaced by
+  // those same relative paths. Pure data in, plain data out — the page
+  // that calls it owns the ZIP writer.
+
+  var IMAGE_EXT = {
+    'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/gif': 'gif',
+    'image/webp': 'webp', 'image/bmp': 'bmp', 'image/svg+xml': 'svg',
+    'image/tiff': 'tiff', 'image/emf': 'emf', 'image/x-emf': 'emf',
+    'image/wmf': 'wmf', 'image/x-wmf': 'wmf'
+  };
+
+  // The embedded payload of an image block as clean base64, or null.
+  // Accepts raw base64 in `data` (what the browser parser hydrates) and
+  // `data:<mime>;base64,...` URLs in either `data` or `src` (what small
+  // CLI JSON payloads carry). A data: URL's mime wins over the block's,
+  // since it describes the bytes themselves.
+  function imagePayload(b) {
+    if (!b || typeof b !== 'object') return null;
+    var raw = (typeof b.data === 'string' && b.data) ? b.data
+      : (typeof b.src === 'string' && /^data:/i.test(b.src)) ? b.src : '';
+    if (!raw) return null;
+    var mime = b.mime && b.mime !== 'image/unknown' ? b.mime : '';
+    var m = /^data:([^;,]*)((?:;[^;,]*)*),/i.exec(raw);
+    if (m) {
+      if (!/;base64/i.test(m[2])) return null;
+      if (m[1]) mime = m[1].toLowerCase();
+      raw = raw.slice(m[0].length);
+    }
+    var b64 = raw.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    if (!b64 || !/^[A-Za-z0-9+/]+=*$/.test(b64)) return null;
+    var pad = b64.charAt(b64.length - 1) === '=' ? (b64.charAt(b64.length - 2) === '=' ? 2 : 1) : 0;
+    return { base64: b64, mime: mime || 'application/octet-stream', bytes: Math.floor(b64.length * 3 / 4) - pad };
+  }
+
+  function slug(s) {
+    return String(s || '').toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  }
+
+  function imageExt(mime, title) {
+    if (IMAGE_EXT[mime]) return IMAGE_EXT[mime];
+    var m = /\.([a-z0-9]{2,5})$/i.exec(title || '');
+    return m ? m[1].toLowerCase() : 'bin';
+  }
+
+  // Walks the block tree in document order and gives every distinct
+  // embedded image one file under images/. Identical payloads (the same
+  // logo on twelve slides) share one file. Names carry their slide or
+  // sheet so a model can tie "slide-5-image1.png" back to the text.
+  //
+  // Returns { images: [entry], lookup(block) -> entry|null, undescribed }.
+  // lookup accepts the original blocks or flatten()'s clones (it keys on
+  // the payload string, which clones share).
+  function indexImages(blocks) {
+    var images = [];
+    var byRaw = new Map();
+    var byB64 = new Map();
+    var usedNames = {};
+    var slideNum = 0;
+
+    function contextFor(stack) {
+      for (var i = stack.length - 1; i >= 0; i--) {
+        var s = stack[i];
+        if (s.kind === 'slide') return { file: 'slide-' + s.num, label: 'slide ' + s.num };
+        if (s.kind === 'sheet' && s.name) return { file: 'sheet-' + slug(s.name), label: 'sheet ' + s.name };
+        if (s.kind === 'header' || s.kind === 'footer') return { file: s.kind, label: s.kind };
+      }
+      return null;
+    }
+
+    function uniqueName(base, ext) {
+      var name = base + '.' + ext;
+      for (var n = 2; usedNames[name]; n++) name = base + '-' + n + '.' + ext;
+      usedNames[name] = true;
+      return name;
+    }
+
+    function visit(list, stack) {
+      if (!Array.isArray(list)) return;
+      list.forEach(function (b) {
+        if (!b || typeof b !== 'object') return;
+        if (typeOf(b) === 'section' && Array.isArray(b.blocks)) {
+          var frame = { kind: b.kind, name: b.name };
+          if (b.kind === 'slide') frame.num = ++slideNum;
+          visit(b.blocks, stack.concat([frame]));
+          return;
+        }
+        if (typeOf(b) !== 'image') return;
+        var rawKey = b.data || b.src;
+        if (byRaw.has(rawKey)) {
+          var seen = byRaw.get(rawKey);
+          if (seen) {
+            seen.occurrences++;
+            if (b.description || b.alt) seen.described = true;
+          }
+          return;
+        }
+        var p = imagePayload(b);
+        if (!p) { byRaw.set(rawKey, null); return; }
+        var entry = byB64.get(p.base64);
+        if (entry) {
+          entry.occurrences++;
+        } else {
+          var ctx = contextFor(stack);
+          var titleBase = slug(String(b.title || '').split('/').pop().replace(/\.[^.]+$/, ''));
+          var n = images.length + 1;
+          var base = titleBase || ('image-' + (n < 10 ? '0' : '') + n);
+          if (ctx) base = ctx.file + '-' + base;
+          var name = uniqueName(base, imageExt(p.mime, b.title));
+          entry = {
+            index: n,
+            name: name,
+            path: 'images/' + name,
+            mime: p.mime,
+            base64: p.base64,
+            bytes: p.bytes,
+            label: 'Image ' + n + (ctx ? ' (' + ctx.label + ')' : ''),
+            described: !!(b.description || b.alt),
+            occurrences: 1
+          };
+          images.push(entry);
+          byB64.set(p.base64, entry);
+        }
+        if (b.description || b.alt) entry.described = true;
+        byRaw.set(rawKey, entry);
+      });
+    }
+    visit(blocks, []);
+
+    return {
+      images: images,
+      undescribed: images.filter(function (e) { return !e.described; }).length,
+      lookup: function (b) {
+        if (!b || typeof b !== 'object') return null;
+        var hit = byRaw.get(b.data || b.src);
+        return hit || null;
+      }
+    };
+  }
+
+  function mdAlt(s) {
+    return String(s).replace(/\s+/g, ' ').trim().replace(/([\[\]\\])/g, '\\$1');
+  }
+
+  // Markdown for one image block inside the bundle, or null when the block
+  // has no embedded payload (an external URL keeps the default rendering).
+  function bundleImageMarkdown(b, index) {
+    var entry = index.lookup(b);
+    if (!entry) return null;
+    var desc = String(b.description || '').trim();
+    var alt = String(b.alt || '').trim();
+    // A short one-line description reads best as the alt text itself;
+    // anything longer goes underneath so the link stays legible.
+    if (!alt && desc && desc.length <= 200 && desc.indexOf('\n') === -1) {
+      return '![' + mdAlt(desc) + '](' + entry.path + ')';
+    }
+    var md = '![' + mdAlt(alt || entry.label) + '](' + entry.path + ')';
+    if (desc) md += '\n\n*Image description:* ' + desc.replace(/\s*\n\s*/g, ' ');
+    return md;
+  }
+
+  // Deep copy of the blocks with every embedded payload replaced by its
+  // relative imagePath, so the JSON is small enough to paste into a model.
+  function stripImageData(blocks, index) {
+    index = index || indexImages(blocks);
+    function strip(v) {
+      if (Array.isArray(v)) return v.map(strip);
+      if (!v || typeof v !== 'object') return v;
+      var out = {};
+      var entry = typeOf(v) === 'image' ? index.lookup(v) : null;
+      for (var k in v) {
+        if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+        if (entry && k === 'data') continue;
+        if (entry && k === 'src' && /^data:/i.test(String(v.src))) continue;
+        out[k] = strip(v[k]);
+      }
+      if (entry) out.imagePath = entry.path;
+      return out;
+    }
+    return strip(blocks);
+  }
+
+  function bundleStem(filename) {
+    var stem = String(filename || '').split(/[\\/]/).pop().replace(/\.[^.]+$/, '');
+    stem = stem.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_').trim();
+    return stem || 'document';
+  }
+
+  // Everything that goes in the ZIP, as a flat file list:
+  //   { path, text }   for <stem>.md, <stem>.json, README.txt
+  //   { path, base64 } for images/<name>
+  function buildLlmBundle(blocks, filename) {
+    var index = indexImages(blocks);
+    var stem = bundleStem(filename);
+    var markdown = toMarkdown(blocks, {
+      imageMarkdown: function (b) { return bundleImageMarkdown(b, index); }
+    });
+    var json = {
+      filename: String(filename || stem),
+      generator: 'AILANG Parse Workbench (in-browser, no upload)',
+      images: index.images.map(function (e) {
+        return { path: e.path, mime: e.mime, bytes: e.bytes, described: e.described };
+      }),
+      blocks: stripImageData(blocks, index)
+    };
+    var readme = [
+      stem + ' — LLM bundle from the AILANG Parse Workbench (parsed locally in your browser; nothing was uploaded).',
+      'Upload ' + stem + '.md (and any files in images/) together into ChatGPT, Claude, or Gemini to analyze the complete document (text, tables, speaker notes, comments, charts, embedded workbooks, and visuals) without needing an API key.',
+      index.images.length
+        ? 'The Markdown references each image by its file name, e.g. ' + index.images[0].path + '; ' + index.images.length + ' image file(s) are included.'
+        : 'This document has no embedded images.',
+      stem + '.json holds the same content as structured blocks' + (index.images.length ? '; each image block\'s "imagePath" points into images/.' : '.')
+    ].join('\n') + '\n';
+    var files = [
+      { path: stem + '.md', text: markdown + '\n' },
+      { path: stem + '.json', text: JSON.stringify(json, null, 2) + '\n' },
+      { path: 'README.txt', text: readme }
+    ];
+    index.images.forEach(function (e) { files.push({ path: e.path, base64: e.base64 }); });
+    return { stem: stem, files: files, markdown: markdown, json: json, readme: readme, images: index.images, index: index };
+  }
+
   function extractCommentText(b) {
     if (!Array.isArray(b.blocks)) return '';
     return b.blocks.map(function (sub) { return sub.text || ''; }).filter(Boolean).join(' ');
@@ -303,6 +538,12 @@
     computeInsights: computeInsights,
     toMarkdown: toMarkdown,
     // Exposed for consumers that want to render a single block in their own style
-    blockToMarkdown: blockToMarkdown
+    blockToMarkdown: blockToMarkdown,
+    // LLM bundle (Markdown + images/ + slim JSON) — see buildLlmBundle
+    imagePayload: imagePayload,
+    indexImages: indexImages,
+    stripImageData: stripImageData,
+    bundleStem: bundleStem,
+    buildLlmBundle: buildLlmBundle
   };
 })();
