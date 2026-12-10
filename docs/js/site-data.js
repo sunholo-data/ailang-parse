@@ -93,6 +93,17 @@ var DP_DATA = {
       "MBOX",
       "TEX",
       "RTF",
+      "DXF",
+      "PLY",
+      "IDF",
+      "IFC",
+      "STEP",
+      "FCSTD",
+      "XML",
+      "SEC",
+      "ICS",
+      "IES",
+      "ZIP",
       "PDF",
       "PNG",
       "JPG"
@@ -124,7 +135,7 @@ var DP_DATA = {
     "ai_on_request": [
       "PDF"
     ],
-    "input_count": 17,
+    "input_count": 28,
     "generate_count": 9,
     "parse_output_count": 4,
     "output": [
