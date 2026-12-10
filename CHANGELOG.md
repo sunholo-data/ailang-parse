@@ -9,7 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
-## Unreleased
+## [v0.69.0](https://github.com/sunholo-data/ailang-parse/compare/v0.68.1...v0.69.0) — 2026-12-10
 
 **Requires AILANG >= 0.61.0** (unchanged). PPTX embedded workbooks/documents, `--describe` images described in place, and a procurement-tender regression fixture. New exported module: `docparse/services/pptx_package` (CLI-only, so the browser's PPTX bundle does not load the XLSX/DOCX parsers; the Workbench loads them only when a deck actually embeds a package).
 
