@@ -1,16 +1,15 @@
 module docparse/services/docx_embedded
 
 import std/string (endsWith, contains, toLower, join)
-import std/list (map, concat, flatMap, length as listLength)
+import std/list (map, mapE, concat, flatMap, length as listLength)
 import std/result (Ok, Err)
-import docparse/types/document (Block, SectionBlock, mkText, mkNamedSection)
+import docparse/types/document (Block, SectionBlock, TextBlock, mkText, mkNamedSection)
 import docparse/services/zip_extract (readZipEntry)
 import docparse/services/embedded_doc (embeddedReadEntry, embeddedWithTempFile, embeddedReadProblem, embeddedExt, embeddedNote, EmbeddedRead, EmbeddedMissing, EmbeddedBytes)
 import docparse/services/pptx_extras (parsePptxChartXml, pptxPartRelsPath, pptxResolvePartTarget, pptxEmbeddedPackageTargets, pptxEmbeddedName)
 import docparse/services/docx_parser (parseDocxWithComments, docxParseRels, processBodyChildren)
 import std/xml (parseLenient, getChildren)
 import std/map (empty as emptyMap)
-import docparse/types/document (TextBlock)
 import docparse/services/xlsx_parser (parseXlsxWithWarnings)
 import docparse/services/pptx_parser (parsePptx)
 import docparse/services/html_parser (parseHtmlDoc)
@@ -99,9 +98,9 @@ func docxEmbChart(fp: string, depth: int, part: string, used: int)
   -> { blocks: [Block], used: int } ! {FS} {
   let xml = readZipEntry(fp, part);
   let chart = if xml == "" then [mkText("[Chart: part ${part} is missing]", "placeholder", 0)]
-              else parsePptxChartXml(xml);
+              else ooxmlChartBlocks(xml);
   let books = pptxEmbeddedPackageTargets(readZipEntry(fp, pptxPartRelsPath(part)), part);
-  { blocks: concat(chart, map(\t. docxEmbPart(fp, depth, t, pptxEmbeddedName(t), []), books)),
+  { blocks: concat(chart, mapE(\t. docxEmbPart(fp, depth, t, pptxEmbeddedName(t), []), books)),
     used: used + 1 + listLength(books) }
 }
 
@@ -167,3 +166,36 @@ export pure func docxEmbeddedAnchorsView(bodyXml: string, relsXml: string) -> st
 pure func docxFirstText(blocks: [Block]) -> string =
   match blocks { TextBlock(t) :: _ => t.text, _ => "" }
 
+
+-- One OOXML package/object part of `fp` (an .xlsx/.docx/.pptx OLE package,
+-- an .htm/.rtf import) as an `embedded` section, for containers other than
+-- DOCX (xlsx_embedded). Parts docparse does not read keep "[Embedded object]".
+export func ooxmlEmbeddedPartSection(fp: string, part: string) -> Block ! {FS} =
+  docxEmbPart(fp, 0, part, pptxEmbeddedName(part), [mkText("[Embedded object]", "placeholder", 0)])
+
+-- A DOCX/XLSX chart part's blocks: parsePptxChartXml (one DrawingML schema
+-- in all three formats), labelled "Chart" when it has no title of its own,
+-- so its data table is not mistaken for a table of the document's, and with
+-- its no-data placeholder not naming PPTX.
+export pure func ooxmlChartBlocks(xml: string) -> [Block] =
+  match parsePptxChartXml(xml) {
+    [] => [mkText("[Chart: unreadable]", "placeholder", 0)],
+    TextBlock(t) :: rest =>
+      if t.style == "chart-title" then TextBlock(t) :: rest
+      else if t.style == "placeholder" then [mkText("[Chart: no cached data]", "placeholder", 0)]
+      else mkText("Chart", "chart-title", 0) :: TextBlock(t) :: rest,
+    blocks => mkText("Chart", "chart-title", 0) :: blocks
+  }
+
+-- Test seam for ooxmlChartBlocks: "<first block's text>/<block count>".
+export pure func ooxmlChartBlocksView(xml: string) -> string
+  tests [
+    ("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Plan</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart><c:ser><c:cat><c:strRef><c:strCache><c:pt idx=\"0\"><c:v>Q1</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:pt idx=\"0\"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>", "Plan/2"),
+    ("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart><c:plotArea><c:barChart><c:ser><c:cat><c:strRef><c:strCache><c:pt idx=\"0\"><c:v>Q1</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:pt idx=\"0\"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>", "Chart/2"),
+    ("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart><c:plotArea><c:barChart/></c:plotArea></c:chart></c:chartSpace>", "[Chart: no cached data]/1")
+  ]
+{
+  let blocks = ooxmlChartBlocks(xml);
+  let first = match blocks { TextBlock(t) :: _ => t.text, _ => "?" };
+  "${first}/${show(listLength(blocks))}"
+}

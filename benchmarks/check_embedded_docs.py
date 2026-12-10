@@ -343,6 +343,87 @@ def check_docx(tmp: Path) -> list[str]:
     return errs
 
 
+# ----------------------------------------------------------------------------
+# XLSX: charts (via the sheet's drawing) and OLE packages, in their own sheet
+# ----------------------------------------------------------------------------
+
+X_NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+
+
+def sheet_xml(rows: list[tuple[str, str]], drawing: bool) -> str:
+    cells = "".join(f'<row r="{i}"><c r="A{i}" t="inlineStr"><is><t>{a}</t></is></c>'
+                    f'<c r="B{i}" t="inlineStr"><is><t>{b}</t></is></c></row>'
+                    for i, (a, b) in enumerate(rows, start=1))
+    d = f'<drawing r:id="rId1"/>' if drawing else ""
+    return f'<?xml version="1.0" encoding="UTF-8"?><worksheet {X_NS} xmlns:r="{REL}"><sheetData>{cells}</sheetData>{d}</worksheet>'
+
+
+def build_embedded_xlsx_workbook(dest: Path) -> None:
+    ct = ('<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+          '<Default Extension="xml" ContentType="application/xml"/>'
+          '<Default Extension="docx" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"/>'
+          '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+          '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+          '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+          '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+          '<Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>'
+          '</Types>')
+    dest.write_bytes(build_zip({
+        "[Content_Types].xml": ct,
+        "_rels/.rels": f'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml": f'<?xml version="1.0" encoding="UTF-8"?><workbook {X_NS} xmlns:r="{REL}"><sheets>'
+                           '<sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Notes" sheetId="2" r:id="rId2"/></sheets></workbook>',
+        "xl/_rels/workbook.xml.rels": rels([("rId1", "worksheet", "worksheets/sheet1.xml"), ("rId2", "worksheet", "worksheets/sheet2.xml")]),
+        "xl/worksheets/sheet1.xml": sheet_xml([("Quarter", "Revenue"), ("Q1", "10.5"), ("Q2", "12.0")], True),
+        "xl/worksheets/sheet2.xml": sheet_xml([("Note", "Text"), ("n1", "plain notes, no objects")], False),
+        "xl/worksheets/_rels/sheet1.xml.rels": rels([("rId1", "drawing", "../drawings/drawing1.xml"),
+                                                     ("rId2", "package", "../embeddings/Memo.docx")]),
+        "xl/drawings/drawing1.xml": '<?xml version="1.0" encoding="UTF-8"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>',
+        "xl/drawings/_rels/drawing1.xml.rels": rels([("rId1", "chart", "../charts/chart1.xml")]),
+        "xl/charts/chart1.xml": CHART1_XML,
+        "xl/embeddings/Memo.docx": docx_with(DOCX_ONLY),
+    }))
+
+
+def sheet_named(blocks: list[dict], name: str) -> dict | None:
+    return next((b for b in kind_sections(blocks, "sheet") if b.get("name") == name), None)
+
+
+def check_xlsx(tmp: Path) -> list[str]:
+    path = tmp / "embedded_objects.xlsx"
+    build_embedded_xlsx_workbook(path)
+    doc = run(path, tmp / "out-xlsx")
+    if doc is None:
+        return ["S1: XLSX parse failed"]
+    errs = []
+    data, notes = sheet_named(blocks_of(doc), "Data"), sheet_named(blocks_of(doc), "Notes")
+    if data is None or notes is None:
+        return [f"S1: expected sheets Data and Notes, got {[b.get('name') for b in kind_sections(blocks_of(doc), 'sheet')]}"]
+    dtext = all_text(data.get("blocks", []))
+    if "Quarterly Revenue" not in dtext or "Series: 2025, 2026 (2 points each)" not in dtext:
+        errs.append("S2: the chart's title and series summary are not in the Data sheet")
+    elif "16.8" in dtext:
+        errs.append("S2: the chart's cached values were repeated (they are copies of cells already in the sheet)")
+    memo = [e for e in kind_sections(data.get("blocks", []), "embedded") if e.get("name") == "Memo.docx"]
+    if not memo or DOCX_ONLY not in all_text(memo[0].get("blocks", [])):
+        errs.append("S3: OLE Memo.docx not parsed into an embedded section of the Data sheet")
+    ntext = all_text(notes.get("blocks", []))
+    if "Quarterly Revenue" in ntext or DOCX_ONLY in ntext:
+        errs.append("S4: the Data sheet's chart or memo leaked into the Notes sheet")
+    left = leftovers(path)
+    if left:
+        errs.append(f"S5: temp files left behind: {left}")
+    real = REPO / "data/test_files/xlsxwriter_chart.xlsx"
+    rdoc = run(real, tmp / "out-xlsx-real")
+    sheet1 = sheet_named(blocks_of(rdoc), "Sheet1") if rdoc else None
+    blocks = sheet1.get("blocks", []) if sheet1 else []
+    if not any(b.get("text") == "Chart" and b.get("style") == "chart-title" for b in blocks) \
+            or "Series: Series 1, Series 2 (5 points each)" not in all_text(blocks):
+        errs.append("S6: xlsxwriter_chart.xlsx: the untitled chart is not labelled 'Chart' with its series summary in Sheet1")
+    return errs
+
+
 def report(label: str, total: int, errors: list[str]) -> int:
     for err in errors:
         print(f"FAIL: {err}", file=sys.stderr)
@@ -358,6 +439,7 @@ def main() -> int:
         failures += report("Embedded documents (ZIP --deep)", 5, check_zip(tmp))
         failures += report("Embedded documents (concurrent parses)", 3, check_concurrent(tmp))
         failures += report("Embedded documents (DOCX charts, OLE, altChunk, in place)", 8, check_docx(tmp))
+        failures += report("Embedded documents (XLSX charts and OLE, per sheet)", 6, check_xlsx(tmp))
     return 1 if failures else 0
 
 

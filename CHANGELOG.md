@@ -38,6 +38,19 @@ separately — see `sdks/` for per-SDK changelogs.
   - In the browser Workbench, an anchor shows its placeholder (`[Chart]`, `[Embedded object]`)
     where the CLI shows the content: the Workbench does not yet read the parts behind it.
 
+- **XLSX charts and embedded objects, in their sheet** (deterministic, $0 AI). A worksheet's
+  charts (sheet → drawing → chart) and OLE `.xlsx`/`.docx`/`.pptx` packages used to be dropped.
+  Each now goes at the end of its own sheet's section:
+  - **Chart:** a `chart-title` line (`Chart` when it has no title) and
+    `Series: <names> (<n> points each)`. The values are not repeated, since they are copies of
+    cells already in the sheet, and a chart over 10,000 rows would double the output.
+  - **OLE packages:** parsed by the same resolver as DOCX.
+
+  Capped at 16 per sheet.
+- **DOCX/XLSX chart labels:** an untitled chart is labelled `Chart`, so its data is not read as
+  one of the document's own tables. A chart with no cached data reads `[Chart: no cached data]`,
+  not "…in PPTX".
+
 ### Changed
 - **One embedded-document module** (`docparse/services/embedded_doc.ail`) owns the temp file,
   the 32 MiB decoded-size cap (checked before decoding) and the cleanup for e-mail attachments,
@@ -47,7 +60,7 @@ separately — see `sdks/` for per-SDK changelogs.
   dropped (ZIP). This is phase 1 of `design_docs/planned/v0_70_0/v0_70_0_embedded_documents.md`.
 
 ### Verification
-- New CI gate `benchmarks/check_embedded_docs.py` (22 checks):
+- New CI gate `benchmarks/check_embedded_docs.py`:
   - e-mail → attached deck → workbook behind its chart, three levels deep;
   - ZIP `--deep` entries;
   - sentinel files planted at the old shared temp names must survive the parse byte-for-byte;
@@ -56,7 +69,16 @@ separately — see `sdks/` for per-SDK changelogs.
     `.bin` object must each appear between the paragraphs around it;
   - no temp files left behind.
 
-  v0.69.0 fails 13 of the 22.
+  - XLSX: a chart and an OLE memo appear in their own sheet only; `xlsxwriter_chart.xlsx` gets
+    its series summary.
+
+  28 checks in all; v0.69.0 fails 16 of them.
+- Golden `xlsxwriter_chart.xlsx.json` gains exactly the two chart blocks; nothing else in it
+  changed.
+- **OfficeDocBench composite 98.09% → 98.04%** (shown as 98.0%, was 98.1%). The cause is one file,
+  `xlsxwriter_chart.xlsx`: its frozen v2.1 ground truth lists only the cells, so the chart's
+  title and series line count as extra words in the text-overlap score. The corpus is frozen,
+  and the output is not tuned to it.
 - `docx_parser` browser type-check cost: 84,710 → 86,811 steps (cap 100,000). The anchors' test
   seam lives in `docx_embedded` to keep it there.
 

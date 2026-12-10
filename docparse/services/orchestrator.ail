@@ -66,6 +66,7 @@ import docparse/services/docx_parser (
 import docparse/services/pptx_parser (parsePptxMetadata)
 import docparse/services/pptx_package (parsePptxWithEmbedded, pptxResolveSlideImages)
 import docparse/services/docx_embedded (parseDocxWithEmbedded)
+import docparse/services/xlsx_embedded (parseXlsxWithEmbedded)
 import docparse/services/embedded_doc (embeddedTempStem, embeddedTempDir, embeddedReadEntry, embeddedDecode, embeddedWithTempFile, embeddedReadProblem, embeddedNote, EmbeddedRead, EmbeddedBytes, EmbeddedTooLarge)
 import docparse/services/xlsx_parser (parseXlsxWithWarnings, parseXlsxMetadata)
 import docparse/services/odt_parser (parseOdt, parseOdtMetadata, parseOdtHeadersFooters)
@@ -433,7 +434,7 @@ func orchOffice(filepath: string, ext: string, opts: ParseOptions)
         else {
           -- Warnings name colour the workbook carries that the blocks do not
           -- (conditional formatting, gradient/pattern fills, unresolvable theme).
-          let parsed = parseXlsxWithWarnings(filepath);
+          let parsed = parseXlsxWithEmbedded(filepath);
           Ok(mkOutcome("xlsx", filepath, parseXlsxMetadata(filepath), parsed.blocks,
             ["Parsed XLSX: ${show(countBlocks(parsed.blocks))} blocks"], parsed.warnings, 0))
         }
@@ -1633,7 +1634,7 @@ func orchEmlParseAttachment(filepath: string, ext: string, projectRoot: string)
     -- of the attachment's blocks saw the colours missing with no explanation.
     -- Emitted as warning-styled blocks, the same shape xlsx_parser itself
     -- uses for its inline notices (the 50k-shared-strings warning).
-    let parsed = parseXlsxWithWarnings(filepath);
+    let parsed = parseXlsxWithEmbedded(filepath);
     concat(parsed.blocks, map(\w. mkText(w, "warning", 0), parsed.warnings))
   }
   else if ext == "pptx" then parsePptxWithEmbedded(filepath)
