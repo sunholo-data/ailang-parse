@@ -1,0 +1,319 @@
+module docparse/services/pptx_package
+
+import std/zip (readEntryBytes)
+import std/fs (mkdirAllResult, writeFileBytesResult, removeFileResult, renameFileResult)
+import std/bytes (fromBase64)
+import std/crypto (sha256Bytes, sha256Hex)
+import std/string (length, substring, contains, split)
+import std/list (map, filter, concat, take, dedup, any, length as listLength)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import docparse/types/document (Block, ImageBlock, SectionBlock, mkText, mkNamedSection, mkImageFull)
+import docparse/services/zip_extract (findSlideEntries, readZipEntry, readPptxSlideRels, findMediaEntries, extractMediaToFiles, imageTempDir, imageExtractErrorText)
+import docparse/services/pptx_parser (parsePptx)
+import docparse/services/pptx_extras (pptxChartTargets, pptxPartRelsPath, pptxEmbeddedPackageTargets, pptxEmbeddedKind, pptxEmbeddedSection)
+import docparse/services/xlsx_parser (parseXlsxWithWarnings)
+import docparse/services/docx_parser (parseDocxWithComments)
+import docparse/services/markdown_writer (renderBlockMd)
+
+-- PPTX package-level reading that needs the filesystem beyond the deck itself.
+--
+-- Two jobs, both kept out of pptx_parser so the browser's PPTX bundle (which
+-- loads pptx_parser) does not have to load the XLSX and DOCX parsers:
+--
+-- 1. Embedded OOXML packages. A native chart's workbook (linked from
+--    ppt/charts/_rels/chartN.xml.rels) and an OLE workbook/document dropped on
+--    a slide (linked from ppt/slides/_rels/slideN.xml.rels) are whole .xlsx /
+--    .docx packages under ppt/embeddings/. std/zip reads only from a path, so
+--    each one is written to a temp file, parsed with the same xlsx_parser /
+--    docx_parser a standalone file gets, and removed. The result is nested in
+--    the owning slide as SectionBlock{kind:"embedded", name:<file name>}.
+--    Deterministic, no AI.
+--
+-- 2. In-place slide images (--describe). pptx_parser leaves each <p:pic> as
+--    an ImageBlock inside its slide with data="" and title=<ZIP path>. The
+--    orchestrator used to append every ppt/media/* entry as a second,
+--    unanchored ImageBlock after the last slide and describe THAT, leaving the
+--    slide's own image undescribed. pptxResolveSlideImages fills the slide's
+--    block in place instead and appends only media no slide references.
+
+-- Caps. Per package: decoded bytes, checked before decoding. Per slide: how
+-- many distinct packages are parsed. Both degrade to a placeholder block
+-- naming what was skipped, never to a silent drop.
+export pure func pptxEmbeddedBytesCap() -> int = 33554432   -- 32 MiB
+export pure func pptxEmbeddedPerSlideCap() -> int = 16
+
+pure func pptxEmbeddedTempDir() -> string = "/tmp/docparse-embedded"
+
+-- ============================================================
+-- 1. Embedded packages
+-- ============================================================
+
+-- parsePptx plus each slide's embedded workbooks/documents. Slide sections
+-- come out of parsePptx in deck order (capped at 500), so the Nth slide
+-- section is the Nth entry of findSlideEntries.
+export func parsePptxWithEmbedded(filepath: string) -> [Block] ! {FS} =
+  pptxAttachEmbedded(filepath, take(500, findSlideEntries(filepath)), parsePptx(filepath))
+
+func pptxAttachEmbedded(filepath: string, entries: [string], blocks: [Block]) -> [Block] ! {FS} =
+  match blocks {
+    [] => [],
+    b :: rest => match b {
+      SectionBlock(s) =>
+        if s.kind == "slide" then match entries {
+          entry :: moreEntries => {
+            let extra = pptxSlideEmbedded(filepath, entry);
+            let here = match extra {
+              [] => b,
+              _ => mkNamedSection(s.kind, s.name, concat(s.blocks, extra))
+            };
+            here :: pptxAttachEmbedded(filepath, moreEntries, rest)
+          },
+          [] => b :: pptxAttachEmbedded(filepath, [], rest)
+        }
+        else b :: pptxAttachEmbedded(filepath, entries, rest),
+      _ => b :: pptxAttachEmbedded(filepath, entries, rest)
+    }
+  }
+
+-- The slide's embedded packages: those behind its charts first (chart order),
+-- then those linked from the slide itself; each package once per slide even
+-- when a chart and an OLE frame both point at it.
+func pptxSlideEmbedded(filepath: string, slideEntry: string) -> [Block] ! {FS} {
+  let relsXml = readPptxSlideRels(filepath, slideEntry);
+  let viaCharts = pptxChartEmbeddedTargets(filepath, pptxChartTargets(relsXml));
+  let viaSlide = pptxEmbeddedPackageTargets(relsXml, slideEntry);
+  let targets = dedup(concat(viaCharts, viaSlide));
+  let capped = take(pptxEmbeddedPerSlideCap(), targets);
+  let parsed = pptxParseEmbeddedList(filepath, capped, 0);
+  let skipped = listLength(targets) - listLength(capped);
+  if skipped > 0
+  then concat(parsed, [mkText("[Embedded packages: ${show(skipped)} more on this slide not parsed — per-slide limit is ${show(pptxEmbeddedPerSlideCap())}]", "placeholder", 0)])
+  else parsed
+}
+
+func pptxChartEmbeddedTargets(filepath: string, charts: [string]) -> [string] ! {FS} =
+  match charts {
+    [] => [],
+    chart :: rest =>
+      concat(pptxEmbeddedPackageTargets(readZipEntry(filepath, pptxPartRelsPath(chart)), chart),
+             pptxChartEmbeddedTargets(filepath, rest))
+  }
+
+func pptxParseEmbeddedList(filepath: string, targets: [string], idx: int) -> [Block] ! {FS} =
+  match targets {
+    [] => [],
+    t :: rest => concat(pptxParseEmbedded(filepath, t, idx),
+                        pptxParseEmbeddedList(filepath, rest, idx + 1))
+  }
+
+-- One embedded package -> [] (entry missing: a dangling rel is not content)
+-- or [SectionBlock{kind:"embedded"}].
+func pptxParseEmbedded(filepath: string, target: string, idx: int) -> [Block] ! {FS} =
+  match readEntryBytes(filepath, target) {
+    Err(_) => [],
+    Ok(b64) => {
+      -- Raw size from the base64 length, checked BEFORE decoding.
+      let rawLen = (length(b64) * 3) / 4;
+      if rawLen > pptxEmbeddedBytesCap()
+      then [pptxEmbeddedSection(target, [pptxEmbeddedNote("skipped: ${show(rawLen)} bytes exceeds the ${show(pptxEmbeddedBytesCap())}-byte limit for an embedded package")])]
+      else match fromBase64(b64) {
+        None => [pptxEmbeddedSection(target, [pptxEmbeddedNote("could not be decoded")])],
+        Some(bytes) => pptxParseEmbeddedBytes(filepath, target, idx, bytes)
+      }
+    }
+  }
+
+func pptxParseEmbeddedBytes(filepath: string, target: string, idx: int, bytes: bytes) -> [Block] ! {FS} {
+  let dir = pptxEmbeddedTempDir();
+  match mkdirAllResult(dir) {
+    Err(msg) => [pptxEmbeddedSection(target, [pptxEmbeddedNote("could not be extracted: ${msg}")])],
+    Ok(_) => {
+      -- Unique per (deck, package bytes, position): two decks, or two
+      -- packages of one deck, never share a temp name. Written beside the
+      -- target then renamed over it, so a reader sees all of it or none.
+      let stem = "${dir}/docparse-embed-${substring(sha256Hex(filepath), 0, 16)}-${substring(sha256Bytes(bytes), 0, 16)}-${show(idx)}";
+      let path = "${stem}${pptxEmbeddedExt(target)}";
+      let part = "${stem}.part";
+      match writeFileBytesResult(part, bytes) {
+        Err(msg) => [pptxEmbeddedSection(target, [pptxEmbeddedNote("could not be extracted: ${msg}")])],
+        Ok(_) => match renameFileResult(part, path) {
+          Err(msg) => {
+            let _ = removeFileResult(part);
+            [pptxEmbeddedSection(target, [pptxEmbeddedNote("could not be extracted: ${msg}")])]
+          },
+          Ok(_) => {
+            let blocks = pptxParseEmbeddedFile(target, path);
+            let _ = removeFileResult(path);
+            match blocks {
+              [] => [pptxEmbeddedSection(target, [pptxEmbeddedNote("contains no extractable content")])],
+              _ => [pptxEmbeddedSection(target, blocks)]
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+-- Colour/limit warnings of an embedded workbook ride along as warning-styled
+-- blocks, the shape the email-attachment path already uses: the deck's
+-- [Block] result has no other channel for them.
+func pptxParseEmbeddedFile(target: string, path: string) -> [Block] ! {FS} =
+  if pptxEmbeddedKind(target) == "xlsx" then {
+    let parsed = parseXlsxWithWarnings(path);
+    concat(parsed.blocks, map(\w. mkText(w, "warning", 0), parsed.warnings))
+  }
+  else parseDocxWithComments(path)
+
+pure func pptxEmbeddedExt(target: string) -> string =
+  if pptxEmbeddedKind(target) == "xlsx" then ".xlsx" else ".docx"
+
+pure func pptxEmbeddedNote(what: string) -> Block =
+  mkText("[Embedded package ${what}]", "placeholder", 0)
+
+-- ============================================================
+-- 2. In-place slide images
+-- ============================================================
+
+-- Fill every slide ImageBlock's `data` with a temp-file path for its media
+-- entry (keeping its alt text, mime and ZIP-path title), then append media no
+-- slide references (layout/master art) — each entry at most once overall.
+-- Same temp-file layout and per-document byte cap as extractMediaToFiles.
+export func pptxResolveSlideImages(filepath: string, blocks: [Block]) -> [Block] ! {FS} {
+  let referenced = dedup(pptxReferencedMedia(blocks));
+  let resolved = match extractMediaToFiles(filepath, referenced, imageTempDir()) {
+    Ok(m) => {
+      let paths = pptxZipPaths(referenced, map(pptxImageData, m.blocks));
+      { blocks: pptxFillImages(blocks, paths), warn: [] }
+    },
+    Err(e) => { blocks: blocks, warn: [mkText(imageExtractErrorText(e), "warning", 0)] }
+  };
+  let unreferenced = filter(\e. any(\r. r == e, referenced) == false, findMediaEntries(filepath));
+  let extra = match unreferenced {
+    [] => [],
+    _ => match extractMediaToFiles(filepath, unreferenced, imageTempDir()) {
+      Ok(m) => m.blocks,
+      Err(e) => [mkText(imageExtractErrorText(e), "warning", 0)]
+    }
+  };
+  concat(resolved.blocks, concat(resolved.warn, extra))
+}
+
+-- ZIP paths of the slide images (ImageBlock title) still awaiting data.
+export pure func pptxReferencedMedia(blocks: [Block]) -> [string] =
+  match blocks {
+    [] => [],
+    b :: rest => match b {
+      ImageBlock(img) =>
+        if length(img.data) == 0 && length(img.title) > 0
+        then img.title :: pptxReferencedMedia(rest)
+        else pptxReferencedMedia(rest),
+      SectionBlock(s) => concat(pptxReferencedMedia(s.blocks), pptxReferencedMedia(rest)),
+      _ => pptxReferencedMedia(rest)
+    }
+  }
+
+pure func pptxImageData(b: Block) -> string =
+  match b { ImageBlock(img) => img.data, _ => "" }
+
+pure func pptxZipPaths(keys: [string], vals: [string]) -> [(string, string)] =
+  match keys {
+    [] => [],
+    k :: ks => match vals {
+      [] => [],
+      v :: vs => (k, v) :: pptxZipPaths(ks, vs)
+    }
+  }
+
+pure func pptxLookupPath(paths: [(string, string)], key: string) -> string =
+  match paths {
+    [] => "",
+    (k, v) :: rest => if k == key then v else pptxLookupPath(rest, key)
+  }
+
+-- Rebuild the tree with each awaiting slide image's data filled in place.
+-- An image whose entry could not be read keeps data="" (as before).
+export pure func pptxFillImages(blocks: [Block], paths: [(string, string)]) -> [Block] =
+  map(\b. match b {
+    ImageBlock(img) =>
+      if length(img.data) == 0 && length(img.title) > 0 then {
+        let p = pptxLookupPath(paths, img.title);
+        if length(p) > 0
+        then mkImageFull(p, img.description, img.mime, img.width, img.height, img.srcset, img.title, img.loading)
+        else b
+      } else b,
+    SectionBlock(s) => mkNamedSection(s.kind, s.name, pptxFillImages(s.blocks, paths)),
+    _ => b
+  }, blocks)
+
+-- Seam for the in-place fill: the slide image is filled where it stands, a
+-- second reference to the same media gets the same path, and an image with
+-- no resolved path keeps data "" — nothing is appended or removed.
+pure func pptxFillImagesView() -> string
+  tests [((), "slide:/tmp/a.png@ppt/media/image1.png=Pilot validation results|notes|slide:/tmp/a.png@ppt/media/image1.png=|slide:@ppt/media/image9.png=Missing")]
+{
+  let blocks = [
+    mkNamedSection("slide", "", [mkText("Title", "none", 0), mkImageFull("", "Pilot validation results", "image/png", 0, 0, "", "ppt/media/image1.png", "")]),
+    mkNamedSection("notes", "Slide 1", [mkText("n", "speaker-notes", 0)]),
+    mkNamedSection("slide", "", [mkImageFull("", "", "image/png", 0, 0, "", "ppt/media/image1.png", "")]),
+    mkNamedSection("slide", "", [mkImageFull("", "Missing", "image/png", 0, 0, "", "ppt/media/image9.png", "")])
+  ];
+  let filled = pptxFillImages(blocks, [("ppt/media/image1.png", "/tmp/a.png")]);
+  pptxJoinBar(map(pptxFillView, filled))
+}
+
+pure func pptxFillView(b: Block) -> string =
+  match b {
+    SectionBlock(s) =>
+      if s.kind == "slide"
+      then "slide:${pptxJoinBar(filter(\x. length(x) > 0, map(\i. match i {
+             ImageBlock(img) => "${img.data}@${img.title}=${img.description}",
+             _ => ""
+           }, s.blocks)))}"
+      else s.kind,
+    _ => "?"
+  }
+
+pure func pptxJoinBar(xs: [string]) -> string =
+  match xs {
+    [] => "",
+    x :: [] => x,
+    x :: rest => "${x}|${pptxJoinBar(rest)}"
+  }
+
+pure func pptxReferencedMediaView() -> string
+  tests [((), "ppt/media/image1.png,ppt/media/image2.jpeg")]
+{
+  let blocks = [
+    mkNamedSection("slide", "", [mkImageFull("", "a", "image/png", 0, 0, "", "ppt/media/image1.png", "")]),
+    mkNamedSection("slide", "", [mkImageFull("/tmp/already.png", "b", "image/png", 0, 0, "", "ppt/media/image3.png", ""),
+                                 mkNamedSection("embedded", "x.xlsx", [mkImageFull("", "c", "image/jpeg", 0, 0, "", "ppt/media/image2.jpeg", "")])])
+  ];
+  pptxJoinComma(pptxReferencedMedia(blocks))
+}
+
+pure func pptxJoinComma(xs: [string]) -> string =
+  match xs {
+    [] => "",
+    x :: [] => x,
+    x :: rest => "${x},${pptxJoinComma(rest)}"
+  }
+
+-- markdown_writer's rendering of what this module produces: an embedded
+-- workbook inside a slide is labelled with its file name, its sheet keeps its
+-- heading, and the only "---" rule is the slide's own (a nested sheet's rule
+-- read as the next slide, and markdown -> PPTX splits slides on it). Tested
+-- here rather than in markdown_writer, which is at the browser's per-module
+-- type-check budget.
+pure func pptxEmbeddedMarkdownStaysInItsSlide() -> bool
+  tests [((), true)]
+{
+  let sheet = mkNamedSection("sheet", "Sheet1", [mkText("FC-8321", "none", 0)]);
+  let slide = mkNamedSection("slide", "", [mkText("Quarterly delivery costs", "none", 0),
+    mkNamedSection("embedded", "Microsoft_Excel_Worksheet.xlsx", [sheet])]);
+  let md = renderBlockMd(slide);
+  let rules = listLength(split(md, "---\n")) - 1;
+  contains(md, "*Embedded: Microsoft_Excel_Worksheet.xlsx*") && contains(md, "FC-8321")
+    && rules == 1
+}

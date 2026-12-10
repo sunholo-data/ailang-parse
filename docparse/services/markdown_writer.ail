@@ -185,7 +185,32 @@ export pure func headingPrefix(level: int) -> string
 --
 -- When the section's first block is already a heading, that heading is the
 -- label; adding another would restate it.
-pure func renderSectionMd(kind: string, name: string, blocks: [Block]) -> string {
+pure func renderSectionMd(kind: string, name: string, blocks: [Block]) -> string =
+  if kind == "embedded" then renderEmbeddedMd(name, blocks)
+  else renderSectionMdPlain(kind, name, blocks)
+
+-- An OOXML package embedded in a slide (pptx_package): the workbook behind a
+-- chart, or an OLE workbook/document. It is labelled with its file name, and
+-- its own sheets are NOT divisions: a "---" rule inside a slide reads as the
+-- next slide (and markdown -> PPTX splits slides on it). The sheet heading is
+-- kept, so the heading outline round-trips.
+--
+-- Kept small on purpose: this module sits at the browser's per-module
+-- type-check budget (tests/browser/module-budget.spec.ts). Its test lives in
+-- pptx_package (pptxEmbeddedMarkdownStaysInItsSlide).
+pure func renderEmbeddedMd(name: string, blocks: [Block]) -> string =
+  "*Embedded: ${name}*\n\n${renderBlocksMd(map(mdEmbeddedPart, blocks))}"
+
+pure func mdEmbeddedPart(b: Block) -> Block =
+  match b {
+    SectionBlock(s) =>
+      if s.kind == "slide" || s.kind == "sheet" || s.kind == "chapter"
+      then mkNamedSection("embedded-part", s.name, s.blocks)
+      else b,
+    _ => b
+  }
+
+pure func renderSectionMdPlain(kind: string, name: string, blocks: [Block]) -> string {
   let isDivision = kind == "slide" || kind == "sheet" || kind == "chapter";
   let rule = if isDivision then "---\n\n" else "";
   let label = if isDivision && length(name) > 0 && not startsWithHeading(blocks)

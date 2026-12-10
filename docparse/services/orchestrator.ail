@@ -64,7 +64,8 @@ import docparse/services/docx_parser (
   parseDocx, parseDocxWithComments, parseDocxHeaders, parseDocxFooters,
   parseDocxFootnotes, parseDocxEndnotes, parseDocxImages, parseDocxMetadata
 )
-import docparse/services/pptx_parser (parsePptx, parsePptxImages, parsePptxMetadata)
+import docparse/services/pptx_parser (parsePptxMetadata)
+import docparse/services/pptx_package (parsePptxWithEmbedded, pptxResolveSlideImages)
 import docparse/services/xlsx_parser (parseXlsxWithWarnings, parseXlsxMetadata)
 import docparse/services/odt_parser (parseOdt, parseOdtMetadata, parseOdtHeadersFooters)
 import docparse/services/odp_parser (parseOdp, parseOdpMetadata)
@@ -405,13 +406,20 @@ func orchOffice(filepath: string, ext: string, opts: ParseOptions)
         if listLength(findSlideEntries(filepath)) == 0
         then Err("${label} parse failed: the archive contains no slides — not a PowerPoint presentation")
         else {
-          let body = parsePptx(filepath);
+          -- Embedded workbooks/documents (chart data packages, OLE objects)
+          -- are parsed into their slide: deterministic, no AI.
+          let body = parsePptxWithEmbedded(filepath);
           -- PPTX image extraction has always been opt-in behind useAI, unlike DOCX
           -- where it is unconditional. Preserved deliberately: switching PPTX to
           -- extractImages would change output for every existing caller. The
           -- inconsistency is worth resolving, but not silently inside a refactor.
-          let images = if opts.useAI then parsePptxImages(filepath) else [];
-          let blocks = concat(body, images);
+          --
+          -- Slide images are resolved IN PLACE, inside their slide, so
+          -- describeImages describes the image where it stands. This used to
+          -- append every ppt/media entry after the last slide instead: the
+          -- slide's own ImageBlock stayed data="" (never described) and a
+          -- second, unanchored copy of it ended the document.
+          let blocks = if opts.useAI then pptxResolveSlideImages(filepath, body) else body;
           Ok(mkOutcome("pptx", filepath, parsePptxMetadata(filepath), blocks,
             ["Parsed PPTX: ${show(countBlocks(blocks))} blocks"], [], 0))
         }
@@ -995,12 +1003,43 @@ pure func orchEnrichable(format: string) -> bool =
   || format == "odt" || format == "odp" || format == "ods"
   || format == "html" || format == "epub" || format == "latex"
 
+-- Image blocks anywhere in the tree, sections included.
+pure func orchCountImages(blocks: [Block]) -> int
+  tests [
+    ([], 0)
+  ]
+{
+  match blocks {
+    [] => 0,
+    b :: rest => match b {
+      ImageBlock(_) => 1 + orchCountImages(rest),
+      SectionBlock(s) => orchCountImages(s.blocks) + orchCountImages(rest),
+      _ => orchCountImages(rest)
+    }
+  }
+}
+
+pure func orchCountImagesNested() -> int
+  tests [((), 3)]
+{
+  orchCountImages([
+    mkImage("a.png", "", "image/png"),
+    mkSection("slide", [mkText("t", "none", 0), mkImage("", "b", "image/png")]),
+    mkNamedSection("embedded", "x.docx", [mkSection("sheet", [mkImage("", "c", "image/png")])])
+  ])
+}
+
 func orchEnrich(filepath: string, outcome: ParseOutcome, opts: ParseOptions)
   -> ParseOutcome ! {AI, FS} =
   if opts.useAI == false || orchEnrichable(outcome.document.format) == false
     then outcome
   else {
-    let imageCount = countBlocks(filterImages(outcome.document.blocks));
+    -- Counted through sections: describeImages walks into them, but
+    -- filterImages is top-level only, so a deck whose images sit inside their
+    -- slides (or an ODP: officeparser.odp's 7 slide images) counted 0 and was
+    -- never described. PPTX only appeared to work because every image was
+    -- also appended, unanchored, after the last slide.
+    let imageCount = orchCountImages(outcome.document.blocks);
     let described = if imageCount > 0
       then describeImages(dirOf(filepath), outcome.document.blocks)
       else {blocks: outcome.document.blocks, warnings: [], aiCalls: 0};
@@ -1582,7 +1621,7 @@ func orchEmlParseAttachment(filepath: string, ext: string, projectRoot: string)
     let parsed = parseXlsxWithWarnings(filepath);
     concat(parsed.blocks, map(\w. mkText(w, "warning", 0), parsed.warnings))
   }
-  else if ext == "pptx" then parsePptx(filepath)
+  else if ext == "pptx" then parsePptxWithEmbedded(filepath)
   else if ext == "pdf" then {
     match parsePdfWithFallback("pdftotext", filepath, projectRoot) {
       Ok(outcome) => {

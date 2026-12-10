@@ -8,7 +8,7 @@ import std/xml (parseLenient, findFirst, getText)
 import std/option (map as optMap, getOrElse)
 import docparse/types/document (mkSection)
 import docparse/services/pptx_parser (parsePptxContentXml, extractSlideBlocks, extractSlideBlocksWithRels, pptxSlideSection, pptxNotesPart, pptxNotesSection, pptxCommentTargets, pptxParseCommentsXml)
-import docparse/services/pptx_extras (pptxChartTargets, pptxDiagramTargets, parsePptxChartXml, parsePptxDiagramXml)
+import docparse/services/pptx_extras (pptxChartTargets, pptxDiagramTargets, parsePptxChartXml, parsePptxDiagramXml, pptxPartRelsPath, pptxEmbeddedPackageTargets, pptxEmbeddedKind, pptxEmbeddedName)
 import docparse/services/zip_extract (pptxOrderSlideEntries)
 import docparse/services/output_formatter (blocksToJson)
 
@@ -73,6 +73,31 @@ export pure func pptxChartTargetsFor(slideRelsXml: string) -> string =
 -- Parse a chart XML part -> JSON array of blocks (chart title + data table).
 export pure func parsePptxChart(chartXml: string) -> string =
   encode(ja(blocksToJson(parsePptxChartXml(chartXml))))
+
+-- Embedded OOXML packages (the workbook behind a chart, an OLE workbook or
+-- document on a slide). JS reads the package bytes with JSZip, opens them as
+-- a second JSZip, and runs them through the same XLSX/DOCX browser path a
+-- standalone file takes; the result is nested in the slide as
+-- {type:"section", kind:"embedded", name:pptxEmbeddedNameOf(path)} — the
+-- shape pptx_package gives the CLI.
+
+-- The rels part of any package part ("ppt/charts/chart1.xml" ->
+-- "ppt/charts/_rels/chart1.xml.rels").
+export pure func pptxPartRelsPathFor(partPath: string) -> string =
+  pptxPartRelsPath(partPath)
+
+-- Newline-joined ZIP paths of the .xlsx/.docx packages a part's rels embed,
+-- resolved against that part (a slide's or a chart's), each once.
+export pure func pptxEmbeddedTargetsFor(relsXml: string, partPath: string) -> string =
+  join("\n", pptxEmbeddedPackageTargets(relsXml, partPath))
+
+-- "xlsx", "docx" or "" for an embedded package path.
+export pure func pptxEmbeddedKindOf(path: string) -> string =
+  pptxEmbeddedKind(path)
+
+-- The section name for an embedded package: its file name.
+export pure func pptxEmbeddedNameOf(path: string) -> string =
+  pptxEmbeddedName(path)
 
 -- Newline-joined ZIP paths of a slide's SmartArt diagram data parts.
 export pure func pptxDiagramTargetsFor(slideRelsXml: string) -> string =

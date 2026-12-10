@@ -3,9 +3,9 @@ module docparse/services/pptx_extras
 import std/xml (parseLenient, findAll, findFirst, getText, getAttr, getChildren, getTag)
 import std/option (Option, Some, None, map as optMap, getOrElse)
 import std/result (Result, Ok, Err)
-import std/string (contains, length, trim, join, intToStr, endsWith, stringToInt)
-import std/list (map, flatMap, filter, concat, foldl, length as listLength, nth, range, sortBy, reverse)
-import docparse/types/document (Block, TableCell, mkText, mkTable, simpleCell)
+import std/string (contains, length, trim, join, intToStr, endsWith, startsWith, stringToInt, split, substring, toLower)
+import std/list (map, flatMap, filter, concat, foldl, length as listLength, nth, range, sortBy, reverse, drop, dedup, last)
+import docparse/types/document (Block, TableCell, mkText, mkTable, simpleCell, mkNamedSection)
 import docparse/services/zip_extract (pptxResolveTarget)
 
 -- Pure PPTX extraction helpers for relationships, SmartArt diagrams, and
@@ -57,6 +57,133 @@ export pure func pptxLookupHref(links: [(string, string)], rid: string) -> strin
     [] => "",
     (k, v) :: rest => if k == rid then v else pptxLookupHref(rest, rid)
   }
+
+-- ============================================================
+-- Embedded OOXML packages (ppt/embeddings/*.xlsx, *.docx)
+-- ============================================================
+--
+-- A native chart's numbers are cached in its chart part, but the workbook
+-- behind it travels as a whole embedded package, linked from the CHART's rels
+-- (ppt/charts/_rels/chart1.xml.rels, Type ".../relationships/package"). That
+-- workbook routinely carries cells the chart never shows — a source note, a
+-- reference number — so reading only the chart cache loses them. An OLE object
+-- dropped straight onto a slide links the same way from the SLIDE's rels
+-- (".../package" or ".../oleObject"). These helpers are pure so the CLI
+-- (pptx_package) and the browser (browser_pptx + JSZip) resolve the same
+-- targets; only OOXML packages docparse can parse are returned — an
+-- oleObject1.bin is a binary OLE compound file, not a ZIP.
+
+-- The rels part of any package part:
+-- "ppt/charts/chart1.xml" -> "ppt/charts/_rels/chart1.xml.rels"
+export pure func pptxPartRelsPath(partPath: string) -> string
+  tests [
+    ("ppt/charts/chart1.xml", "ppt/charts/_rels/chart1.xml.rels"),
+    ("ppt/slides/slide12.xml", "ppt/slides/_rels/slide12.xml.rels"),
+    ("presentation.xml", "_rels/presentation.xml.rels"),
+    ("", "")
+  ]
+{
+  if length(partPath) == 0 then ""
+  else {
+    let segs = split(partPath, "/");
+    let dir = pptxDirSegs(segs);
+    let base = getOrElse(last(segs), "");
+    join("/", concat(dir, ["_rels", "${base}.rels"]))
+  }
+}
+
+-- Resolve a relationship Target against the directory of the part whose rels
+-- declared it (OPC §9.3): "../embeddings/x.xlsx" from ppt/charts/chart1.xml is
+-- ppt/embeddings/x.xlsx; a leading "/" is package-absolute.
+-- pptxResolveTarget is the slide-only special case of this.
+export pure func pptxResolvePartTarget(partPath: string, target: string) -> string
+  tests [
+    (("ppt/charts/chart1.xml", "../embeddings/Microsoft_Excel_Worksheet.xlsx"), "ppt/embeddings/Microsoft_Excel_Worksheet.xlsx"),
+    (("ppt/slides/slide4.xml", "../embeddings/Book1.xlsx"), "ppt/embeddings/Book1.xlsx"),
+    (("ppt/charts/chart1.xml", "embed/x.xlsx"), "ppt/charts/embed/x.xlsx"),
+    (("ppt/slides/slide1.xml", "/ppt/embeddings/a.docx"), "ppt/embeddings/a.docx"),
+    (("ppt/slides/slide1.xml", "./../embeddings/./b.xlsx"), "ppt/embeddings/b.xlsx"),
+    (("ppt/slides/slide1.xml", "../../../escape.xlsx"), "escape.xlsx"),
+    (("ppt/slides/slide1.xml", ""), "")
+  ]
+{
+  if length(target) == 0 then ""
+  else if startsWith(target, "/") then pptxNormaliseSegs(split(substring(target, 1, length(target)), "/"), [])
+  else pptxNormaliseSegs(concat(pptxDirSegs(split(partPath, "/")), split(target, "/")), [])
+}
+
+-- All segments but the last (the part's directory)
+pure func pptxDirSegs(segs: [string]) -> [string] =
+  reverse(drop(1, reverse(segs)))
+
+-- Fold "." / "" / ".." out of a segment list. ".." above the package root is
+-- dropped rather than kept: a ZIP has nothing above its root.
+pure func pptxNormaliseSegs(segs: [string], acc: [string]) -> string =
+  match segs {
+    [] => join("/", reverse(acc)),
+    s :: rest =>
+      if s == "" || s == "." then pptxNormaliseSegs(rest, acc)
+      else if s == ".." then pptxNormaliseSegs(rest, drop(1, acc))
+      else pptxNormaliseSegs(rest, s :: acc)
+  }
+
+-- What docparse can do with an embedded package, from its part name:
+-- "xlsx" (workbook, incl. macro-enabled .xlsm), "docx" (.docx/.docm), or "".
+export pure func pptxEmbeddedKind(path: string) -> string
+  tests [
+    ("ppt/embeddings/Microsoft_Excel_Worksheet.xlsx", "xlsx"),
+    ("ppt/embeddings/Book.XLSM", "xlsx"),
+    ("ppt/embeddings/Microsoft_Word_Document.docx", "docx"),
+    ("ppt/embeddings/Report.docm", "docx"),
+    ("ppt/embeddings/oleObject1.bin", ""),
+    ("ppt/embeddings/Microsoft_Excel_97-2003_Worksheet.xls", "")
+  ]
+{
+  let p = toLower(path);
+  if endsWith(p, ".xlsx") || endsWith(p, ".xlsm") then "xlsx"
+  else if endsWith(p, ".docx") || endsWith(p, ".docm") then "docx"
+  else ""
+}
+
+-- The embedded package's own file name, used as its section name.
+export pure func pptxEmbeddedName(path: string) -> string =
+  getOrElse(last(split(path, "/")), path)
+
+-- Embedded OOXML packages linked from one part's rels (a slide's or a chart's),
+-- as resolved ZIP paths, in rels order, each once. External targets (linked,
+-- not embedded, files) and non-OOXML OLE payloads are skipped.
+export pure func pptxEmbeddedPackageTargets(relsXml: string, partPath: string) -> [string] =
+  if length(relsXml) == 0 then []
+  else match parseLenient(relsXml) {
+    Ok(root) =>
+      dedup(filter(\p. length(pptxEmbeddedKind(p)) > 0,
+        map(\r. pptxResolvePartTarget(partPath, getOrElse(getAttr(r, "Target"), "")),
+            filter(pptxIsEmbeddedPackageRel, findAll(root, "Relationship"))))),
+    Err(_) => []
+  }
+
+pure func pptxIsEmbeddedPackageRel(r: XmlNode) -> bool {
+  let relType = getOrElse(getAttr(r, "Type"), "");
+  let external = getOrElse(getAttr(r, "TargetMode"), "") == "External";
+  external == false && (endsWith(relType, "/package") || endsWith(relType, "/oleObject"))
+}
+
+-- Wrap a parsed embedded package so a reader can see where the content came
+-- from: SectionBlock{kind:"embedded", name:"Microsoft_Excel_Worksheet.xlsx"}.
+export pure func pptxEmbeddedSection(path: string, blocks: [Block]) -> Block =
+  mkNamedSection("embedded", pptxEmbeddedName(path), blocks)
+
+pure func pptxEmbeddedTargetsView(relsXml: string, partPath: string) -> string
+  tests [
+    -- chart rels: the reported deck's exact relationship
+    (("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/package\" Target=\"../embeddings/Microsoft_Excel_Worksheet.xlsx\"/></Relationships>", "ppt/charts/chart1.xml"), "ppt/embeddings/Microsoft_Excel_Worksheet.xlsx"),
+    -- slide rels: package + oleObject both count; .bin OLE, images, external links and duplicates do not
+    (("<Relationships xmlns=\"r\"><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/package\" Target=\"../embeddings/Book1.xlsx\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject\" Target=\"../embeddings/oleObject1.bin\"/><Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject\" Target=\"../embeddings/Microsoft_Word_Document.docx\"/><Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/package\" Target=\"../embeddings/Book1.xlsx\"/><Relationship Id=\"rId6\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/image1.png\"/><Relationship Id=\"rId7\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject\" Target=\"file:///C:/linked.xlsx\" TargetMode=\"External\"/></Relationships>", "ppt/slides/slide4.xml"), "ppt/embeddings/Book1.xlsx|ppt/embeddings/Microsoft_Word_Document.docx"),
+    (("", "ppt/slides/slide1.xml"), "")
+  ]
+{
+  join("|", pptxEmbeddedPackageTargets(relsXml, partPath))
+}
 
 pure func pptxRelTargetsBy(relsXml: string, keepType: string -> bool) -> [string] =
   if length(relsXml) == 0 then []
