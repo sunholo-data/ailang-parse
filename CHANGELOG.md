@@ -20,6 +20,24 @@ separately — see `sdks/` for per-SDK changelogs.
   without its attachment. The hosted API serves concurrent requests, so this was a live failure
   mode. Temp names now include a hash of the container's own path.
 
+### Added
+- **DOCX charts, embedded objects and imported documents, in place** (deterministic, $0 AI).
+  Before this, a Word chart, an OLE object and a `w:altChunk` import were dropped without a
+  trace. `docx_parser` now leaves an `embedded` anchor where each sits, and the new
+  `docx_embedded.ail` fills it:
+  - **Chart:** its cached series and categories, the same blocks a PPTX chart gives (DrawingML
+    charts share one schema), followed by the workbook behind it as
+    `SectionBlock{kind:"embedded"}`.
+  - **OLE `.xlsx`/`.docx`/`.pptx` packages and altChunk imports:** `.docx`/`.xlsx`/`.pptx`/
+    `.htm`/`.rtf`, each parsed by its own parser. A `.docx` found inside one is resolved in
+    turn, to depth 2, so a workbook inside a memo inside a report reaches the output.
+  - **`.bin` OLE payloads and other parts docparse does not read** keep a visible
+    `[Embedded object]` line, named for the part.
+  - Capped at 64 parts per document. A `.docx` embedded in a PPTX goes through the same
+    resolver.
+  - In the browser Workbench, an anchor shows its placeholder (`[Chart]`, `[Embedded object]`)
+    where the CLI shows the content: the Workbench does not yet read the parts behind it.
+
 ### Changed
 - **One embedded-document module** (`docparse/services/embedded_doc.ail`) owns the temp file,
   the 32 MiB decoded-size cap (checked before decoding) and the cleanup for e-mail attachments,
@@ -29,10 +47,18 @@ separately — see `sdks/` for per-SDK changelogs.
   dropped (ZIP). This is phase 1 of `design_docs/planned/v0_70_0/v0_70_0_embedded_documents.md`.
 
 ### Verification
-- New CI gate `benchmarks/check_embedded_docs.py` (14 checks): e-mail → attached deck → workbook
-  behind its chart, three levels deep; ZIP `--deep` entries; sentinel files planted at the old
-  shared temp names must survive the parse byte-for-byte; six e-mails parsed concurrently each
-  return only their own attachment; no temp files left behind. v0.69.0 fails 8 of the 14.
+- New CI gate `benchmarks/check_embedded_docs.py` (22 checks):
+  - e-mail → attached deck → workbook behind its chart, three levels deep;
+  - ZIP `--deep` entries;
+  - sentinel files planted at the old shared temp names must survive the parse byte-for-byte;
+  - six e-mails parsed concurrently each return only their own attachment;
+  - a DOCX whose chart, workbook, OLE memo (with its own nested workbook), HTML altChunk and
+    `.bin` object must each appear between the paragraphs around it;
+  - no temp files left behind.
+
+  v0.69.0 fails 13 of the 22.
+- `docx_parser` browser type-check cost: 84,710 → 86,811 steps (cap 100,000). The anchors' test
+  seam lives in `docx_embedded` to keep it there.
 
 ## [v0.69.0](https://github.com/sunholo-data/ailang-parse/compare/v0.68.1...v0.69.0) — 2026-12-10
 

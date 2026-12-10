@@ -65,6 +65,7 @@ import docparse/services/docx_parser (
 )
 import docparse/services/pptx_parser (parsePptxMetadata)
 import docparse/services/pptx_package (parsePptxWithEmbedded, pptxResolveSlideImages)
+import docparse/services/docx_embedded (parseDocxWithEmbedded)
 import docparse/services/embedded_doc (embeddedTempStem, embeddedTempDir, embeddedReadEntry, embeddedDecode, embeddedWithTempFile, embeddedReadProblem, embeddedNote, EmbeddedRead, EmbeddedBytes, EmbeddedTooLarge)
 import docparse/services/xlsx_parser (parseXlsxWithWarnings, parseXlsxMetadata)
 import docparse/services/odt_parser (parseOdt, parseOdtMetadata, parseOdtHeadersFooters)
@@ -382,7 +383,7 @@ func orchOffice(filepath: string, ext: string, opts: ParseOptions)
     Some(msg) => Err(msg),
     None =>
       if kind == "word" then {
-        let body = parseDocxWithComments(filepath);
+        let body = parseDocxWithEmbedded(filepath);
         -- An unreadable word/document.xml comes back as one error-styled
         -- text block; publishing that as the document is exactly the
         -- laundering this check exists to prevent.
@@ -1623,7 +1624,7 @@ func orchEmlResolveOneBlock(owner: string, block: Block, counter: int, projectRo
 -- failure becomes a visible block instead, so it cannot pass for success.
 func orchEmlParseAttachment(filepath: string, ext: string, projectRoot: string)
   -> [Block] ! {IO, FS, Process} {
-  if ext == "docx" then parseDocx(filepath)
+  if ext == "docx" then parseDocxWithEmbedded(filepath)
   else if ext == "xlsx" then {
     -- Carry the workbook's colour warnings onto the attachment path too.
     -- parseXlsx is the warnings-free wrapper, so an attached workbook's
