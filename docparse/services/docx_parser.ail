@@ -3,7 +3,7 @@ module docparse/services/docx_parser
 import std/xml (parseLenient, findAll, findFirst, getText, getAttr, getChildren, getTag, findAllAttrs)
 import std/option (Some, None, flatMap as optFlatMap, map as optMap, getOrElse)
 import std/result (Ok, Err)
-import std/string (contains, length, trim, stringToInt, join, charCode, chars, substring, split, startsWith, replaceMany)
+import std/string (contains, length, trim, stringToInt, join, charCode, chars, substring, split, startsWith, endsWith, replaceMany)
 import std/map (empty as emptyMap, fromList as mapFromList, lookup as mapLookup, member as mapMember, insert as mapInsert)
 import std/list (map, flatMap, any, concat, length as listLength, filter, reverse, last, dedup)
 import docparse/types/document (mkHeading, mkHeadingRuns, mkList, mkListRuns, mkListNested, mkText, mkTextRuns, mkNamedSection, plainRun, coalesceRuns, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, ChangeBlock, CommentBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, mergedCell, spanCell, mkImage, mkTable, mkAnchoredComment, mkUnanchoredComment, mkSection)
@@ -200,16 +200,38 @@ func docxLoadRels(filepath: string) -> Map[string, string] ! {FS} {
   }
 }
 
-pure func docxParseRels(root: XmlNode) -> Map[string, string] =
+export pure func docxParseRels(root: XmlNode) -> Map[string, string] =
   mapFromList(flatMap(docxExtractHyperlinkRel, findAll(root, "Relationship")))
 
--- Only hyperlink relationships matter here; images and styles resolve elsewhere.
+-- Hyperlinks, plus the parts an embedded-object anchor points at (a chart, an
+-- OLE package or object, an altChunk import), so the anchor can carry its
+-- target. Images and styles resolve elsewhere. rIds are unique per part, so
+-- one map serves every lookup.
 pure func docxExtractHyperlinkRel(rel: XmlNode) -> [(string, string)] {
   let relType = getOrElse(getAttr(rel, "Type"), "");
-  if contains(relType, "hyperlink")
+  if contains(relType, "hyperlink") || docxIsEmbeddedRelType(relType)
   then [(getOrElse(getAttr(rel, "Id"), ""), getOrElse(getAttr(rel, "Target"), ""))]
   else []
 }
+
+pure func docxIsEmbeddedRelType(relType: string) -> bool =
+  endsWith(relType, "/chart") || endsWith(relType, "/package")
+  || endsWith(relType, "/oleObject") || endsWith(relType, "/aFChunk")
+
+-- Embedded objects anchored in a paragraph, in document order: a chart
+-- (w:drawing ... c:chart) or an OLE object (w:object/o:OLEObject). Each is an
+-- empty `embedded` section named for its rels target (relative to word/),
+-- holding one placeholder line. docx_package fills it with the chart's data
+-- and the parsed package; where nothing fills it (the browser, a dangling
+-- rel) the placeholder still says an object was there. Before this, a Word
+-- chart vanished without a trace.
+pure func docxEmbeddedAnchors(node: XmlNode, rels: Map[string, string]) -> [Block] =
+  concat(map(\c. docxEmbeddedAnchor(c, rels, "[Chart]"), findAll(node, "c:chart")),
+         map(\o. docxEmbeddedAnchor(o, rels, "[Embedded object]"), findAll(node, "o:OLEObject")))
+
+pure func docxEmbeddedAnchor(node: XmlNode, rels: Map[string, string], label: string) -> Block =
+  mkNamedSection("embedded", docxRelTarget(rels, getOrElse(getAttr(node, "r:id"), "")),
+                 [mkText(label, "placeholder", 0)])
 
 pure func docxRelTarget(rels: Map[string, string], rId: string) -> string =
   getOrElse(mapLookup(rels, rId), "")
@@ -404,7 +426,7 @@ export pure func extractBodyBlocksWithStyles(root: XmlNode, rels: Map[string, st
 -- Process children of w:body (paragraphs and tables), then merge the
 -- consecutive one-item list paragraphs into single list blocks with their
 -- nesting levels (see docxGroupLists).
-pure func processBodyChildren(nodes: [XmlNode], rels: Map[string, string], nums: Map[string, string],
+export pure func processBodyChildren(nodes: [XmlNode], rels: Map[string, string], nums: Map[string, string],
                               hlevels: Map[string, int]) -> [Block] =
   docxGroupLists(flatMap(\n. processBodyNode(n, rels, nums, hlevels), nodes))
 
@@ -415,7 +437,7 @@ pure func processBodyNode(node: XmlNode, rels: Map[string, string], nums: Map[st
   if tag == "w:p" then {
     let mainBlock = parseParagraph(node, rels, nums, hlevels);
     let changeBlocks = extractParagraphChanges(node);
-    let textBoxBlocks = extractTextBoxes(node, rels, nums, hlevels);
+    let textBoxBlocks = concat(extractTextBoxes(node, rels, nums, hlevels), docxEmbeddedAnchors(node, rels));
     let breaks = docxParaBreakBlocks(node);
     -- A paragraph that holds nothing but a page/column/section break used to
     -- come back as an EMPTY text block — indistinguishable from a blank line.
@@ -428,6 +450,8 @@ pure func processBodyNode(node: XmlNode, rels: Map[string, string], nums: Map[st
   }
   else if tag == "w:tbl" then [parseTable(node, rels)]
   else if tag == "w:sdt" then extractSdtBodyBlocks(node, rels, nums, hlevels)
+  -- altChunk: another whole document (DOCX, HTML, RTF ...) imported here.
+  else if tag == "w:altChunk" then [docxEmbeddedAnchor(node, rels, "[Imported document]")]
   -- A body-level w:sectPr is a section break. Emitted as an empty marker block
   -- so consumers can see where a section ends; also deleted by e9de665.
   else if tag == "w:sectPr" then [mkSection("section-break", [])]

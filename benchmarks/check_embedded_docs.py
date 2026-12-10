@@ -46,7 +46,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_pptx_integrity import (  # noqa: E402
-    DOCX_ONLY, WORKBOOK_ONLY, REPO, all_text, build_embedded_pptx, build_zip, walk,
+    CHART1_XML, DOCX_ONLY, REL, WORKBOOK_ONLY, REPO, all_text, build_embedded_pptx, build_zip,
+    embedded_xlsx, walk,
 )
 
 TEMP_DIR = Path("/tmp/docparse-embedded")
@@ -212,6 +213,136 @@ def check_concurrent(tmp: Path, n: int = 6) -> list[str]:
     return errs
 
 
+# ----------------------------------------------------------------------------
+# DOCX: charts, OLE packages and altChunk imports, resolved IN PLACE
+# ----------------------------------------------------------------------------
+
+NESTED_ONLY = "Nested workbook inside the embedded memo: NEST-9032."
+HTML_ONLY = "Imported HTML chunk reference: HTML-ONLY-1187."
+W_NS = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        f'xmlns:r="{REL}" '
+        'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+        'xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"')
+DOCX_CT = ('<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+           '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+           '<Default Extension="xml" ContentType="application/xml"/>'
+           '<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>'
+           '<Default Extension="docx" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"/>'
+           '<Default Extension="bin" ContentType="application/vnd.openxmlformats-officedocument.oleObject"/>'
+           '<Default Extension="htm" ContentType="application/xhtml+xml"/>'
+           '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+           '<Override PartName="/word/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>'
+           '</Types>')
+ROOT_RELS = f'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>'
+
+
+def para(text: str) -> str:
+    return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+
+
+def ole_para(rid: str, prog: str) -> str:
+    return (f'<w:p><w:r><w:object><v:shape id="s{rid}"/>'
+            f'<o:OLEObject Type="Embed" ProgID="{prog}" ShapeID="s{rid}" r:id="{rid}"/></w:object></w:r></w:p>')
+
+
+def rels(entries: list[tuple[str, str, str]]) -> str:
+    body = "".join(f'<Relationship Id="{i}" Type="{REL}/{t}" Target="{tg}"/>' for i, t, tg in entries)
+    return f'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>'
+
+
+def nested_xlsx() -> bytes:
+    """embedded_xlsx() with its workbook-only line replaced, so the nested
+    workbook's text is distinguishable from the chart's workbook."""
+    src = zipfile.ZipFile(io.BytesIO(embedded_xlsx()))
+    parts = {n: src.read(n) for n in src.namelist()}
+    parts["xl/worksheets/sheet1.xml"] = parts["xl/worksheets/sheet1.xml"].replace(
+        WORKBOOK_ONLY.encode(), NESTED_ONLY.encode())
+    return build_zip(parts)
+
+
+def memo_docx() -> bytes:
+    """A DOCX with its own OLE workbook: the third level of nesting."""
+    doc = (f'<?xml version="1.0" encoding="UTF-8"?><w:document {W_NS}><w:body>'
+           f'{para(DOCX_ONLY)}{ole_para("rId7", "Excel.Sheet.12")}</w:body></w:document>')
+    return build_zip({
+        "[Content_Types].xml": DOCX_CT, "_rels/.rels": ROOT_RELS, "word/document.xml": doc,
+        "word/_rels/document.xml.rels": rels([("rId7", "package", "embeddings/Nested_Workbook.xlsx")]),
+        "word/embeddings/Nested_Workbook.xlsx": nested_xlsx(),
+    })
+
+
+def build_embedded_docx(dest: Path) -> None:
+    chart = ('<w:p><w:r><w:drawing><wp:inline><wp:extent cx="5486400" cy="3200400"/>'
+             '<wp:docPr id="1" name="Chart 1"/><a:graphic>'
+             '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+             '<c:chart r:id="rId10"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>')
+    body = (para("Before the chart.") + chart + para("After the chart.")
+            + ole_para("rId11", "Word.Document.12") + para("After the memo.")
+            + '<w:altChunk r:id="rId12"/>' + para("After the import.")
+            + ole_para("rId13", "Package") + para("The end."))
+    doc = f'<?xml version="1.0" encoding="UTF-8"?><w:document {W_NS}><w:body>{body}</w:body></w:document>'
+    dest.write_bytes(build_zip({
+        "[Content_Types].xml": DOCX_CT, "_rels/.rels": ROOT_RELS, "word/document.xml": doc,
+        "word/_rels/document.xml.rels": rels([
+            ("rId10", "chart", "charts/chart1.xml"),
+            ("rId11", "package", "embeddings/Memo.docx"),
+            ("rId12", "aFChunk", "afchunk.htm"),
+            ("rId13", "oleObject", "embeddings/oleObject1.bin"),
+        ]),
+        "word/charts/chart1.xml": CHART1_XML,
+        "word/charts/_rels/chart1.xml.rels": rels([("rId1", "package", "../embeddings/Microsoft_Excel_Worksheet.xlsx")]),
+        "word/embeddings/Microsoft_Excel_Worksheet.xlsx": embedded_xlsx(),
+        "word/embeddings/Memo.docx": memo_docx(),
+        "word/embeddings/oleObject1.bin": b"\xd0\xcf\x11\xe0 not a document docparse reads",
+        "word/afchunk.htm": f"<html><body><p>{HTML_ONLY}</p></body></html>",
+    }))
+
+
+def index_of(blocks: list[dict], pred) -> int:
+    return next((i for i, b in enumerate(blocks) if pred(b)), -1)
+
+
+def check_docx(tmp: Path) -> list[str]:
+    path = tmp / "embedded_objects.docx"
+    build_embedded_docx(path)
+    doc = run(path, tmp / "out-docx")
+    if doc is None:
+        return ["X1: DOCX parse failed"]
+    top = blocks_of(doc)
+    errs = []
+    emb = {b.get("name"): b for b in kind_sections(top, "embedded")}
+    text_at = lambda t: index_of(top, lambda b: b.get("text") == t)
+    before, after = text_at("Before the chart."), text_at("After the chart.")
+    chart_at = index_of(top, lambda b: "Quarterly Revenue" in all_text([b]))
+    book_at = index_of(top, lambda b: b.get("kind") == "embedded" and WORKBOOK_ONLY in all_text([b]))
+    if not (0 <= before < chart_at < after):
+        errs.append(f"X2: the chart's data is not between the paragraphs around it "
+                    f"(before={before}, chart={chart_at}, after={after})")
+    if not (chart_at < book_at < after):
+        errs.append(f"X3: the chart's workbook is not nested right after its chart "
+                    f"(chart={chart_at}, workbook={book_at}, after={after})")
+    memo = emb.get("Memo.docx")
+    if memo is None or DOCX_ONLY not in all_text(memo.get("blocks", [])):
+        errs.append(f"X4: OLE Memo.docx not parsed into an embedded section (sections: {sorted(emb)})")
+    elif not any(NESTED_ONLY in all_text(e.get("blocks", []))
+                 for e in kind_sections(memo.get("blocks", []), "embedded")):
+        errs.append("X5: the workbook inside the embedded memo is not nested inside it")
+    chunk = emb.get("afchunk.htm")
+    if chunk is None or HTML_ONLY not in all_text(chunk.get("blocks", [])):
+        errs.append("X6: altChunk afchunk.htm not imported in place")
+    elif not (text_at("After the memo.") < top.index(chunk) < text_at("After the import.")):
+        errs.append("X6: altChunk afchunk.htm not where the document imports it")
+    ole = emb.get("oleObject1.bin")
+    if ole is None or "[Embedded object]" not in all_text(ole.get("blocks", [])):
+        errs.append("X7: an OLE .bin payload lost its placeholder (it must stay visible, named for its part)")
+    left = leftovers(path)
+    if left:
+        errs.append(f"X8: temp files left behind: {left}")
+    return errs
+
+
 def report(label: str, total: int, errors: list[str]) -> int:
     for err in errors:
         print(f"FAIL: {err}", file=sys.stderr)
@@ -226,6 +357,7 @@ def main() -> int:
         failures += report("Embedded documents (e-mail --deep, nested)", 6, check_email(tmp))
         failures += report("Embedded documents (ZIP --deep)", 5, check_zip(tmp))
         failures += report("Embedded documents (concurrent parses)", 3, check_concurrent(tmp))
+        failures += report("Embedded documents (DOCX charts, OLE, altChunk, in place)", 8, check_docx(tmp))
     return 1 if failures else 0
 
 
