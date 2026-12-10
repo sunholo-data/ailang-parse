@@ -1,14 +1,11 @@
 module docparse/services/pptx_package
 
-import std/zip (readEntryBytes)
-import std/fs (mkdirAllResult, writeFileBytesResult, removeFileResult, renameFileResult)
-import std/bytes (fromBase64)
-import std/crypto (sha256Bytes, sha256Hex)
 import std/string (length, substring, contains, split)
 import std/list (map, filter, concat, take, dedup, any, length as listLength)
 import std/option (Some, None)
 import std/result (Ok, Err)
 import docparse/types/document (Block, ImageBlock, SectionBlock, mkText, mkNamedSection, mkImageFull)
+import docparse/services/embedded_doc (embeddedReadEntry, embeddedWithTempFile, embeddedReadProblem, EmbeddedRead, EmbeddedMissing, EmbeddedBytes)
 import docparse/services/zip_extract (findSlideEntries, readZipEntry, readPptxSlideRels, findMediaEntries, extractMediaToFiles, imageTempDir, imageExtractErrorText)
 import docparse/services/pptx_parser (parsePptx)
 import docparse/services/pptx_extras (pptxChartTargets, pptxPartRelsPath, pptxEmbeddedPackageTargets, pptxEmbeddedKind, pptxEmbeddedSection)
@@ -37,13 +34,10 @@ import docparse/services/markdown_writer (renderBlockMd)
 --    slide's own image undescribed. pptxResolveSlideImages fills the slide's
 --    block in place instead and appends only media no slide references.
 
--- Caps. Per package: decoded bytes, checked before decoding. Per slide: how
--- many distinct packages are parsed. Both degrade to a placeholder block
--- naming what was skipped, never to a silent drop.
-export pure func pptxEmbeddedBytesCap() -> int = 33554432   -- 32 MiB
+-- How many distinct packages one slide may have parsed; the rest become a
+-- placeholder naming how many were skipped, never a silent drop. The
+-- per-package byte cap is embedded_doc's embeddedBytesCap().
 export pure func pptxEmbeddedPerSlideCap() -> int = 16
-
-pure func pptxEmbeddedTempDir() -> string = "/tmp/docparse-embedded"
 
 -- ============================================================
 -- 1. Embedded packages
@@ -108,53 +102,18 @@ func pptxParseEmbeddedList(filepath: string, targets: [string], idx: int) -> [Bl
   }
 
 -- One embedded package -> [] (entry missing: a dangling rel is not content)
--- or [SectionBlock{kind:"embedded"}].
+-- or [SectionBlock{kind:"embedded"}]. The temp file, size cap and cleanup
+-- are embedded_doc's, shared with the e-mail and ZIP paths.
 func pptxParseEmbedded(filepath: string, target: string, idx: int) -> [Block] ! {FS} =
-  match readEntryBytes(filepath, target) {
-    Err(_) => [],
-    Ok(b64) => {
-      -- Raw size from the base64 length, checked BEFORE decoding.
-      let rawLen = (length(b64) * 3) / 4;
-      if rawLen > pptxEmbeddedBytesCap()
-      then [pptxEmbeddedSection(target, [pptxEmbeddedNote("skipped: ${show(rawLen)} bytes exceeds the ${show(pptxEmbeddedBytesCap())}-byte limit for an embedded package")])]
-      else match fromBase64(b64) {
-        None => [pptxEmbeddedSection(target, [pptxEmbeddedNote("could not be decoded")])],
-        Some(bytes) => pptxParseEmbeddedBytes(filepath, target, idx, bytes)
-      }
-    }
+  match embeddedReadEntry(filepath, target) {
+    EmbeddedMissing => [],
+    EmbeddedBytes(bytes) => match embeddedWithTempFile(filepath, target, idx, bytes, \path. pptxParseEmbeddedFile(target, path)) {
+      Err(msg) => [pptxEmbeddedSection(target, [pptxEmbeddedNote("could not be extracted: ${msg}")])],
+      Ok([]) => [pptxEmbeddedSection(target, [pptxEmbeddedNote("contains no extractable content")])],
+      Ok(blocks) => [pptxEmbeddedSection(target, blocks)]
+    },
+    problem => [pptxEmbeddedSection(target, [pptxEmbeddedNote(embeddedReadProblem(problem))])]
   }
-
-func pptxParseEmbeddedBytes(filepath: string, target: string, idx: int, bytes: bytes) -> [Block] ! {FS} {
-  let dir = pptxEmbeddedTempDir();
-  match mkdirAllResult(dir) {
-    Err(msg) => [pptxEmbeddedSection(target, [pptxEmbeddedNote("could not be extracted: ${msg}")])],
-    Ok(_) => {
-      -- Unique per (deck, package bytes, position): two decks, or two
-      -- packages of one deck, never share a temp name. Written beside the
-      -- target then renamed over it, so a reader sees all of it or none.
-      let stem = "${dir}/docparse-embed-${substring(sha256Hex(filepath), 0, 16)}-${substring(sha256Bytes(bytes), 0, 16)}-${show(idx)}";
-      let path = "${stem}${pptxEmbeddedExt(target)}";
-      let part = "${stem}.part";
-      match writeFileBytesResult(part, bytes) {
-        Err(msg) => [pptxEmbeddedSection(target, [pptxEmbeddedNote("could not be extracted: ${msg}")])],
-        Ok(_) => match renameFileResult(part, path) {
-          Err(msg) => {
-            let _ = removeFileResult(part);
-            [pptxEmbeddedSection(target, [pptxEmbeddedNote("could not be extracted: ${msg}")])]
-          },
-          Ok(_) => {
-            let blocks = pptxParseEmbeddedFile(target, path);
-            let _ = removeFileResult(path);
-            match blocks {
-              [] => [pptxEmbeddedSection(target, [pptxEmbeddedNote("contains no extractable content")])],
-              _ => [pptxEmbeddedSection(target, blocks)]
-            }
-          }
-        }
-      }
-    }
-  }
-}
 
 -- Colour/limit warnings of an embedded workbook ride along as warning-styled
 -- blocks, the shape the email-attachment path already uses: the deck's
@@ -165,9 +124,6 @@ func pptxParseEmbeddedFile(target: string, path: string) -> [Block] ! {FS} =
     concat(parsed.blocks, map(\w. mkText(w, "warning", 0), parsed.warnings))
   }
   else parseDocxWithComments(path)
-
-pure func pptxEmbeddedExt(target: string) -> string =
-  if pptxEmbeddedKind(target) == "xlsx" then ".xlsx" else ".docx"
 
 pure func pptxEmbeddedNote(what: string) -> Block =
   mkText("[Embedded package ${what}]", "placeholder", 0)

@@ -48,9 +48,8 @@ module docparse/services/orchestrator
 import std/string (length, toLower, startsWith, endsWith, substring, join, contains, stringToInt)
 import std/list (concat, map, filter, take, any, length as listLength)
 import std/env (getEnvOr)
-import std/fs (readFile, readFileBase64, fileExists, writeFileBytes, removeFile)
+import std/fs (readFile, readFileBase64, fileExists, removeFile, mkdirAllResult)
 import std/process (exec)
-import std/bytes (fromBase64)
 import std/option (Some, None)
 import std/io (println)
 import std/result (Ok, Err)
@@ -66,13 +65,14 @@ import docparse/services/docx_parser (
 )
 import docparse/services/pptx_parser (parsePptxMetadata)
 import docparse/services/pptx_package (parsePptxWithEmbedded, pptxResolveSlideImages)
+import docparse/services/embedded_doc (embeddedTempStem, embeddedTempDir, embeddedReadEntry, embeddedDecode, embeddedWithTempFile, embeddedReadProblem, embeddedNote, EmbeddedRead, EmbeddedBytes, EmbeddedTooLarge)
 import docparse/services/xlsx_parser (parseXlsxWithWarnings, parseXlsxMetadata)
 import docparse/services/odt_parser (parseOdt, parseOdtMetadata, parseOdtHeadersFooters)
 import docparse/services/odp_parser (parseOdp, parseOdpMetadata)
 import docparse/services/ods_parser (parseOds, parseOdsMetadata)
 import docparse/services/epub_parser (parseEpub, parseEpubMetadata)
 import docparse/services/zip_extract (resolveBlockImages, findSlideEntries, findSheetEntries)
-import std/zip (listEntries, readEntryBytes)
+import std/zip (listEntries)
 import docparse/services/html_parser (parseHtmlDoc)
 import docparse/services/markdown_parser (parseMarkdown, parseMarkdownMeta)
 import docparse/services/csv_parser (parseCsv, parseCsvBounded)
@@ -839,22 +839,26 @@ func orchZipDeepEntries(filepath: string, entries: [string], idx: int, opts: Par
       -- Only extract deterministic inner files (never nested zip to avoid zip-bombs)
       if fmt == "zip" || not orchDeterministicFormat(fmt) then
         orchZipDeepEntries(filepath, rest, idx + 1, opts)
-      else match readEntryBytes(filepath, entry) {
-        Err(_) => orchZipDeepEntries(filepath, rest, idx + 1, opts),
-        Ok(b64) => match fromBase64(b64) {
-          None => orchZipDeepEntries(filepath, rest, idx + 1, opts),
-          Some(raw) => {
-            let tmp = "/tmp/docparse-zip-${show(idx)}.${ext}";
-            writeFileBytes(tmp, raw);
-            let parsed = parseDocumentPure(tmp, { opts | deep: false });
-            let _ = if fileExists(tmp) then removeFile(tmp) else ();
-            let tail = orchZipDeepEntries(filepath, rest, idx + 1, opts);
-            match parsed {
-              Ok(inner) => mkNamedSection("archive-entry", entry, inner.document.blocks) :: tail,
-              Err(_) => tail
-            }
-          }
-        }
+      else {
+        -- Temp file, size cap and cleanup are embedded_doc's, keyed on the
+        -- archive's own path (the old /tmp/docparse-zip-<idx> name was shared
+        -- by every parse on the host). An entry over the cap is named, not
+        -- dropped.
+        let here = match embeddedReadEntry(filepath, entry) {
+          EmbeddedBytes(raw) =>
+            match embeddedWithTempFile(filepath, entry, idx, raw, \tmp.
+                    match parseDocumentPure(tmp, { opts | deep: false }) {
+                      Ok(inner) => [mkNamedSection("archive-entry", entry, inner.document.blocks)],
+                      Err(_) => []
+                    }) {
+              Ok(sections) => sections,
+              Err(_) => []
+            },
+          EmbeddedTooLarge(n) =>
+            [mkNamedSection("archive-entry", entry, [embeddedNote("Archive entry", embeddedReadProblem(EmbeddedTooLarge(n)))])],
+          _ => []
+        };
+        concat(here, orchZipDeepEntries(filepath, rest, idx + 1, opts))
       }
     }
   }
@@ -877,7 +881,11 @@ func orchZipDeep(filepath: string, opts: ParseOptions) -> Result[ParseOutcome, A
   }
 
 func orchDwg(filepath: string) -> Result[ParseOutcome, AIError] ! {FS, Process} = {
-  let tmpDxf = "/tmp/docparse-dwg-conv.dxf";
+  -- Keyed on the drawing's path: a fixed /tmp/docparse-dwg-conv.dxf was
+  -- shared by every parse on the host, so concurrent DWG parses read each
+  -- other's conversion.
+  let tmpDxf = "${embeddedTempStem(filepath, "dwg2dxf-output-000", 0)}.dxf";
+  let _ = mkdirAllResult(embeddedTempDir());
   match exec("dwg2dxf", ["-o", tmpDxf, filepath]) {
     Ok(out) =>
       if out.exitCode == 0 && fileExists(tmpDxf) then {
@@ -1554,45 +1562,51 @@ func orchPdfAnnotations(filepath: string, projectRoot: string)
 
 -- Resolve every attachment in a block tree, returning the rewritten blocks and
 -- how many were resolved. `counter` makes temp filenames unique across a walk.
-func orchEmlResolveAttachments(blocks: [Block], counter: int, projectRoot: string)
+func orchEmlResolveAttachments(owner: string, blocks: [Block], counter: int, projectRoot: string)
   -> { blocks: [Block], count: int } ! {IO, FS, Process} {
   match blocks {
     [] => { blocks: [], count: 0 },
     block :: rest => {
-      let resolved = orchEmlResolveOneBlock(block, counter, projectRoot);
-      let restResolved = orchEmlResolveAttachments(rest, counter + resolved.count, projectRoot);
+      let resolved = orchEmlResolveOneBlock(owner, block, counter, projectRoot);
+      let restResolved = orchEmlResolveAttachments(owner, rest, counter + resolved.count, projectRoot);
       { blocks: resolved.block :: restResolved.blocks, count: resolved.count + restResolved.count }
     }
   }
 }
 
 -- Resolve a single block, recursing into SectionBlocks (threads, mbox messages).
-func orchEmlResolveOneBlock(block: Block, counter: int, projectRoot: string)
+-- The temp file, its size cap and cleanup are embedded_doc's, keyed on the
+-- e-mail's own path (`owner`): the old /tmp/ailang_email_attach_<counter>
+-- name was shared by every parse on the host, so two running at once
+-- overwrote and deleted each other's attachments.
+func orchEmlResolveOneBlock(owner: string, block: Block, counter: int, projectRoot: string)
   -> { block: Block, count: int } ! {IO, FS, Process} {
   match block {
     SectionBlock(s) => {
       if s.kind == "attachment" && orchEmlHasData(s.blocks)
          && orchEmlCanParseExt(orchEmlGetExt(s.blocks)) then {
-        let b64 = orchEmlGetData(s.blocks);
         let ext = orchEmlGetExt(s.blocks);
-        let meta = orchEmlGetMeta(s.blocks);
-        let tmpPath = "/tmp/ailang_email_attach_${show(counter)}.${ext}";
-        match fromBase64(b64) {
-          Some(bytes) => {
-            writeFileBytes(tmpPath, bytes);
-            let parsedBlocks = orchEmlParseAttachment(tmpPath, ext, projectRoot);
-            removeFile(tmpPath);
-            let metaBlock = mkText(meta, "attachment-meta", 0);
-            { block: mkSection("attachment", metaBlock :: parsedBlocks), count: 1 }
-          },
-          None => {
+        let metaBlock = mkText(orchEmlGetMeta(s.blocks), "attachment-meta", 0);
+        match embeddedDecode(orchEmlGetData(s.blocks)) {
+          EmbeddedBytes(bytes) =>
+            match embeddedWithTempFile(owner, "attachment.${ext}", counter, bytes,
+                                       \path. orchEmlParseAttachment(path, ext, projectRoot)) {
+              Ok(parsedBlocks) => { block: mkSection("attachment", metaBlock :: parsedBlocks), count: 1 },
+              Err(msg) => {
+                println("  Warning: attachment could not be extracted: ${msg}");
+                { block: mkSection("attachment", [metaBlock, embeddedNote("Attachment", "could not be extracted: ${msg}")]), count: 0 }
+              }
+            },
+          EmbeddedTooLarge(n) =>
+            { block: mkSection("attachment", [metaBlock, embeddedNote("Attachment", embeddedReadProblem(EmbeddedTooLarge(n)))]), count: 0 },
+          _ => {
             println("  Warning: Failed to decode base64 for attachment");
             { block: block, count: 0 }
           }
         }
       }
       else {
-        let inner = orchEmlResolveAttachments(s.blocks, counter, projectRoot);
+        let inner = orchEmlResolveAttachments(owner, s.blocks, counter, projectRoot);
         { block: mkNamedSection(s.kind, s.name, inner.blocks), count: inner.count }
       }
     },
@@ -1696,7 +1710,7 @@ pure func orchEmlGetMeta(blocks: [Block]) -> string =
 func orchEmailDeep(outcome: ParseOutcome, opts: ParseOptions)
   -> ParseOutcome ! {IO, FS, Process} = {
   println("Resolving attachments...");
-  let resolved = orchEmlResolveAttachments(outcome.document.blocks, 0, opts.projectRoot);
+  let resolved = orchEmlResolveAttachments(outcome.document.filename, outcome.document.blocks, 0, opts.projectRoot);
   println("Resolved ${show(resolved.count)} attachment(s).");
   {
     document: {format: outcome.document.format, filename: outcome.document.filename,
