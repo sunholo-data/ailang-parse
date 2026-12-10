@@ -47,6 +47,9 @@
   var MAX_XML_SIZE = 5 * 1024 * 1024;
   var MAX_SLIDES = 50;
   var MAX_SHEETS = 50;
+  // Embedded .xlsx/.docx packages inside a PPTX (pptx_package caps on the CLI)
+  var MAX_EMBEDDED_BYTES = 32 * 1024 * 1024;
+  var MAX_EMBEDDED_PER_SLIDE = 16;
 
   var DOCPARSE_MODULE = 'docparse/services/docparse_browser';
 
@@ -93,6 +96,8 @@
               'pptxCommentTargetsFor', 'parsePptxComments',
               'pptxChartTargetsFor', 'parsePptxChart',
               'pptxDiagramTargetsFor', 'parsePptxDiagram',
+              'pptxPartRelsPathFor', 'pptxEmbeddedTargetsFor',
+              'pptxEmbeddedKindOf', 'pptxEmbeddedNameOf',
               'parsePptxMetadataXml'] },
     { name: 'docparse/services/xlsx_refs', path: 'docparse/services/xlsx_refs.ail', formats: ['xlsx'] },
     { name: 'docparse/services/xlsx_dates', path: 'docparse/services/xlsx_dates.ail', formats: ['xlsx'] },
@@ -1104,7 +1109,7 @@
       await hydrateSlideImages(zip, slideSections, seenMedia);
 
       // SmartArt diagrams and Charts belong inside the slide section, matching CLI.
-      var extraBlocks = await parsePptxSlideExtras(zip, relsXml);
+      var extraBlocks = await parsePptxSlideExtras(zip, relsXml, slideEntries[i]);
       if (extraBlocks.length > 0 && slideSections[0] && Array.isArray(slideSections[0].blocks)) {
         slideSections[0].blocks = slideSections[0].blocks.concat(extraBlocks);
       }
@@ -1138,9 +1143,10 @@
   }
 
   // Extract SmartArt diagrams and DrawingML charts referenced by a slide's rels.
-  async function parsePptxSlideExtras(zip, relsXml) {
+  async function parsePptxSlideExtras(zip, relsXml, slidePart) {
     if (!relsXml) return [];
     var out = [];
+    var embedTargets = [];
 
     var dgmRes = engine.call('pptxDiagramTargetsFor', relsXml);
     if (dgmRes.success && dgmRes.result) {
@@ -1165,10 +1171,73 @@
         if (cXml.length > MAX_XML_SIZE) continue;
         var cr = engine.call('parsePptxChart', cXml);
         if (cr.success) out = out.concat(safeJsonParse(cr.result, []));
+        // The workbook behind the chart (ppt/charts/_rels/chartN.xml.rels)
+        embedTargets = embedTargets.concat(await pptxEmbeddedTargets(zip, chartParts[c]));
       }
     }
 
+    // OLE workbooks/documents linked from the slide itself; each package
+    // once per slide, after the slide's charts — the order pptx_package uses.
+    if (slidePart) {
+      var slideEmbedRes = engine.call('pptxEmbeddedTargetsFor', relsXml, slidePart);
+      if (slideEmbedRes.success && slideEmbedRes.result) {
+        embedTargets = embedTargets.concat(String(slideEmbedRes.result).split('\n').filter(function (p) { return p.length > 0; }));
+      }
+    }
+    var seenEmbed = {};
+    var uniqueEmbeds = embedTargets.filter(function (t) { if (seenEmbed[t]) return false; seenEmbed[t] = true; return true; });
+    for (var e = 0; e < Math.min(uniqueEmbeds.length, MAX_EMBEDDED_PER_SLIDE); e++) {
+      var section = await parsePptxEmbeddedPackage(zip, uniqueEmbeds[e]);
+      if (section) out.push(section);
+    }
+    if (uniqueEmbeds.length > MAX_EMBEDDED_PER_SLIDE) {
+      out.push({ type: 'text', style: 'placeholder', level: 0,
+        text: '[Embedded packages: ' + (uniqueEmbeds.length - MAX_EMBEDDED_PER_SLIDE) + ' more on this slide not parsed — per-slide limit is ' + MAX_EMBEDDED_PER_SLIDE + ']' });
+    }
+
     return out;
+  }
+
+  // Embedded .xlsx/.docx packages named by one part's rels (a chart's here),
+  // resolved in AILANG (pptxPartRelsPathFor / pptxEmbeddedTargetsFor).
+  async function pptxEmbeddedTargets(zip, partPath) {
+    var relsPathRes = engine.call('pptxPartRelsPathFor', partPath);
+    if (!relsPathRes.success || !relsPathRes.result) return [];
+    var relsEntry = zip.file(String(relsPathRes.result));
+    if (!relsEntry) return [];
+    var relsXml = await relsEntry.async('string');
+    var res = engine.call('pptxEmbeddedTargetsFor', relsXml, partPath);
+    if (!res.success || !res.result) return [];
+    return String(res.result).split('\n').filter(function (p) { return p.length > 0; });
+  }
+
+  // One embedded package -> {type:'section', kind:'embedded', name} holding the
+  // blocks the browser's own XLSX/DOCX path produces for it (the CLI shape,
+  // pptx_package). null when the rels name an entry the archive lacks.
+  async function parsePptxEmbeddedPackage(zip, path) {
+    var entry = zip.file(path);
+    if (!entry) return null;
+    var kindRes = engine.call('pptxEmbeddedKindOf', path);
+    var kind = kindRes.success ? String(kindRes.result) : '';
+    var nameRes = engine.call('pptxEmbeddedNameOf', path);
+    var section = { type: 'section', kind: 'embedded', name: nameRes.success ? String(nameRes.result) : path, blocks: [] };
+    var note = function (what) { return [{ type: 'text', style: 'placeholder', level: 0, text: '[Embedded package ' + what + ']' }]; };
+    try {
+      var bytes = await entry.async('uint8array');
+      if (bytes.length > MAX_EMBEDDED_BYTES) {
+        section.blocks = note('skipped: ' + bytes.length + ' bytes exceeds the ' + MAX_EMBEDDED_BYTES + '-byte limit for an embedded package');
+        return section;
+      }
+      var inner = await JSZip.loadAsync(bytes);
+      pipelineLog('xml', 'Embedded ' + kind + ': ' + section.name);
+      await ensureFormat(kind);
+      section.blocks = kind === 'xlsx' ? await parseXlsxZip(inner) : await parseDocxZip(inner);
+    } catch (err) {
+      section.blocks = note('could not be extracted: ' + (err && err.message ? err.message : String(err)));
+      return section;
+    }
+    if (!section.blocks || section.blocks.length === 0) section.blocks = note('contains no extractable content');
+    return section;
   }
 
   // The notes part belongs to a slide through the slide's OWN rels — notesSlideN
@@ -1796,6 +1865,50 @@
     }).join('');
   }
 
+  // One block of a slide preview. An embedded package (the workbook behind a
+  // chart, an OLE workbook/document) is a nested section: label it and render
+  // its own blocks, its sheets' headings and tables included.
+  function renderPptxPreviewBlock(b) {
+    var out = '';
+    if (b.type === 'section' && b.kind === 'embedded') {
+      out += '<div class="pptx-embedded" style="margin:8px 0;padding:6px 10px;border:1px solid var(--border);border-radius:4px;">';
+      out += '<div style="font-size:11px;opacity:0.75;margin-bottom:4px;">Embedded: ' + escHtml(b.name || 'package') + '</div>';
+      (b.blocks || []).forEach(function (eb) {
+        var parts = (eb.type === 'section' && eb.blocks) ? eb.blocks : [eb];
+        parts.forEach(function (pb) { out += renderPptxPreviewBlock(pb); });
+      });
+      out += '</div>';
+      return out;
+    }
+    if (b.type === 'heading') {
+      var level = Math.min(b.level || 2, 4);
+      out += '<h' + level + '>' + renderRunsHtml(b.runs, b.text || '') + '</h' + level + '>';
+    } else if (b.type === 'text' && (b.text || '').trim()) {
+      out += '<p>' + renderRunsHtml(b.runs, b.text) + '</p>';
+    } else if (b.type === 'list') {
+      var tag = b.ordered ? 'ol' : 'ul';
+      out += '<' + tag + '>';
+      (b.items || []).forEach(function (it) { out += '<li>' + escHtml(it) + '</li>'; });
+      out += '</' + tag + '>';
+    } else if (b.type === 'table') {
+      out += buildPreviewTableHtml(b);
+    } else if (b.type === 'image') {
+      var renderable = b.data && /^image\/(png|jpeg|jpg|gif|webp|svg\+xml|bmp)$/i.test(b.mime || '');
+      if (renderable) {
+        out += '<figure style="margin:8px 0;"><img src="data:' + escHtml(b.mime) + ';base64,' + b.data + '" alt="' + escHtml(b.description || b.title || 'Slide image') + '" style="max-width:100%;max-height:240px;border-radius:4px;border:1px solid var(--border);display:block;">';
+        if (b.description || b.title) {
+          out += '<figcaption style="font-size:11px;opacity:0.75;margin-top:4px;">' + escHtml(b.description || b.title) + '</figcaption>';
+        }
+        out += '</figure>';
+      } else {
+        out += '<div style="margin:6px 0;padding:6px 10px;border:1px dashed var(--border);border-radius:4px;font-size:11px;opacity:0.8;">' +
+          escHtml(b.description || ('[Embedded image' + (b.title ? ': ' + b.title : '') + (b.mime ? ' (' + b.mime + ')' : '') + ']')) +
+        '</div>';
+      }
+    }
+    return out;
+  }
+
   async function renderPptxPreview(buffer, container) {
     if (!engine) {
       container.innerHTML = '<div class="office-preview-fallback">Loading WASM for preview...</div>';
@@ -1821,7 +1934,7 @@
           var r = engine.call('parsePptxSlideWithRels', xml, relsXml);
           var sBlocks = r.success ? safeJsonParse(r.result, []) : [];
           await hydrateSlideImages(zip, sBlocks, null);
-          var extras = await parsePptxSlideExtras(zip, relsXml);
+          var extras = await parsePptxSlideExtras(zip, relsXml, slideEntries[i]);
           if (extras.length > 0 && sBlocks[0] && Array.isArray(sBlocks[0].blocks)) {
             sBlocks[0].blocks = sBlocks[0].blocks.concat(extras);
           }
@@ -1840,34 +1953,7 @@
         html += '<div class="pptx-slide-content">';
         blocks.forEach(function (block) {
           var innerBlocks = (block.type === 'section' && block.blocks) ? block.blocks : [block];
-          innerBlocks.forEach(function (b) {
-            if (b.type === 'heading') {
-              var level = Math.min(b.level || 2, 4);
-              html += '<h' + level + '>' + renderRunsHtml(b.runs, b.text || '') + '</h' + level + '>';
-            } else if (b.type === 'text' && (b.text || '').trim()) {
-              html += '<p>' + renderRunsHtml(b.runs, b.text) + '</p>';
-            } else if (b.type === 'list') {
-              var tag = b.ordered ? 'ol' : 'ul';
-              html += '<' + tag + '>';
-              (b.items || []).forEach(function (it) { html += '<li>' + escHtml(it) + '</li>'; });
-              html += '</' + tag + '>';
-            } else if (b.type === 'table') {
-              html += buildPreviewTableHtml(b);
-            } else if (b.type === 'image') {
-              var renderable = b.data && /^image\/(png|jpeg|jpg|gif|webp|svg\+xml|bmp)$/i.test(b.mime || '');
-              if (renderable) {
-                html += '<figure style="margin:8px 0;"><img src="data:' + escHtml(b.mime) + ';base64,' + b.data + '" alt="' + escHtml(b.description || b.title || 'Slide image') + '" style="max-width:100%;max-height:240px;border-radius:4px;border:1px solid var(--border);display:block;">';
-                if (b.description || b.title) {
-                  html += '<figcaption style="font-size:11px;opacity:0.75;margin-top:4px;">' + escHtml(b.description || b.title) + '</figcaption>';
-                }
-                html += '</figure>';
-              } else {
-                html += '<div style="margin:6px 0;padding:6px 10px;border:1px dashed var(--border);border-radius:4px;font-size:11px;opacity:0.8;">' +
-                  escHtml(b.description || ('[Embedded image' + (b.title ? ': ' + b.title : '') + (b.mime ? ' (' + b.mime + ')' : '') + ']')) +
-                '</div>';
-              }
-            }
-          });
+          innerBlocks.forEach(function (b) { html += renderPptxPreviewBlock(b); });
         });
         if (slideObj.notes && slideObj.notes.length > 0) {
           var noteTexts = [];

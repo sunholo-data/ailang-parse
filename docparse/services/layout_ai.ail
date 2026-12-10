@@ -1,7 +1,7 @@
 module docparse/services/layout_ai
 
 import std/ai (call, callJson, callJsonSimple, callResult, AIError)
-import std/string (length, join, substring, startsWith, find, contains, split, toLower)
+import std/string (length, join, substring, startsWith, endsWith, find, contains, split, toLower)
 import std/json (decode, encode, jo, kv, js, getString, getArray, getInt, asString, asArray, asNumber)
 import std/math (floatToInt)
 import std/option (Some, None, flatMap as optFlatMap, getOrElse)
@@ -96,8 +96,27 @@ func layoutDescribeBytes(base64: string, mime: string, label: string) -> {desc: 
   ]));
   match callResult(request) {
     Ok(text) => { desc: text, warnings: [], calls: 1 },
-    Err(e) => { desc: "", warnings: ["describe: AI could not describe ${label} — ${e.message}"], calls: 0 }
+    Err(e) => { desc: "", warnings: ["describe: AI could not describe ${label} — ${e.message}${layoutTransportHint(e.message)}"], calls: 0 }
   }
+}
+
+-- "<provider> error: request failed" is ailang's message for a request that
+-- got NO HTTP response: the credentials were fine (a token failure says
+-- "failed to get access token"), and a bad model or permission would carry a
+-- status. What is left is the network path to the endpoint — offline, VPN,
+-- proxy, firewall, DNS, timeout. ailang drops the underlying cause from the
+-- message (sunholo-data/ailang#2705), so name the class of fault here rather
+-- than let it read as a model or auth problem.
+pure func layoutTransportHint(message: string) -> string
+  tests [
+    ("gemini error: request failed", " (no response from the AI endpoint: check network, VPN or proxy access to it; credentials and model were not rejected)"),
+    ("gemini error (404): model not found", ""),
+    ("gemini error: failed to get access token (run 'gcloud auth application-default login')", "")
+  ]
+{
+  if endsWith(message, "error: request failed")
+  then " (no response from the AI endpoint: check network, VPN or proxy access to it; credentials and model were not rejected)"
+  else ""
 }
 
 -- Keep an existing description (e.g. HTML alt text) if the AI returned nothing.

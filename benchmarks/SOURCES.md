@@ -75,3 +75,24 @@ Files: `gutenberg_alice.epub`, `gutenberg_moby_dick.epub`
 
 License: Public Domain
 Source: https://www.gutenberg.org
+
+## Procurement-tender challenge deck
+
+Files: `challenge/challenge_pptx_procurement_tender.pptx`
+
+A fictional procurement-tender evaluation deck (Project Alder / Northbridge
+Advisory; bidders Atlas, Boreal, Cedar), supplied as partner evaluation test
+data. Every name, figure and reference in it is invented — the deck itself
+states it "is for a controlled ingestion test" — and it carries no client or
+confidential data. Byte-identical to the deck as received (72,615 bytes,
+SHA-256 `9867c597…add20b0`).
+
+It packs eight PPTX extraction layers into seven slides: slide text and
+workflow shapes, a merged evaluation table, a native bar chart, the chart's
+embedded `.xlsx` workbook (cells the chart never shows), seven speaker
+notes, two timestamped reviewer comments, a hidden appendix slide, and an
+embedded PNG. `benchmarks/check_pptx_integrity.py` asserts all eight; the
+office suite scores it against its golden. Not part of the frozen
+OfficeDocBench v2.1 corpus.
+
+License: CC0 / Apache-2.0 (internal evaluation fixture)
