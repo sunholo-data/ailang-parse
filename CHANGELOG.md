@@ -9,6 +9,79 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## Unreleased
+
+### Fixed
+- **Concurrent parses no longer share temp files.** The e-mail `--deep` path extracted
+  attachments to `/tmp/ailang_email_attach_<n>.<ext>`, ZIP `--deep` to
+  `/tmp/docparse-zip-<n>.<ext>` and DWG conversion to `/tmp/docparse-dwg-conv.dxf`: names every
+  parse on the host shared. Running six e-mails at once on v0.69.0, three parses crashed
+  (`removeFile: … no such file or directory`, another parse had deleted it) and one came back
+  without its attachment. The hosted API serves concurrent requests, so this was a live failure
+  mode. Temp names now include a hash of the container's own path.
+
+### Added
+- **DOCX charts, embedded objects and imported documents, in place** (deterministic, $0 AI).
+  Before this, a Word chart, an OLE object and a `w:altChunk` import were dropped without a
+  trace. `docx_parser` now leaves an `embedded` anchor where each sits, and the new
+  `docx_embedded.ail` fills it:
+  - **Chart:** its cached series and categories, the same blocks a PPTX chart gives (DrawingML
+    charts share one schema), followed by the workbook behind it as
+    `SectionBlock{kind:"embedded"}`.
+  - **OLE `.xlsx`/`.docx`/`.pptx` packages and altChunk imports:** `.docx`/`.xlsx`/`.pptx`/
+    `.htm`/`.rtf`, each parsed by its own parser. A `.docx` found inside one is resolved in
+    turn, to depth 2, so a workbook inside a memo inside a report reaches the output.
+  - **`.bin` OLE payloads and other parts docparse does not read** keep a visible
+    `[Embedded object]` line, named for the part.
+  - Capped at 64 parts per document. A `.docx` embedded in a PPTX goes through the same
+    resolver.
+  - In the browser Workbench, an anchor shows its placeholder (`[Chart]`, `[Embedded object]`)
+    where the CLI shows the content: the Workbench does not yet read the parts behind it.
+
+- **XLSX charts and embedded objects, in their sheet** (deterministic, $0 AI). A worksheet's
+  charts (sheet → drawing → chart) and OLE `.xlsx`/`.docx`/`.pptx` packages used to be dropped.
+  Each now goes at the end of its own sheet's section:
+  - **Chart:** a `chart-title` line (`Chart` when it has no title) and
+    `Series: <names> (<n> points each)`. The values are not repeated, since they are copies of
+    cells already in the sheet, and a chart over 10,000 rows would double the output.
+  - **OLE packages:** parsed by the same resolver as DOCX.
+
+  Capped at 16 per sheet.
+- **DOCX/XLSX chart labels:** an untitled chart is labelled `Chart`, so its data is not read as
+  one of the document's own tables. A chart with no cached data reads `[Chart: no cached data]`,
+  not "…in PPTX".
+
+### Changed
+- **One embedded-document module** (`docparse/services/embedded_doc.ail`) owns the temp file,
+  the 32 MiB decoded-size cap (checked before decoding) and the cleanup for e-mail attachments,
+  ZIP `--deep` entries and PPTX embedded packages. Each caller passes its parser as a callback,
+  so no import cycles form and each caller keeps its own effects. An attachment or archive entry
+  over the cap is now named in its section, not decoded regardless (e-mail) or silently
+  dropped (ZIP). This is phase 1 of `design_docs/planned/v0_70_0/v0_70_0_embedded_documents.md`.
+
+### Verification
+- New CI gate `benchmarks/check_embedded_docs.py`:
+  - e-mail → attached deck → workbook behind its chart, three levels deep;
+  - ZIP `--deep` entries;
+  - sentinel files planted at the old shared temp names must survive the parse byte-for-byte;
+  - six e-mails parsed concurrently each return only their own attachment;
+  - a DOCX whose chart, workbook, OLE memo (with its own nested workbook), HTML altChunk and
+    `.bin` object must each appear between the paragraphs around it;
+  - no temp files left behind.
+
+  - XLSX: a chart and an OLE memo appear in their own sheet only; `xlsxwriter_chart.xlsx` gets
+    its series summary.
+
+  28 checks in all; v0.69.0 fails 16 of them.
+- Golden `xlsxwriter_chart.xlsx.json` gains exactly the two chart blocks; nothing else in it
+  changed.
+- **OfficeDocBench composite 98.09% → 98.04%** (shown as 98.0%, was 98.1%). The cause is one file,
+  `xlsxwriter_chart.xlsx`: its frozen v2.1 ground truth lists only the cells, so the chart's
+  title and series line count as extra words in the text-overlap score. The corpus is frozen,
+  and the output is not tuned to it.
+- `docx_parser` browser type-check cost: 84,710 → 86,811 steps (cap 100,000). The anchors' test
+  seam lives in `docx_embedded` to keep it there.
+
 ## [v0.69.0](https://github.com/sunholo-data/ailang-parse/compare/v0.68.1...v0.69.0) — 2026-12-10
 
 **Requires AILANG >= 0.61.0** (unchanged). PPTX embedded workbooks/documents, `--describe` images described in place, and a procurement-tender regression fixture. New exported module: `docparse/services/pptx_package` (CLI-only, so the browser's PPTX bundle does not load the XLSX/DOCX parsers; the Workbench loads them only when a deck actually embeds a package).

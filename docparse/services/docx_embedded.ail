@@ -1,0 +1,201 @@
+module docparse/services/docx_embedded
+
+import std/string (endsWith, contains, toLower, join)
+import std/list (map, mapE, concat, flatMap, length as listLength)
+import std/result (Ok, Err)
+import docparse/types/document (Block, SectionBlock, TextBlock, mkText, mkNamedSection)
+import docparse/services/zip_extract (readZipEntry)
+import docparse/services/embedded_doc (embeddedReadEntry, embeddedWithTempFile, embeddedReadProblem, embeddedExt, embeddedNote, EmbeddedRead, EmbeddedMissing, EmbeddedBytes)
+import docparse/services/pptx_extras (parsePptxChartXml, pptxPartRelsPath, pptxResolvePartTarget, pptxEmbeddedPackageTargets, pptxEmbeddedName)
+import docparse/services/docx_parser (parseDocxWithComments, docxParseRels, processBodyChildren)
+import std/xml (parseLenient, getChildren)
+import std/map (empty as emptyMap)
+import docparse/services/xlsx_parser (parseXlsxWithWarnings)
+import docparse/services/pptx_parser (parsePptx)
+import docparse/services/html_parser (parseHtmlDoc)
+import docparse/services/rtf_parser (parseRtf)
+
+-- DOCX embedded objects, filled in where they sit.
+--
+-- docx_parser (pure, shared with the browser) leaves an `embedded` section
+-- at each chart, OLE object and altChunk, named for its rels target and
+-- holding one placeholder line. This module reads the parts those anchors
+-- point at and replaces each anchor:
+--
+--   chart      -> the chart's cached data (parsePptxChartXml: DrawingML
+--                 charts are one schema in PPTX, DOCX and XLSX), followed by
+--                 the workbook behind it as an `embedded` section
+--   .xlsx/.docx/.pptx package (OLE object or altChunk)
+--              -> parsed with that format's parser, as an `embedded` section;
+--                 a nested .docx is itself resolved, up to the depth cap
+--   .htm/.html/.rtf altChunk
+--              -> parsed from its text, no temp file
+--   anything else (.bin OLE payloads, .mht ...)
+--              -> the placeholder stays, now named for the part
+--
+-- Temp files, the byte cap and cleanup are embedded_doc's. Deterministic, no AI.
+
+-- Nesting depth: the outer document is 0; a .docx reached at depth 2 is
+-- parsed without resolving ITS objects (their placeholders remain, so
+-- nothing is silent).
+export pure func docxEmbeddedMaxDepth() -> int = 2
+
+-- Parts parsed per document; the rest keep their placeholder plus a note.
+export pure func docxEmbeddedPerDocCap() -> int = 64
+
+-- parseDocxWithComments, with every embedded object resolved in place.
+export func parseDocxWithEmbedded(filepath: string) -> [Block] ! {FS} =
+  docxEmbParse(filepath, 0)
+
+func docxEmbParse(filepath: string, depth: int) -> [Block] ! {FS} =
+  docxEmbFillList(filepath, depth, parseDocxWithComments(filepath), 0).blocks
+
+func docxEmbFillList(fp: string, depth: int, blocks: [Block], used: int)
+  -> { blocks: [Block], used: int } ! {FS} =
+  match blocks {
+    [] => { blocks: [], used: used },
+    b :: rest => {
+      let one = docxEmbFillBlock(fp, depth, b, used);
+      let more = docxEmbFillList(fp, depth, rest, one.used);
+      { blocks: concat(one.blocks, more.blocks), used: more.used }
+    }
+  }
+
+func docxEmbFillBlock(fp: string, depth: int, b: Block, used: int)
+  -> { blocks: [Block], used: int } ! {FS} =
+  match b {
+    SectionBlock(s) =>
+      if s.kind == "embedded" then docxEmbFillAnchor(fp, depth, s.name, s.blocks, used)
+      else {
+        let inner = docxEmbFillList(fp, depth, s.blocks, used);
+        { blocks: [mkNamedSection(s.kind, s.name, inner.blocks)], used: inner.used }
+      },
+    _ => { blocks: [b], used: used }
+  }
+
+-- One anchor. `target` is relative to word/ (as document.xml.rels has it),
+-- "" when the rel was missing; `placeholder` is the parser's line.
+func docxEmbFillAnchor(fp: string, depth: int, target: string, placeholder: [Block], used: int)
+  -> { blocks: [Block], used: int } ! {FS} =
+  if target == "" then { blocks: [mkNamedSection("embedded", "", placeholder)], used: used }
+  else {
+    let part = pptxResolvePartTarget("word/document.xml", target);
+    let name = pptxEmbeddedName(part);
+    if used >= docxEmbeddedPerDocCap()
+    then { blocks: [mkNamedSection("embedded", name, concat(placeholder,
+             [mkText("[Not parsed: this document's limit of ${show(docxEmbeddedPerDocCap())} embedded parts was reached]", "placeholder", 0)]))],
+           used: used }
+    else if docxEmbIsChart(part) then docxEmbChart(fp, depth, part, used)
+    else { blocks: [docxEmbPart(fp, depth, part, name, placeholder)], used: used + 1 }
+  }
+
+pure func docxEmbIsChart(part: string) -> bool =
+  contains(part, "/charts/") && endsWith(toLower(part), ".xml")
+
+-- A chart: its cached series/categories inline (the same blocks a PPTX chart
+-- gives), then the workbook(s) its rels link, as `embedded` sections.
+func docxEmbChart(fp: string, depth: int, part: string, used: int)
+  -> { blocks: [Block], used: int } ! {FS} {
+  let xml = readZipEntry(fp, part);
+  let chart = if xml == "" then [mkText("[Chart: part ${part} is missing]", "placeholder", 0)]
+              else ooxmlChartBlocks(xml);
+  let books = pptxEmbeddedPackageTargets(readZipEntry(fp, pptxPartRelsPath(part)), part);
+  { blocks: concat(chart, mapE(\t. docxEmbPart(fp, depth, t, pptxEmbeddedName(t), []), books)),
+    used: used + 1 + listLength(books) }
+}
+
+-- One package/object part -> an `embedded` section named for it.
+func docxEmbPart(fp: string, depth: int, part: string, name: string, placeholder: [Block]) -> Block ! {FS} {
+  let ext = embeddedExt(part);
+  if ext == ".htm" || ext == ".html" then
+    mkNamedSection("embedded", name, docxEmbNonEmpty(parseHtmlDoc(readZipEntry(fp, part)).blocks))
+  else if ext == ".rtf" then
+    mkNamedSection("embedded", name, docxEmbNonEmpty(parseRtf(readZipEntry(fp, part))))
+  else if docxEmbIsPackage(ext) then match embeddedReadEntry(fp, part) {
+    EmbeddedBytes(bytes) =>
+      match embeddedWithTempFile(fp, part, depth, bytes, \path. docxEmbParseFile(path, ext, depth)) {
+        Ok(blocks) => mkNamedSection("embedded", name, docxEmbNonEmpty(blocks)),
+        Err(msg) => mkNamedSection("embedded", name, [embeddedNote("Embedded document", "could not be extracted: ${msg}")])
+      },
+    problem => mkNamedSection("embedded", name, [embeddedNote("Embedded document", embeddedReadProblem(problem))])
+  }
+  -- Not a document docparse reads (an OLE .bin payload, .mht ...): keep the
+  -- parser's placeholder, now named for the part.
+  else mkNamedSection("embedded", name, placeholder)
+}
+
+pure func docxEmbIsPackage(ext: string) -> bool =
+  ext == ".xlsx" || ext == ".xlsm" || ext == ".docx" || ext == ".docm" || ext == ".pptx"
+
+func docxEmbParseFile(path: string, ext: string, depth: int) -> [Block] ! {FS} =
+  if ext == ".xlsx" || ext == ".xlsm" then {
+    let parsed = parseXlsxWithWarnings(path);
+    concat(parsed.blocks, map(\w. mkText(w, "warning", 0), parsed.warnings))
+  }
+  else if ext == ".pptx" then parsePptx(path)
+  else if depth + 1 >= docxEmbeddedMaxDepth() then parseDocxWithComments(path)
+  else docxEmbParse(path, depth + 1)
+
+pure func docxEmbNonEmpty(blocks: [Block]) -> [Block] =
+  match blocks {
+    [] => [embeddedNote("Embedded document", "contains no extractable content")],
+    _ => blocks
+  }
+
+-- Test seam for docx_parser's anchors (kept here, out of the browser-loaded
+-- parser, for its type-check budget): body XML + rels XML -> "target|label"
+-- per anchor, in order.
+export pure func docxEmbeddedAnchorsView(bodyXml: string, relsXml: string) -> string
+  tests [
+    (("<w:body xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:o=\"urn:schemas-microsoft-com:office:office\"><w:p><w:r><w:drawing><a:graphic><a:graphicData><c:chart r:id=\"rId5\"/></a:graphicData></a:graphic></w:drawing></w:r></w:p><w:p><w:r><w:object><o:OLEObject r:id=\"rId6\"/></w:object></w:r></w:p><w:altChunk r:id=\"rId7\"/></w:body>",
+     "<Relationships><Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"charts/chart1.xml\"/><Relationship Id=\"rId6\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/package\" Target=\"embeddings/Book.xlsx\"/><Relationship Id=\"rId7\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk\" Target=\"afchunk.docx\"/><Relationship Id=\"rId8\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/i.png\"/></Relationships>"),
+     "charts/chart1.xml|[Chart];embeddings/Book.xlsx|[Embedded object];afchunk.docx|[Imported document]"),
+    (("<w:body xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:o=\"urn:schemas-microsoft-com:office:office\"><w:p><w:r><w:t>no objects</w:t></w:r></w:p></w:body>", "<Relationships/>"), "")
+  ]
+{
+  let rels = match parseLenient(relsXml) { Ok(r) => docxParseRels(r), Err(_) => emptyMap() };
+  match parseLenient(bodyXml) {
+    Err(_) => "",
+    Ok(root) => join(";", flatMap(\b. match b {
+      SectionBlock(sec) => if sec.kind == "embedded" then ["${sec.name}|${docxFirstText(sec.blocks)}"] else [],
+      _ => []
+    }, processBodyChildren(getChildren(root), rels, emptyMap(), emptyMap())))
+  }
+}
+
+pure func docxFirstText(blocks: [Block]) -> string =
+  match blocks { TextBlock(t) :: _ => t.text, _ => "" }
+
+
+-- One OOXML package/object part of `fp` (an .xlsx/.docx/.pptx OLE package,
+-- an .htm/.rtf import) as an `embedded` section, for containers other than
+-- DOCX (xlsx_embedded). Parts docparse does not read keep "[Embedded object]".
+export func ooxmlEmbeddedPartSection(fp: string, part: string) -> Block ! {FS} =
+  docxEmbPart(fp, 0, part, pptxEmbeddedName(part), [mkText("[Embedded object]", "placeholder", 0)])
+
+-- A DOCX/XLSX chart part's blocks: parsePptxChartXml (one DrawingML schema
+-- in all three formats), labelled "Chart" when it has no title of its own,
+-- so its data table is not mistaken for a table of the document's, and with
+-- its no-data placeholder not naming PPTX.
+export pure func ooxmlChartBlocks(xml: string) -> [Block] =
+  match parsePptxChartXml(xml) {
+    [] => [mkText("[Chart: unreadable]", "placeholder", 0)],
+    TextBlock(t) :: rest =>
+      if t.style == "chart-title" then TextBlock(t) :: rest
+      else if t.style == "placeholder" then [mkText("[Chart: no cached data]", "placeholder", 0)]
+      else mkText("Chart", "chart-title", 0) :: TextBlock(t) :: rest,
+    blocks => mkText("Chart", "chart-title", 0) :: blocks
+  }
+
+-- Test seam for ooxmlChartBlocks: "<first block's text>/<block count>".
+export pure func ooxmlChartBlocksView(xml: string) -> string
+  tests [
+    ("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Plan</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart><c:ser><c:cat><c:strRef><c:strCache><c:pt idx=\"0\"><c:v>Q1</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:pt idx=\"0\"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>", "Plan/2"),
+    ("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart><c:plotArea><c:barChart><c:ser><c:cat><c:strRef><c:strCache><c:pt idx=\"0\"><c:v>Q1</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:pt idx=\"0\"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>", "Chart/2"),
+    ("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart><c:plotArea><c:barChart/></c:plotArea></c:chart></c:chartSpace>", "[Chart: no cached data]/1")
+  ]
+{
+  let blocks = ooxmlChartBlocks(xml);
+  let first = match blocks { TextBlock(t) :: _ => t.text, _ => "?" };
+  "${first}/${show(listLength(blocks))}"
+}

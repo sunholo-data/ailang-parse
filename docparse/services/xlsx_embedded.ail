@@ -1,0 +1,118 @@
+module docparse/services/xlsx_embedded
+
+import std/xml (parseLenient, findAll, getAttr)
+import std/string (endsWith, join)
+import std/list (map, mapE, filter, flatMap, flatMapE, concat, dedup, take, drop, length as listLength)
+import std/option (getOrElse)
+import std/result (Ok, Err)
+import docparse/types/document (Block, SectionBlock, TableBlock, mkText, mkNamedSection)
+import docparse/services/zip_extract (readZipEntry, findSheetEntries)
+import docparse/services/pptx_extras (pptxPartRelsPath, pptxResolvePartTarget, pptxEmbeddedPackageTargets)
+import docparse/services/xlsx_parser (parseXlsxWithWarnings, xlsxWorkbookSheets)
+import docparse/services/docx_embedded (ooxmlEmbeddedPartSection, ooxmlChartBlocks)
+
+-- XLSX charts and embedded objects, appended to the sheet that holds them.
+--
+-- A worksheet's drawing (xl/worksheets/_rels/sheetN.xml.rels -> drawing ->
+-- xl/drawings/_rels/drawingN.xml.rels -> chart) carries the chart's cached
+-- title and series names, which the cell grid alone does not say; its
+-- values are copies of cells, so they are summarised, not repeated. OLE packages dropped on a sheet
+-- (.xlsx/.docx/.pptx, linked from the sheet's rels) are parsed like any
+-- embedded document. Both used to be dropped without a trace.
+--
+-- Deterministic, no AI. Kept out of xlsx_parser so the browser's XLSX bundle
+-- does not load the chart, DOCX and PPTX parsers.
+
+-- Charts plus packages read per sheet; the rest are named in one line.
+export pure func xlsxEmbeddedPerSheetCap() -> int = 16
+
+-- parseXlsxWithWarnings, with each sheet's charts and embedded objects
+-- appended to that sheet's section.
+export func parseXlsxWithEmbedded(filepath: string) -> { blocks: [Block], warnings: [string] } ! {FS} {
+  let parsed = parseXlsxWithWarnings(filepath);
+  let sheets = xlsxWorkbookSheets(filepath, findSheetEntries(filepath));
+  { blocks: mapE(\b. xlsxEmbAttach(filepath, sheets, b), parsed.blocks), warnings: parsed.warnings }
+}
+
+func xlsxEmbAttach(fp: string, sheets: [(string, string)], b: Block) -> Block ! {FS} =
+  match b {
+    SectionBlock(s) =>
+      if s.kind == "sheet" then match xlsxEmbPartFor(s.name, sheets) {
+        "" => b,
+        part => match xlsxEmbSheetExtras(fp, part) {
+          [] => b,
+          extra => mkNamedSection(s.kind, s.name, concat(s.blocks, extra))
+        }
+      }
+      else b,
+    _ => b
+  }
+
+pure func xlsxEmbPartFor(name: string, sheets: [(string, string)]) -> string =
+  match sheets {
+    [] => "",
+    (n, p) :: rest => if n == name then p else xlsxEmbPartFor(name, rest)
+  }
+
+func xlsxEmbSheetExtras(fp: string, sheetPart: string) -> [Block] ! {FS} {
+  let sheetRels = readZipEntry(fp, pptxPartRelsPath(sheetPart));
+  let drawings = xlsxEmbRelTargets(sheetRels, sheetPart, "/drawing");
+  let charts = dedup(flatMapE(\d. xlsxEmbRelTargets(readZipEntry(fp, pptxPartRelsPath(d)), d, "/chart"), drawings));
+  let packages = pptxEmbeddedPackageTargets(sheetRels, sheetPart);
+  let all = concat(map(\c. ("chart", c), charts), map(\p. ("package", p), packages));
+  let kept = take(xlsxEmbeddedPerSheetCap(), all);
+  let skipped = listLength(all) - listLength(kept);
+  let blocks = flatMapE(\k. xlsxEmbOne(fp, k), kept);
+  if skipped > 0
+  then concat(blocks, [mkText("[Charts and embedded objects: ${show(skipped)} more on this sheet not parsed — per-sheet limit is ${show(xlsxEmbeddedPerSheetCap())}]", "placeholder", 0)])
+  else blocks
+}
+
+func xlsxEmbOne(fp: string, k: (string, string)) -> [Block] ! {FS} =
+  match k {
+    ("chart", part) => {
+      let xml = readZipEntry(fp, part);
+      if xml == "" then [mkText("[Chart: part ${part} is missing]", "placeholder", 0)]
+      else map(xlsxEmbChartSummary, ooxmlChartBlocks(xml))
+    },
+    (_, part) => [ooxmlEmbeddedPartSection(fp, part)]
+  }
+
+-- A workbook chart's cached values are copies of cells already in the
+-- sheet's output (a chart over 10,000 rows would double it), so its data
+-- table becomes one line: the series it plots and how many points each has.
+-- The title, and the series names (often only in the chart), are what the
+-- cell grid does not say.
+pure func xlsxEmbChartSummary(b: Block) -> Block =
+  match b {
+    TableBlock(t) => {
+      let names = map(\c. c.text, drop(1, t.headers));
+      mkText("Series: ${join(", ", names)} (${show(listLength(t.rows))} points each)", "chart-series", 0)
+    },
+    _ => b
+  }
+
+-- Internal (non-External) targets of a rels part whose Type ends with
+-- `typeSuffix`, resolved against the part the rels belong to.
+pure func xlsxEmbRelTargets(relsXml: string, partPath: string, typeSuffix: string) -> [string] =
+  if relsXml == "" then []
+  else match parseLenient(relsXml) {
+    Err(_) => [],
+    Ok(root) => map(\r. pptxResolvePartTarget(partPath, getOrElse(getAttr(r, "Target"), "")),
+                  filter(\r. endsWith(getOrElse(getAttr(r, "Type"), ""), typeSuffix)
+                             && getOrElse(getAttr(r, "TargetMode"), "") != "External",
+                         findAll(root, "Relationship")))
+  }
+
+-- Test seam for xlsxEmbRelTargets.
+export pure func xlsxEmbRelTargetsView(relsXml: string, partPath: string, typeSuffix: string) -> [string]
+  tests [
+    (("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com\" TargetMode=\"External\"/></Relationships>", "xl/worksheets/sheet1.xml", "/drawing"),
+     ["xl/drawings/drawing1.xml"]),
+    (("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"https://example.com/c.xml\" TargetMode=\"External\"/></Relationships>", "xl/drawings/drawing1.xml", "/chart"),
+     []),
+    (("", "xl/worksheets/sheet1.xml", "/drawing"), [])
+  ]
+{
+  xlsxEmbRelTargets(relsXml, partPath, typeSuffix)
+}
