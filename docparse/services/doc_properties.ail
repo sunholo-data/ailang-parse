@@ -20,23 +20,13 @@ module docparse/services/doc_properties
 -- in with its path; the same functions can serve the CLI.
 
 import std/xml (parseLenient, XmlNode, Element, getTag, getText, getAttr, getChildren, nodeKind, KindElement)
-import std/json (Json, encode, ja, jo, kv, js)
-import std/list (map, flatMap, filter, concat, length as listLength)
-import std/string (join, length, startsWith)
+import std/json (encode, ja)
+import docparse/types/document (DocProperty)
+import docparse/services/output_formatter (docPropertyToJson)
+import std/list (map, flatMap, filter, reverse, length as listLength)
+import std/string (join, length, startsWith, split, replaceMany)
 import std/option (getOrElse)
 import std/result (Ok, Err)
-
--- One property. `name` is the qualified name the file uses (dc:creator,
--- TotalTime, meta:editing-duration) or, for a custom property, its declared
--- name. `valueType` is the declared type where the file declares one
--- (xsi:type, a vt:* variant, meta:value-type), else "".
-export type DocProperty = {
-  source: string,
-  path: string,
-  name: string,
-  value: string,
-  valueType: string
-}
 
 pure func docPropMake(source: string, path: string, name: string, value: string, valueType: string) -> DocProperty =
   {source: source, path: path, name: name, value: value, valueType: valueType}
@@ -143,11 +133,47 @@ export pure func extractDocProperties(source: string, xml: string) -> [DocProper
     Err(_) => []
   }
 
-export pure func docPropertyToJson(p: DocProperty) -> Json =
-  jo(concat(
-    [kv("source", js(p.source)), kv("path", js(p.path)), kv("name", js(p.name)), kv("value", js(p.value))],
-    if length(p.valueType) > 0 then [kv("type", js(p.valueType))] else []))
-
 -- Browser binding: one part's properties -> JSON array.
 export pure func parseDocPropertiesXml(source: string, xml: string) -> string =
   encode(ja(map(docPropertyToJson, extractDocProperties(source, xml))))
+
+-- ── The "Document metadata" Markdown section ──────────────────────────────
+-- The same section the Workbench writes (docs/js/docparse-blocks.js
+-- metadataMarkdown, without the pointer to the bundle's metadata.json): a
+-- table of the non-empty properties, then the empty ones named on one line.
+-- "" when there are no properties. Opt-in on the CLI (--doc-properties), so
+-- no existing Markdown output changes.
+
+-- An attribute-borne property reads as element/@attribute
+-- (meta:document-statistic/@meta:word-count); every other by its name.
+export pure func docPropLabel(p: DocProperty) -> string =
+  match reverse(split(p.path, "/")) {
+    last :: el :: _ => if startsWith(last, "@") then "${el}/${last}" else p.name,
+    _ => p.name
+  }
+
+pure func docPropMdCell(v: string) -> string =
+  replaceMany(v, [("|", "\\|"), ("\r\n", "<br>"), ("\n", "<br>"), ("\r", "<br>")])
+
+pure func docPropMdRow(p: DocProperty) -> string =
+  "| ${docPropMdCell(docPropLabel(p))} | ${docPropMdCell(p.value)} | ${docPropMdCell(p.source)} |"
+
+export pure func docPropertiesMarkdown(props: [DocProperty]) -> string {
+  let shown = filter(\p. length(p.value) > 0, props);
+  let empty = filter(\p. length(p.value) == 0, props);
+  let table = if listLength(shown) == 0 then []
+    else ["| Property | Value | Source |", "| --- | --- | --- |"] ++ map(docPropMdRow, shown);
+  let emptyLine = if listLength(empty) == 0 then []
+    else ["Empty in the file: ${join(", ", map(\p. docPropMdCell(docPropLabel(p)), empty))}."];
+  let gap = if listLength(table) > 0 && listLength(emptyLine) > 0 then [""] else [];
+  if listLength(props) == 0 then ""
+  else join("\n", ["## Document metadata", "", "Properties as recorded in the file, with their original names and values.", ""] ++ table ++ gap ++ emptyLine)
+}
+
+-- Document Markdown followed by its metadata section, when there is one.
+export pure func withDocPropertiesMarkdown(markdown: string, props: [DocProperty]) -> string {
+  let section = docPropertiesMarkdown(props);
+  if length(section) == 0 then markdown
+  else if length(markdown) == 0 then section
+  else "${markdown}\n\n${section}"
+}

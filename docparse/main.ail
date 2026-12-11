@@ -10,6 +10,7 @@ import std/result (Result, Ok, Err)
 import docparse/types/document (Block, TextBlock, TableCell, SectionBlock, ParsedDocument, ExtractionResult, DocMetadata, emptyMetadata, simpleCell, mergedCell, spanCell, cellText, countBlocks, filterHeadings, filterTables, filterImages, filterSections)
 import docparse/services/orchestrator (parseDocument, ParseOptions)
 import docparse/services/blocks_loader (loadBlocksDocument, isBlocksDocument)
+import docparse/services/doc_properties (withDocPropertiesMarkdown)
 import docparse/services/format_router (detectFormat, getExtension, officeType, strategyDescription, needsAI, resolveFormat)
 import docparse/services/docx_parser (parseDocx, parseDocxMetadata, parseDocxImages, parseDocxHeaders, parseDocxFooters, parseDocxFootnotes, parseDocxEndnotes, parseDocxComments, parseDocxWithComments)
 import docparse/services/pptx_parser (parsePptx, parsePptxMetadata, parsePptxImages)
@@ -698,7 +699,7 @@ func generateDocument(outputPath: string, prompt: string, referenceDoc: string, 
   let doc = {
     format: ext,
     filename: outputPath,
-    metadata: {title: prompt, author: "AILANG Parse AI", created: "", modified: "", pageCount: 0},
+    metadata: {title: prompt, author: "AILANG Parse AI", created: "", modified: "", pageCount: 0, properties: []},
     blocks: blocks
   };
 
@@ -756,6 +757,16 @@ func generateDocument(outputPath: string, prompt: string, referenceDoc: string, 
   println("=== AILANG Parse Generation Complete ===")
 }
 
+-- --doc-properties (bin/docparse sets DOCPARSE_DOC_PROPERTIES=1, which also
+-- survives `ailang run --batch`): end the Markdown with a "Document metadata"
+-- section listing the document's own properties verbatim, as the Workbench
+-- does. Off by default, so no existing Markdown output changes; the JSON
+-- carries metadata.properties either way.
+func mainMarkdown(doc: ParsedDocument) -> string ! {Env} =
+  if getEnvOr("DOCPARSE_DOC_PROPERTIES", "") == "1"
+  then withDocPropertiesMarkdown(renderMarkdown(doc), doc.metadata.properties)
+  else renderMarkdown(doc)
+
 -- Write all output files: JSON, markdown, optional conversion, and optional AI summary
 -- Output filenames are derived from input: sample.docx -> sample.docx.json, sample.docx.md
 -- Output dir: outDir, resolved by main from --output-dir (flag), then
@@ -772,7 +783,7 @@ func writeOutputs(doc: ParsedDocument, result: ExtractionResult, outDir: string,
   -- dir (a --convert with none asked for). mkdirAll is defensive: bin/docparse
   -- already mkdirs, but direct ailang invocations setting DOCPARSE_OUTPUT_DIR
   -- to a non-existent path need it.
-  let markdown = renderMarkdown(doc);
+  let markdown = mainMarkdown(doc);
   if length(outDir) > 0 then {
     mkdirAll(outDir);
     let jsonPath = "${outDir}/${basename}.json";
@@ -829,7 +840,7 @@ func writeOutputs(doc: ParsedDocument, result: ExtractionResult, outDir: string,
       emitGenerated("ODS", generateOdsResult(cdoc, convertTarget))
     }
     else if convertExt == "md" then {
-      let md = renderMarkdown(cdoc);
+      let md = mainMarkdown(cdoc);
       writeFile(convertTarget, md);
       println("Converted to Markdown: ${convertTarget}")
     }

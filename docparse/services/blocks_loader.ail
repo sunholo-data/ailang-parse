@@ -6,7 +6,7 @@ import std/math (floatToInt)
 import std/option (Option, Some, None, getOrElse)
 import std/result (Result, Ok, Err)
 import std/list (map, flatMap, filter, length as listLength, concat)
-import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock,
+import docparse/types/document (DocProperty, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock,
   AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock,
   InlineRun, TableCell, ParsedDocument, DocMetadata, simpleCell, spanCell, mergedCell,
   plainRun, coalesceRuns, mkTableFull)
@@ -86,8 +86,25 @@ pure func metadataFrom(doc: Json, path: string) -> DocMetadata = {
     author: getOrElse(getString(meta, "author"), ""),
     created: getOrElse(getString(meta, "created"), ""),
     modified: getOrElse(getString(meta, "modified"), ""),
-    pageCount: getOrElse(getInt(meta, "pageCount"), 0)
+    pageCount: getOrElse(getInt(meta, "pageCount"), 0),
+    properties: propertiesFrom(meta)
   }
+}
+
+-- metadata.properties as output_formatter writes it; a document from before
+-- the field existed has none.
+pure func propertiesFrom(meta: Json) -> [DocProperty] =
+  match getArray(meta, "properties") {
+    Some(arr) => map(propertyFrom, arr),
+    None => []
+  }
+
+pure func propertyFrom(j: Json) -> DocProperty = {
+  source: getOrElse(getString(j, "source"), ""),
+  path: getOrElse(getString(j, "path"), ""),
+  name: getOrElse(getString(j, "name"), ""),
+  value: getOrElse(getString(j, "value"), ""),
+  valueType: getOrElse(getString(j, "type"), "")
 }
 
 pure func blockList(js: [Json]) -> [Block] =

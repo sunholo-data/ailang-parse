@@ -119,11 +119,40 @@ func (c *Cell) UnmarshalJSON(data []byte) error {
 
 // DocMetadata contains document metadata.
 type DocMetadata struct {
-	Title    string `json:"title"`
-	Author   string `json:"author"`
-	Created  string `json:"created"`
-	Modified string `json:"modified"`
-	PageCount int   `json:"pageCount"`
+	Title     string `json:"title"`
+	Author    string `json:"author"`
+	Created   string `json:"created"`
+	Modified  string `json:"modified"`
+	PageCount int    `json:"pageCount"`
+	// Properties holds every property the document records, verbatim:
+	// editing time and authorship history (TotalTime, cp:revision,
+	// cp:lastModifiedBy, meta:editing-duration, ...). Empty for formats
+	// without property parts.
+	Properties []DocProperty `json:"properties,omitempty"`
+}
+
+// DocProperty is one document property exactly as the file records it
+// (OOXML docProps/core.xml, app.xml, custom.xml; ODF meta.xml). Name is the
+// file's qualified name (dc:creator, TotalTime) or a custom property's name;
+// Value is untranslated; Type is the declared type (xsi:type, vt:*) or "";
+// Source is the part and Path the element path inside it.
+type DocProperty struct {
+	Source string `json:"source"`
+	Path   string `json:"path"`
+	Name   string `json:"name"`
+	Value  string `json:"value"`
+	Type   string `json:"type,omitempty"`
+}
+
+// Property returns the value of the first property with this name and
+// whether there was one.
+func (m DocMetadata) Property(name string) (string, bool) {
+	for _, p := range m.Properties {
+		if p.Name == name {
+			return p.Value, true
+		}
+	}
+	return "", false
 }
 
 // Summary contains block count summary.

@@ -119,13 +119,34 @@ export type Block = TextBlock({text: string, style: string, level: int, runs: [I
                                   anchorText: string, anchorKind: string, anchored: bool,
                                   anchorBlockIndex: int, parentId: string, resolved: bool})
 
+-- One property exactly as the document's property part records it (OOXML
+-- docProps/core.xml, app.xml, custom.xml; ODF meta.xml), read by
+-- docparse/services/doc_properties. `name` is the file's qualified name
+-- (dc:creator, TotalTime, meta:editing-duration) or a custom property's
+-- declared name; `value` is untranslated; `valueType` is the declared type
+-- (xsi:type, vt:*, meta:value-type) or ""; `source` is the part and `path`
+-- the element path inside it.
+export type DocProperty = {
+  source: string,
+  path: string,
+  name: string,
+  value: string,
+  valueType: string
+}
+
 -- Document metadata from core.xml / app.xml
+--
+-- The first five fields are normalised across formats. `properties` keeps
+-- every property the file records, verbatim, which is where editing time and
+-- authorship history live (TotalTime, cp:revision, cp:lastModifiedBy,
+-- meta:editing-duration, ...); [] for formats without property parts.
 export type DocMetadata = {
   title: string,
   author: string,
   created: string,
   modified: string,
-  pageCount: int
+  pageCount: int,
+  properties: [DocProperty]
 }
 
 -- Full parsed document
@@ -590,5 +611,5 @@ export pure func imageSrcRef(data: string, mime: string) -> string
 export pure func emptyMetadata() -> DocMetadata
   ensures { length(result.title) == 0 && result.pageCount == 0 }
 {
-  {title: "", author: "", created: "", modified: "", pageCount: 0}
+  {title: "", author: "", created: "", modified: "", pageCount: 0, properties: []}
 }
