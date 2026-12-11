@@ -382,7 +382,7 @@ test('buildLlmBundle: markdown points at images/, never carries base64', () => {
   const bundle = DPB.buildLlmBundle(deckWithImages(), 'Tender deck.pptx');
   assert.equal(bundle.stem, 'Tender deck');
   assert.deepEqual(bundle.files.map((f) => f.path), [
-    'Tender deck.md', 'Tender deck.json', 'README.txt',
+    'Tender deck.md', 'Tender deck.json', 'metadata.json', 'README.txt',
     'images/slide-2-image1.png', 'images/slide-3-image1.gif',
   ]);
   const md = bundle.markdown;
@@ -421,15 +421,79 @@ test('buildLlmBundle: image bytes decode to the original file', () => {
 test('buildLlmBundle: README names the markdown file and the upload instruction', () => {
   const bundle = DPB.buildLlmBundle(deckWithImages(), 'deck.pptx');
   assert.match(bundle.readme, /Upload deck\.md \(and any files in images\/\) together into ChatGPT, Claude, or Gemini/);
-  assert.ok(bundle.readme.trim().split('\n').length <= 4);
+  assert.ok(bundle.readme.trim().split('\n').length <= 5);
 });
 
 test('buildLlmBundle: a document without images still bundles md + json', () => {
   const blocks = loadFixture('comments_docx.json');
   const bundle = DPB.buildLlmBundle(blocks, 'comments.docx');
-  assert.deepEqual(bundle.files.map((f) => f.path), ['comments.md', 'comments.json', 'README.txt']);
-  // With no images the bundle markdown is exactly the plain markdown.
+  assert.deepEqual(bundle.files.map((f) => f.path), ['comments.md', 'comments.json', 'metadata.json', 'README.txt']);
+  // With no images and no properties the bundle markdown is exactly the plain markdown.
   assert.equal(bundle.markdown, DPB.toMarkdown(blocks));
+});
+
+// ── Document metadata ────────────────────────────────────────────────
+// What doc_properties.ail returns for data/test_files/comments.docx (trimmed),
+// plus an ODF statistic and a value that needs escaping in a table.
+const COMMENTS_PROPS = [
+  { source: 'docProps/core.xml', path: 'cp:coreProperties/dc:title', name: 'dc:title', value: '' },
+  { source: 'docProps/core.xml', path: 'cp:coreProperties/dc:creator', name: 'dc:creator', value: 'Jesse Rosenthal' },
+  { source: 'docProps/core.xml', path: 'cp:coreProperties/cp:lastModifiedBy', name: 'cp:lastModifiedBy', value: 'Jesse Rosenthal' },
+  { source: 'docProps/core.xml', path: 'cp:coreProperties/cp:revision', name: 'cp:revision', value: '10' },
+  { source: 'docProps/core.xml', path: 'cp:coreProperties/dcterms:created', name: 'dcterms:created', value: '2016-05-09T20:15:00Z', type: 'dcterms:W3CDTF' },
+  { source: 'docProps/app.xml', path: 'Properties/TotalTime', name: 'TotalTime', value: '25' },
+  { source: 'docProps/app.xml', path: 'Properties/Company', name: 'Company', value: 'A | B\nC' },
+];
+const FILE = { name: 'comments.docx', size: 12345, lastModified: Date.UTC(2026, 11, 10, 9, 30) };
+
+test('buildDocMetadata: properties verbatim, with their sources and the file record', () => {
+  const meta = DPB.buildDocMetadata('comments.docx', { format: 'docx', properties: COMMENTS_PROPS, file: FILE });
+  assert.equal(meta.filename, 'comments.docx');
+  assert.equal(meta.format, 'docx');
+  assert.deepEqual(meta.sources, ['docProps/core.xml', 'docProps/app.xml']);
+  assert.equal(meta.properties.length, COMMENTS_PROPS.length);
+  assert.deepEqual(meta.properties[4], COMMENTS_PROPS[4]);   // type kept
+  assert.deepEqual(meta.properties[0], COMMENTS_PROPS[0]);   // empty value kept, no type key
+  assert.equal('type' in meta.properties[0], false);
+  assert.equal(meta.file.lastModified, '2026-12-10T09:30:00.000Z');
+  assert.equal(meta.file.bytes, 12345);
+  assert.match(meta.file.lastModifiedSource, /not a document property/);
+});
+
+test('metadataMarkdown: a table of the non-empty properties, empties named, cells escaped', () => {
+  const meta = DPB.buildDocMetadata('comments.docx', { properties: COMMENTS_PROPS });
+  const md = DPB.metadataMarkdown(meta);
+  assert.match(md, /^## Document metadata\n/);
+  assert.ok(md.includes('| TotalTime | 25 | docProps/app.xml |'));
+  assert.ok(md.includes('| cp:revision | 10 | docProps/core.xml |'));
+  assert.ok(md.includes('| dcterms:created | 2016-05-09T20:15:00Z | docProps/core.xml |'));
+  assert.ok(md.includes('| Company | A \\| B<br>C | docProps/app.xml |'));
+  assert.ok(md.endsWith('Empty in the file: dc:title.'));
+  assert.equal(md.includes('| dc:title |'), false);
+  // Attribute-borne ODF properties read as element/@attribute.
+  const odf = DPB.metadataMarkdown(DPB.buildDocMetadata('a.odt', { properties: [
+    { source: 'meta.xml', path: 'office:document-meta/office:meta/meta:document-statistic/@meta:word-count', name: 'meta:word-count', value: '1185' },
+  ] }));
+  assert.ok(odf.includes('| meta:document-statistic/@meta:word-count | 1185 | meta.xml |'));
+  // No properties, no section.
+  assert.equal(DPB.metadataMarkdown(DPB.buildDocMetadata('a.csv', {})), '');
+  assert.equal(DPB.withMetadataMarkdown('# Doc', DPB.buildDocMetadata('a.csv', {})), '# Doc');
+});
+
+test('buildLlmBundle: metadata.json and the Markdown section carry the document properties', () => {
+  const blocks = loadFixture('comments_docx.json');
+  const bundle = DPB.buildLlmBundle(blocks, 'comments.docx', { format: 'docx', properties: COMMENTS_PROPS, file: FILE });
+  const metaFile = bundle.files.find((f) => f.path === 'metadata.json');
+  const meta = JSON.parse(metaFile.text);
+  assert.deepEqual(meta.properties.find((p) => p.name === 'TotalTime'),
+    { source: 'docProps/app.xml', path: 'Properties/TotalTime', name: 'TotalTime', value: '25' });
+  // The document's Markdown first, then its metadata section.
+  assert.ok(bundle.markdown.startsWith(DPB.toMarkdown(blocks)));
+  assert.ok(bundle.markdown.includes('\n\n## Document metadata\n'));
+  assert.ok(bundle.markdown.includes("metadata.json has each one's element path."));
+  assert.match(bundle.readme, /TotalTime in docProps\/app\.xml \(total editing time in minutes\)/);
+  // Outside the bundle the section does not point at a file that is not there.
+  assert.equal(DPB.metadataMarkdown(meta).includes('metadata.json'), false);
 });
 
 test('toMarkdown without opts is unchanged for images (existing callers)', () => {

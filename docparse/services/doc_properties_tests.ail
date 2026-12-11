@@ -1,0 +1,92 @@
+module docparse/services/doc_properties_tests
+
+-- Tests for doc_properties on property parts shaped like the real ones in
+-- data/test_files (comments.docx, poi_comment.pptx, officeparser.odt). Kept
+-- out of doc_properties so the browser does not type-check them.
+
+import std/list (filter, map, length as listLength)
+import std/string (join)
+import docparse/services/doc_properties (DocProperty, extractDocProperties, parseDocPropertiesXml)
+
+pure func dptFind(props: [DocProperty], name: string) -> [DocProperty] =
+  filter(\p. p.name == name, props)
+
+-- "value|type|path" of the first property with this name, or "missing".
+pure func dptShow(props: [DocProperty], name: string) -> string =
+  match dptFind(props, name) {
+    p :: _ => "${p.value}|${p.valueType}|${p.path}",
+    [] => "missing"
+  }
+
+pure func dptCore() -> string =
+  "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dc:title></dc:title><dc:creator>Jesse Rosenthal</dc:creator><cp:lastModifiedBy>R &amp; D</cp:lastModifiedBy><cp:revision>10</cp:revision><dcterms:created xsi:type=\"dcterms:W3CDTF\">2016-05-09T20:15:00Z</dcterms:created><dcterms:modified xsi:type=\"dcterms:W3CDTF\">2016-06-23T13:59:00Z</dcterms:modified></cp:coreProperties>"
+
+pure func dptApp() -> string =
+  "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><TotalTime>25</TotalTime><Application>Microsoft Office Word</Application><TitlesOfParts><vt:vector size=\"2\" baseType=\"lpstr\"><vt:lpstr>Sheet1</vt:lpstr><vt:lpstr>Sheet2</vt:lpstr></vt:vector></TitlesOfParts></Properties>"
+
+pure func dptCustom() -> string =
+  "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><property fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\" pid=\"2\" name=\"Client\"><vt:lpwstr>Acme</vt:lpwstr></property><property fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\" pid=\"3\" name=\"Approved\"><vt:bool>true</vt:bool></property></Properties>"
+
+pure func dptMeta() -> string =
+  "<office:document-meta xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" office:version=\"1.2\"><office:meta><meta:initial-creator>Kovid Goyal</meta:initial-creator><dc:creator>Harsh Ankur</dc:creator><meta:keyword>calibre</meta:keyword><meta:keyword> docs</meta:keyword><meta:editing-cycles>80</meta:editing-cycles><meta:editing-duration>PT1H2M3S</meta:editing-duration><meta:document-statistic meta:page-count=\"1\" meta:word-count=\"1185\"/><meta:user-defined meta:name=\"Client\" meta:value-type=\"string\">Acme</meta:user-defined></office:meta></office:document-meta>"
+
+-- Authorship and editing history keep their OOXML names, values and types;
+-- an entity is decoded, an empty property is kept, and order is the file's.
+export pure func testDocPropsCore() -> bool
+  tests [((), true)]
+{
+  let props = extractDocProperties("docProps/core.xml", dptCore());
+  map(\p. p.name, props) == ["dc:title", "dc:creator", "cp:lastModifiedBy", "cp:revision", "dcterms:created", "dcterms:modified"]
+  && dptShow(props, "dc:creator") == "Jesse Rosenthal||cp:coreProperties/dc:creator"
+  && dptShow(props, "cp:lastModifiedBy") == "R & D||cp:coreProperties/cp:lastModifiedBy"
+  && dptShow(props, "cp:revision") == "10||cp:coreProperties/cp:revision"
+  && dptShow(props, "dcterms:created") == "2016-05-09T20:15:00Z|dcterms:W3CDTF|cp:coreProperties/dcterms:created"
+  && dptShow(props, "dc:title") == "||cp:coreProperties/dc:title"
+  && listLength(filter(\p. p.source == "docProps/core.xml", props)) == 6
+}
+
+-- TotalTime is the editing time in minutes, as Office writes it; a vt:vector
+-- reads as its leaves.
+export pure func testDocPropsApp() -> bool
+  tests [((), true)]
+{
+  let props = extractDocProperties("docProps/app.xml", dptApp());
+  dptShow(props, "TotalTime") == "25||Properties/TotalTime"
+  && dptShow(props, "TitlesOfParts") == "Sheet1; Sheet2|vt:vector|Properties/TitlesOfParts"
+}
+
+-- A custom property is named by its name attribute and typed by its variant.
+export pure func testDocPropsCustom() -> bool
+  tests [((), true)]
+{
+  let props = extractDocProperties("docProps/custom.xml", dptCustom());
+  dptShow(props, "Client") == "Acme|vt:lpwstr|Properties/property[@name='Client']/vt:lpwstr"
+  && dptShow(props, "Approved") == "true|vt:bool|Properties/property[@name='Approved']/vt:bool"
+  && listLength(props) == 2
+}
+
+-- ODF: editing duration and cycles verbatim, repeated keywords all kept (with
+-- their original spacing), statistics one property per attribute.
+export pure func testDocPropsOdfMeta() -> bool
+  tests [((), true)]
+{
+  let props = extractDocProperties("meta.xml", dptMeta());
+  dptShow(props, "meta:editing-duration") == "PT1H2M3S||office:document-meta/office:meta/meta:editing-duration"
+  && dptShow(props, "meta:editing-cycles") == "80||office:document-meta/office:meta/meta:editing-cycles"
+  && dptShow(props, "meta:initial-creator") == "Kovid Goyal||office:document-meta/office:meta/meta:initial-creator"
+  && map(\p. p.value, dptFind(props, "meta:keyword")) == ["calibre", " docs"]
+  && dptShow(props, "meta:word-count") == "1185||office:document-meta/office:meta/meta:document-statistic/@meta:word-count"
+  && dptShow(props, "Client") == "Acme|string|office:document-meta/office:meta/meta:user-defined[@meta:name='Client']"
+  && listLength(dptFind(props, "office:version")) == 0
+  && listLength(props) == 9
+}
+
+-- No part, no properties; the JSON binding drops an empty type.
+export pure func testDocPropsJson() -> bool
+  tests [((), true)]
+{
+  listLength(extractDocProperties("docProps/core.xml", "")) == 0
+  && parseDocPropertiesXml("docProps/core.xml", "") == "[]"
+  && parseDocPropertiesXml("docProps/app.xml", "<Properties><TotalTime>7</TotalTime></Properties>")
+       == "[{\"source\":\"docProps/app.xml\",\"path\":\"Properties/TotalTime\",\"name\":\"TotalTime\",\"value\":\"7\"}]"
+}

@@ -482,18 +482,110 @@
     return stem || 'document';
   }
 
+  // ── Document metadata ───────────────────────────────────────────────
+  // The document's own properties (OOXML docProps/core.xml, app.xml and
+  // custom.xml; ODF meta.xml) as doc_properties.ail reads them: original
+  // qualified names, original values and timestamps, and the part and element
+  // path each came from. This is where editing time and authorship live
+  // (TotalTime, cp:revision, cp:lastModifiedBy, meta:editing-duration, ...).
+  // Nothing here renames or converts a value; metadata.json is the record and
+  // the Markdown section is a readable listing of the same thing.
+  var BUNDLE_GENERATOR = 'AILANG Parse Workbench (in-browser, no upload)';
+
+  // opts: { format, properties: [{source, path, name, value, type?}],
+  //         file: { name, size, lastModified (ms since epoch) } }
+  function buildDocMetadata(filename, opts) {
+    opts = opts || {};
+    var props = Array.isArray(opts.properties) ? opts.properties : [];
+    var sources = [];
+    props.forEach(function (p) {
+      if (p && p.source && sources.indexOf(p.source) === -1) sources.push(p.source);
+    });
+    var meta = {
+      filename: String(filename || ''),
+      format: String(opts.format || ''),
+      generator: BUNDLE_GENERATOR,
+      sources: sources,
+      properties: props.map(function (p) {
+        var o = { source: String(p.source || ''), path: String(p.path || ''), name: String(p.name || ''), value: String(p.value == null ? '' : p.value) };
+        if (p.type) o.type = String(p.type);
+        return o;
+      })
+    };
+    var f = opts.file;
+    if (f && typeof f.lastModified === 'number' && isFinite(f.lastModified)) {
+      meta.file = {
+        name: String(f.name || filename || ''),
+        bytes: typeof f.size === 'number' ? f.size : null,
+        lastModified: new Date(f.lastModified).toISOString(),
+        lastModifiedSource: 'file system of the computer it was opened on (browser File.lastModified), not a document property'
+      };
+    }
+    return meta;
+  }
+
+  // An attribute-borne property (ODF meta:document-statistic, meta:template)
+  // reads as element/@attribute; everything else by its own name.
+  function metadataLabel(p) {
+    var at = p.path.lastIndexOf('/@');
+    if (at === -1) return p.name;
+    var elStart = p.path.lastIndexOf('/', at - 1);
+    return p.path.slice(elStart + 1);
+  }
+
+  function mdMetaCell(v) {
+    return String(v).replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
+  }
+
+  // The "Document metadata" Markdown section, or '' when the file has no
+  // properties (text formats). Empty properties are named, not tabled.
+  // opts.inBundle: point at metadata.json for the element paths.
+  function metadataMarkdown(meta, opts) {
+    var props = meta && Array.isArray(meta.properties) ? meta.properties : [];
+    if (!props.length) return '';
+    var shown = props.filter(function (p) { return p.value !== ''; });
+    var empty = props.filter(function (p) { return p.value === ''; });
+    var lines = [
+      '## Document metadata',
+      '',
+      'Properties as recorded in the file, with their original names and values' +
+        (opts && opts.inBundle ? '; metadata.json has each one\'s element path.' : '.'),
+      ''
+    ];
+    if (shown.length) {
+      lines.push('| Property | Value | Source |', '| --- | --- | --- |');
+      shown.forEach(function (p) {
+        lines.push('| ' + mdMetaCell(metadataLabel(p)) + ' | ' + mdMetaCell(p.value) + ' | ' + mdMetaCell(p.source) + ' |');
+      });
+    }
+    if (empty.length) {
+      if (shown.length) lines.push('');
+      lines.push('Empty in the file: ' + empty.map(function (p) { return mdMetaCell(metadataLabel(p)); }).join(', ') + '.');
+    }
+    return lines.join('\n');
+  }
+
+  // Document Markdown followed by its metadata section (when there is one).
+  function withMetadataMarkdown(markdown, meta, opts) {
+    var section = metadataMarkdown(meta, opts);
+    if (!section) return markdown;
+    return markdown ? markdown + '\n\n' + section : section;
+  }
+
   // Everything that goes in the ZIP, as a flat file list:
-  //   { path, text }   for <stem>.md, <stem>.json, README.txt
+  //   { path, text }   for <stem>.md, <stem>.json, metadata.json, README.txt
   //   { path, base64 } for images/<name>
-  function buildLlmBundle(blocks, filename) {
+  // opts: as buildDocMetadata.
+  function buildLlmBundle(blocks, filename, opts) {
     var index = indexImages(blocks);
     var stem = bundleStem(filename);
-    var markdown = toMarkdown(blocks, {
+    var metadata = buildDocMetadata(filename || stem, opts);
+    var markdown = withMetadataMarkdown(toMarkdown(blocks, {
       imageMarkdown: function (b) { return bundleImageMarkdown(b, index); }
-    });
+    }), metadata, { inBundle: true });
     var json = {
       filename: String(filename || stem),
-      generator: 'AILANG Parse Workbench (in-browser, no upload)',
+      generator: BUNDLE_GENERATOR,
       images: index.images.map(function (e) {
         return { path: e.path, mime: e.mime, bytes: e.bytes, described: e.described };
       }),
@@ -505,15 +597,21 @@
       index.images.length
         ? 'The Markdown references each image by its file name, e.g. ' + index.images[0].path + '; ' + index.images.length + ' image file(s) are included.'
         : 'This document has no embedded images.',
-      stem + '.json holds the same content as structured blocks' + (index.images.length ? '; each image block\'s "imagePath" points into images/.' : '.')
+      stem + '.json holds the same content as structured blocks' + (index.images.length ? '; each image block\'s "imagePath" points into images/.' : '.'),
+      metadata.properties.length
+        ? 'metadata.json lists the document\'s own properties exactly as the file records them: original names, values and timestamps, with the part and element path each came from (also summarised at the end of ' + stem + '.md). ' +
+          'For authorship and editing time, Office files have dc:creator, cp:lastModifiedBy, cp:revision (number of saves), dcterms:created, dcterms:modified and TotalTime in docProps/app.xml (total editing time in minutes); ' +
+          'OpenDocument files have meta:initial-creator, dc:creator, meta:creation-date, dc:date, meta:editing-cycles and meta:editing-duration (an ISO 8601 duration such as PT1H30M).'
+        : 'metadata.json records the file itself; this format carries no document properties.'
     ].join('\n') + '\n';
     var files = [
       { path: stem + '.md', text: markdown + '\n' },
       { path: stem + '.json', text: JSON.stringify(json, null, 2) + '\n' },
+      { path: 'metadata.json', text: JSON.stringify(metadata, null, 2) + '\n' },
       { path: 'README.txt', text: readme }
     ];
     index.images.forEach(function (e) { files.push({ path: e.path, base64: e.base64 }); });
-    return { stem: stem, files: files, markdown: markdown, json: json, readme: readme, images: index.images, index: index };
+    return { stem: stem, files: files, markdown: markdown, json: json, metadata: metadata, readme: readme, images: index.images, index: index };
   }
 
   function extractCommentText(b) {
@@ -544,6 +642,10 @@
     indexImages: indexImages,
     stripImageData: stripImageData,
     bundleStem: bundleStem,
-    buildLlmBundle: buildLlmBundle
+    buildLlmBundle: buildLlmBundle,
+    // Document metadata (metadata.json + the Markdown section)
+    buildDocMetadata: buildDocMetadata,
+    metadataMarkdown: metadataMarkdown,
+    withMetadataMarkdown: withMetadataMarkdown
   };
 })();

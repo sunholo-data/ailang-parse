@@ -130,6 +130,7 @@ MODULES=(
   "services/eml_parser.ail"
   "services/tex_parser.ail"
   "services/xml_helpers.ail"
+  "services/doc_properties.ail"
   "services/odf_text.ail"
   "services/odt_parser.ail"
   "services/odp_parser.ail"
