@@ -2185,7 +2185,7 @@ body.wb { background: var(--bg); }
         </div>
         <div class="wb-copy-wrap" id="wb-panel-json-wrap" style="display:none;">
           <div class="wb-copy-actions">
-            <button class="wb-copy-btn" type="button" data-llm-bundle title="Download Markdown + extracted images + JSON as one .zip for ChatGPT / Claude / Gemini">
+            <button class="wb-copy-btn" type="button" data-llm-bundle title="Download Markdown + extracted images + JSON + document metadata as one .zip for ChatGPT / Claude / Gemini">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               <span>LLM bundle (.zip)</span>
             </button>
@@ -2198,7 +2198,7 @@ body.wb { background: var(--bg); }
         </div>
         <div class="wb-copy-wrap" id="wb-panel-markdown-wrap" style="display:none;">
           <div class="wb-copy-actions">
-            <button class="wb-copy-btn" type="button" data-llm-bundle title="Download Markdown + extracted images + JSON as one .zip for ChatGPT / Claude / Gemini">
+            <button class="wb-copy-btn" type="button" data-llm-bundle title="Download Markdown + extracted images + JSON + document metadata as one .zip for ChatGPT / Claude / Gemini">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               <span>LLM bundle (.zip)</span>
             </button>
@@ -2278,7 +2278,7 @@ body.wb { background: var(--bg); }
         <div class="wb-panel">
           <div class="wb-panel-title">Actions</div>
           <div class="wb-actions">
-            <button class="wb-action" data-action="llm-bundle" title="Markdown + extracted images + slim JSON in one .zip — upload it to ChatGPT, Claude or Gemini, no API key needed">
+            <button class="wb-action" data-action="llm-bundle" title="Markdown + extracted images + slim JSON + metadata.json (authorship, dates, editing time) in one .zip — upload it to ChatGPT, Claude or Gemini, no API key needed">
               <div class="wb-action-icon">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M21 8v13H3V8"/>
@@ -2787,7 +2787,7 @@ body.wb { background: var(--bg); }
       panelJson.textContent = JSON.stringify(DPB.stripImageData(f.blocks, imageIndexFor(f)), null, 2);
     } else if (state.tab === 'markdown') {
       panelMarkdownWrap.style.display = '';
-      panelMarkdown.textContent = blocksToMarkdown(f.blocks);
+      panelMarkdown.textContent = markdownFor(f);
     } else if (state.tab === 'preview') {
       panelPreview.style.display = '';
       // Render once per active file; cache via previewRendered flag so flipping
@@ -3091,6 +3091,18 @@ body.wb { background: var(--bg); }
 
   var blocksToMarkdown = DPB.toMarkdown;
 
+  // The document's own properties (docProps/*.xml, ODF meta.xml), verbatim:
+  // metadata.json in the LLM bundle, and a "Document metadata" section at the
+  // end of every Markdown output (tab, Download Markdown, bundle) so all three
+  // say the same thing.
+  function docMetadataFor(f) {
+    return DPB.buildDocMetadata(f.name, { format: f.ext, properties: f.properties, file: f.file });
+  }
+
+  function markdownFor(f) {
+    return DPB.withMetadataMarkdown(blocksToMarkdown(f.blocks), docMetadataFor(f));
+  }
+
   // ── LLM bundle ───────────────────────────────────────────────
   // Markdown + extracted images + slim JSON in one .zip, built entirely in
   // the browser with the already-loaded JSZip, so someone evaluating the
@@ -3151,7 +3163,7 @@ body.wb { background: var(--bg); }
   function downloadLlmBundle(f) {
     if (!f || f.status !== 'done') { toast('Parse a document first.'); return; }
     if (typeof window.JSZip !== 'function') { toast('ZIP writer did not load — reload the page and try again.', 'error'); return; }
-    var bundle = DPB.buildLlmBundle(f.blocks, f.name);
+    var bundle = DPB.buildLlmBundle(f.blocks, f.name, { format: f.ext, properties: f.properties, file: f.file });
     var zip = new window.JSZip();
     bundle.files.forEach(function (file) {
       if (file.base64 != null) zip.file(file.path, file.base64, { base64: true });
@@ -3160,7 +3172,7 @@ body.wb { background: var(--bg); }
     zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } }).then(function (blob) {
       saveBlob(blob, bundle.stem + '-llm-bundle.zip');
       var n = bundle.images.length;
-      toast('Saved ' + bundle.stem + '-llm-bundle.zip · Markdown' + (n ? ' + ' + plural(n, 'image') : '') + ' + JSON', 'success');
+      toast('Saved ' + bundle.stem + '-llm-bundle.zip · Markdown' + (n ? ' + ' + plural(n, 'image') : '') + ' + JSON + metadata', 'success');
     }).catch(function (err) {
       console.error('[workbench] LLM bundle failed', err);
       toast('Could not build the bundle: ' + (err && err.message || err), 'error');
@@ -3334,6 +3346,7 @@ body.wb { background: var(--bg); }
       console.log('parsed in ' + result.ms + 'ms,', result.blocks.length, 'blocks');
       console.groupEnd();
       entry.blocks = result.blocks;
+      entry.properties = result.properties || [];
       entry.ms = result.ms;
       entry.status = 'done';
       renderLibrary();
@@ -3581,6 +3594,7 @@ body.wb { background: var(--bg); }
         renderLibrary();
         window.DocParseEngine.parseFile(f.file).then(function (result) {
           f.blocks = result.blocks;
+          f.properties = result.properties || [];
           f.ms = result.ms;
           f.status = 'done';
           renderLibrary();
@@ -3643,7 +3657,7 @@ body.wb { background: var(--bg); }
           toast('Copied Python SDK snippet', 'success');
         }
       } else if (label.indexOf('Markdown') !== -1) {
-        var md = blocksToMarkdown(f.blocks);
+        var md = markdownFor(f);
         var blob = new Blob([md], { type: 'text/markdown' });
         var url = URL.createObjectURL(blob);
         var aDl = document.createElement('a');

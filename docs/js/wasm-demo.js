@@ -82,6 +82,10 @@
   // (check-wasm-bindings.py enforces this). `binds` names the engine.call
   // functions a browser_<format> bridge exports; engine.call routes them there.
   var LAZY_MODULES = [
+    // Document properties (docProps/*.xml, meta.xml) verbatim, for the
+    // Workbench's metadata.json: stdlib-only, so it can come first.
+    { name: 'docparse/services/doc_properties', path: 'docparse/services/doc_properties.ail', formats: ['docx', 'pptx', 'xlsx', 'odf'],
+      binds: ['parseDocPropertiesXml'] },
     { name: 'docparse/services/zip_extract', path: 'docparse/services/zip_extract.ail', formats: ['docx', 'pptx', 'xlsx'] },
     // omml before docx_parser/pptx_parser — both import renderOmml from it
     { name: 'docparse/services/omml', path: 'docparse/services/omml.ail', formats: ['docx', 'pptx'] },
@@ -1034,6 +1038,34 @@
     }
 
     return allBlocks;
+  }
+
+  // Every property in the package's property parts, under its original name,
+  // with its original value, the part it came from and its element path
+  // (doc_properties.ail). Editing time and authorship are only here: TotalTime
+  // and cp:revision in docProps/app.xml and core.xml, meta:editing-duration
+  // and meta:editing-cycles in ODF meta.xml. Never fails the parse: a part
+  // that is missing, oversized or unreadable contributes nothing.
+  var PROPERTY_PARTS = {
+    docx: ['docProps/core.xml', 'docProps/app.xml', 'docProps/custom.xml'],
+    pptx: ['docProps/core.xml', 'docProps/app.xml', 'docProps/custom.xml'],
+    xlsx: ['docProps/core.xml', 'docProps/app.xml', 'docProps/custom.xml'],
+    odt: ['meta.xml'], odp: ['meta.xml'], ods: ['meta.xml']
+  };
+
+  async function readDocProperties(zip, ext) {
+    var parts = PROPERTY_PARTS[ext] || [];
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var entry = zip.file(parts[i]);
+      if (!entry) continue;
+      var xml = await entry.async('string');
+      if (xml.length > MAX_XML_SIZE) continue;
+      var r = engine.call('parseDocPropertiesXml', parts[i], xml);
+      if (r.success) out = out.concat(safeJsonParse(r.result, []));
+      else console.warn('[DocParseEngine] document properties not read from ' + parts[i], r.error);
+    }
+    return out;
   }
 
   // ── PPTX parsing ──
@@ -2889,7 +2921,9 @@
 
     /**
      * Parse a File via the in-browser AILANG WASM engine.
-     * Returns: { name, ext, sizeKB, ms, blocks }
+     * Returns: { name, ext, sizeKB, ms, blocks, properties }
+     *   properties: [{source, path, name, value, type?}] from docProps/*.xml or
+     *   meta.xml (OOXML / ODF; [] for every other format)
      * Throws:  Error (with .code === 'NEEDS_API' for formats that require the hosted API)
      */
     parseFile: async function (file) {
@@ -2946,6 +2980,8 @@
 
       var t0 = performance.now();
       var blocks = [];
+      // Document properties as the file records them (ZIP formats only).
+      var properties = [];
 
       if (textFormats.indexOf(ext) !== -1) {
         var content = await file.text();
@@ -3013,6 +3049,8 @@
         else if (ext === 'ods')  blocks = await parseOdsZip(zip);
         else if (ext === 'epub') blocks = await parseEpubZip(zip);
 
+        properties = await readDocProperties(zip, ext);
+
         // AI post-pass: describe embedded images in-place when user configured a Gemini API key
         var zipApiKey = localStorage.getItem('gemini-api-key');
         if (zipApiKey && blocks.length > 0) {
@@ -3021,7 +3059,7 @@
       }
 
       var ms = Math.round(performance.now() - t0);
-      return { name: file.name, ext: ext, sizeKB: sizeKB, ms: ms, blocks: blocks };
+      return { name: file.name, ext: ext, sizeKB: sizeKB, ms: ms, blocks: blocks, properties: properties };
     },
 
     /**

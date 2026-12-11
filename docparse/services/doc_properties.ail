@@ -1,0 +1,153 @@
+module docparse/services/doc_properties
+
+-- Document properties exactly as the file records them.
+--
+-- DocMetadata keeps five normalised fields (title, author, created, modified,
+-- pageCount). This keeps everything else, untranslated: every property of an
+-- OOXML package's docProps/core.xml, docProps/app.xml and docProps/custom.xml,
+-- and of an ODF package's meta.xml, under its original qualified name, with
+-- its original value, and with the part it came from and the element path
+-- inside that part. Editing time and authorship live here and nowhere else:
+-- app.xml TotalTime (minutes of editing), cp:revision (save count),
+-- cp:lastModifiedBy, meta:editing-duration, meta:editing-cycles and
+-- meta:initial-creator.
+--
+-- Nothing is converted, renamed, trimmed or dropped, empty properties
+-- included: a reader asking "who edited this and for how long" gets what the
+-- application wrote, and the path says where to check it.
+--
+-- Pure: the browser reads the parts out of the ZIP (JSZip) and passes each one
+-- in with its path; the same functions can serve the CLI.
+
+import std/xml (parseLenient, XmlNode, Element, getTag, getText, getAttr, getChildren, nodeKind, KindElement)
+import std/json (Json, encode, ja, jo, kv, js)
+import std/list (map, flatMap, filter, concat, length as listLength)
+import std/string (join, length, startsWith)
+import std/option (getOrElse)
+import std/result (Ok, Err)
+
+-- One property. `name` is the qualified name the file uses (dc:creator,
+-- TotalTime, meta:editing-duration) or, for a custom property, its declared
+-- name. `valueType` is the declared type where the file declares one
+-- (xsi:type, a vt:* variant, meta:value-type), else "".
+export type DocProperty = {
+  source: string,
+  path: string,
+  name: string,
+  value: string,
+  valueType: string
+}
+
+pure func docPropMake(source: string, path: string, name: string, value: string, valueType: string) -> DocProperty =
+  {source: source, path: path, name: name, value: value, valueType: valueType}
+
+-- Matched, not compared: NodeKind has no Eq in the browser's pinned stdlib.
+pure func docPropIsElement(n: XmlNode) -> bool =
+  match nodeKind(n) {
+    KindElement => true,
+    _ => false
+  }
+
+pure func docPropElements(n: XmlNode) -> [XmlNode] =
+  filter(docPropIsElement, getChildren(n))
+
+pure func docPropAttr(n: XmlNode, name: string) -> string =
+  getOrElse(getAttr(n, name), "")
+
+-- An element's attributes in document order, namespace declarations excluded.
+-- std/xml currently reports xmlns:p as a plain attribute named "p" (and drops
+-- a default xmlns), so a declaration on a property element would still come
+-- through; reported upstream. Property parts declare their namespaces on the
+-- root element, which is never read as a property, so real files are not
+-- affected.
+pure func docPropAttrs(n: XmlNode) -> [{name: string, value: string}] =
+  match n {
+    Element(_, attrs, _) => filter(\a. a.name != "xmlns" && not startsWith(a.name, "xmlns:"), attrs),
+    _ => []
+  }
+
+-- The leaf texts under an element, in order. A vt:vector (app.xml HeadingPairs,
+-- TitlesOfParts) has no text of its own; its value is its leaves.
+pure func docPropLeaves(n: XmlNode) -> [string] =
+  match docPropElements(n) {
+    [] => [getText(n)],
+    kids => flatMap(docPropLeaves, kids)
+  }
+
+pure func docPropValue(n: XmlNode) -> string =
+  join("; ", docPropLeaves(n))
+
+-- The declared type of an ordinary property: xsi:type on dcterms dates, else
+-- the variant element wrapping a structured value (vt:vector).
+pure func docPropDeclaredType(n: XmlNode) -> string {
+  let xsi = docPropAttr(n, "xsi:type");
+  if length(xsi) > 0 then xsi
+  else match docPropElements(n) {
+    [] => "",
+    first :: _ => getTag(first)
+  }
+}
+
+-- custom.xml: <property name="Client"><vt:lpwstr>Acme</vt:lpwstr></property>
+pure func docPropCustom(source: string, base: string, n: XmlNode) -> [DocProperty] {
+  let name = docPropAttr(n, "name");
+  match docPropElements(n) {
+    [] => [docPropMake(source, "${base}/property[@name='${name}']", name, getText(n), "")],
+    v :: _ => [docPropMake(source, "${base}/property[@name='${name}']/${getTag(v)}", name, docPropValue(v), getTag(v))]
+  }
+}
+
+-- meta.xml: <meta:user-defined meta:name="Client" meta:value-type="string">Acme</meta:user-defined>
+pure func docPropUserDefined(source: string, base: string, n: XmlNode) -> [DocProperty] {
+  let name = docPropAttr(n, "meta:name");
+  [docPropMake(source, "${base}/meta:user-defined[@meta:name='${name}']", name, getText(n), docPropAttr(n, "meta:value-type"))]
+}
+
+-- An element whose content is all in attributes (meta:document-statistic's
+-- meta:page-count / meta:word-count, meta:template's xlink:href): one property
+-- per attribute, named as the file names it.
+pure func docPropFromAttrs(source: string, base: string, tag: string, attrs: [{name: string, value: string}]) -> [DocProperty] =
+  map(\a. docPropMake(source, "${base}/${tag}/@${a.name}", a.name, a.value, ""), attrs)
+
+pure func docPropOne(source: string, base: string, n: XmlNode) -> [DocProperty] {
+  let tag = getTag(n);
+  let attrs = docPropAttrs(n);
+  if tag == "property" then docPropCustom(source, base, n)
+  else if tag == "meta:user-defined" then docPropUserDefined(source, base, n)
+  else if listLength(docPropElements(n)) == 0 && length(getText(n)) == 0 && listLength(attrs) > 0 then
+    docPropFromAttrs(source, base, tag, attrs)
+  else [docPropMake(source, "${base}/${tag}", tag, docPropValue(n), docPropDeclaredType(n))]
+}
+
+-- The element that holds the properties: the root of an OOXML docProps part,
+-- office:meta inside an ODF office:document-meta.
+pure func docPropContainer(root: XmlNode) -> {node: XmlNode, path: string} {
+  let rootTag = getTag(root);
+  if rootTag == "office:document-meta" then
+    match filter(\c. getTag(c) == "office:meta", docPropElements(root)) {
+      m :: _ => {node: m, path: "${rootTag}/office:meta"},
+      [] => {node: root, path: rootTag}
+    }
+  else {node: root, path: rootTag}
+}
+
+-- Every property in one part, in document order. A part that does not parse
+-- has no properties to report: [].
+export pure func extractDocProperties(source: string, xml: string) -> [DocProperty] =
+  if length(xml) == 0 then []
+  else match parseLenient(xml) {
+    Ok(root) => {
+      let c = docPropContainer(root);
+      flatMap(\n. docPropOne(source, c.path, n), docPropElements(c.node))
+    },
+    Err(_) => []
+  }
+
+export pure func docPropertyToJson(p: DocProperty) -> Json =
+  jo(concat(
+    [kv("source", js(p.source)), kv("path", js(p.path)), kv("name", js(p.name)), kv("value", js(p.value))],
+    if length(p.valueType) > 0 then [kv("type", js(p.valueType))] else []))
+
+-- Browser binding: one part's properties -> JSON array.
+export pure func parseDocPropertiesXml(source: string, xml: string) -> string =
+  encode(ja(map(docPropertyToJson, extractDocProperties(source, xml))))
