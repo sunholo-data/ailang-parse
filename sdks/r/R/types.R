@@ -225,7 +225,25 @@ as.data.frame.ailang_block_table <- function(x, row.names = NULL,
     author     = .s(d$author),
     created    = .s(d$created),
     modified   = .s(d$modified),
-    page_count = .i(d$pageCount)
+    page_count = .i(d$pageCount),
+    properties = .doc_properties_df(d$properties)
+  )
+}
+
+# Every property the document records, verbatim (docProps/*.xml, ODF
+# meta.xml): one row per property with its part (source), element path, the
+# file's own name, its untranslated value and declared type ("" when none).
+# Zero rows for formats without property parts.
+.doc_properties_df <- function(props) {
+  if (!is.list(props)) props <- list()
+  props <- Filter(is.list, props)
+  data.frame(
+    source = vapply(props, function(p) .s(p$source), character(1)),
+    path   = vapply(props, function(p) .s(p$path),   character(1)),
+    name   = vapply(props, function(p) .s(p$name),   character(1)),
+    value  = vapply(props, function(p) .s(p$value),  character(1)),
+    type   = vapply(props, function(p) .s(p$type),   character(1)),
+    stringsAsFactors = FALSE
   )
 }
 

@@ -105,6 +105,23 @@ test_that("ParseResult parses blocks + metadata + summary", {
   expect_equal(res$metadata$title, "T")
   expect_equal(res$metadata$page_count, 3L)
   expect_equal(res$summary$total_blocks, 1L)
+  expect_equal(nrow(res$metadata$properties), 0L)
+})
+
+test_that("metadata properties decode to a data frame, verbatim", {
+  md <- ailangparse:::.doc_metadata_from_list(list(
+    author = "Jesse Rosenthal",
+    properties = list(
+      list(source = "docProps/app.xml", path = "Properties/TotalTime", name = "TotalTime", value = "25"),
+      list(source = "docProps/core.xml", path = "cp:coreProperties/dcterms:created",
+           name = "dcterms:created", value = "2016-05-09T20:15:00Z", type = "dcterms:W3CDTF")
+    )
+  ))
+  p <- md$properties
+  expect_equal(nrow(p), 2L)
+  expect_equal(p$value[p$name == "TotalTime"], "25")
+  expect_equal(p$type, c("", "dcterms:W3CDTF"))
+  expect_equal(p$source[2], "docProps/core.xml")
 })
 
 test_that("blocks decode inline runs and itemRuns", {

@@ -133,6 +133,24 @@ class TestMetadata:
         m = DocMetadata.from_dict({})
         assert m.title == ""
         assert m.page_count == 0
+        assert m.properties == []
+
+    def test_properties(self):
+        m = DocMetadata.from_dict({
+            "author": "Jesse Rosenthal",
+            "properties": [
+                {"source": "docProps/app.xml", "path": "Properties/TotalTime", "name": "TotalTime", "value": "25"},
+                {"source": "docProps/core.xml", "path": "cp:coreProperties/dcterms:created",
+                 "name": "dcterms:created", "value": "2016-05-09T20:15:00Z", "type": "dcterms:W3CDTF"},
+                "not a property",
+            ],
+        })
+        assert len(m.properties) == 2
+        assert m.properties[0].source == "docProps/app.xml"
+        assert m.properties[0].type == ""
+        assert m.properties[1].type == "dcterms:W3CDTF"
+        assert m.property("TotalTime") == "25"
+        assert m.property("cp:revision") is None
 
 
 class TestSummary:

@@ -285,7 +285,8 @@ describe("parse markdown+metadata", () => {
       format: "markdown+metadata",
       filename: "report.docx",
       markdown: "# Title\n\nBody paragraph",
-      metadata: { title: "Report", author: "Alice" },
+      metadata: { title: "Report", author: "Alice",
+        properties: [{ source: "docProps/app.xml", path: "Properties/TotalTime", name: "TotalTime", value: "25" }] },
       summary: { totalBlocks: 3, headings: 1 },
       sections: [
         { heading: "", level: 0, markdown: "Preamble" },
@@ -299,6 +300,9 @@ describe("parse markdown+metadata", () => {
     assert.equal(r.format, "markdown+metadata");
     assert.equal(r.markdown, "# Title\n\nBody paragraph");
     assert.equal(r.metadata.title, "Report");
+    assert.deepEqual(r.metadata.properties, [
+      { source: "docProps/app.xml", path: "Properties/TotalTime", name: "TotalTime", value: "25" },
+    ]);
     assert.equal(r.summary.headings, 1);
     assert.equal(r.sections.length, 2);
     assert.equal(r.sections[0].level, 0);

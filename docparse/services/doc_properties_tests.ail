@@ -5,8 +5,9 @@ module docparse/services/doc_properties_tests
 -- out of doc_properties so the browser does not type-check them.
 
 import std/list (filter, map, length as listLength)
-import std/string (join)
-import docparse/services/doc_properties (DocProperty, extractDocProperties, parseDocPropertiesXml)
+import std/string (join, split)
+import docparse/types/document (DocProperty)
+import docparse/services/doc_properties (extractDocProperties, parseDocPropertiesXml, docPropertiesMarkdown, withDocPropertiesMarkdown)
 
 pure func dptFind(props: [DocProperty], name: string) -> [DocProperty] =
   filter(\p. p.name == name, props)
@@ -89,4 +90,33 @@ export pure func testDocPropsJson() -> bool
   && parseDocPropertiesXml("docProps/core.xml", "") == "[]"
   && parseDocPropertiesXml("docProps/app.xml", "<Properties><TotalTime>7</TotalTime></Properties>")
        == "[{\"source\":\"docProps/app.xml\",\"path\":\"Properties/TotalTime\",\"name\":\"TotalTime\",\"value\":\"7\"}]"
+}
+
+-- The Markdown section matches the Workbench's (docparse-blocks.test.mjs
+-- asserts the same lines): non-empty properties tabled, cells escaped,
+-- attribute-borne ODF properties as element/@attribute, empties named last.
+export pure func testDocPropsMarkdown() -> bool
+  tests [((), true)]
+{
+  let core = extractDocProperties("docProps/core.xml", dptCore());
+  let app = extractDocProperties("docProps/app.xml", "<Properties><TotalTime>25</TotalTime><Company>A | B\nC</Company></Properties>");
+  let md = docPropertiesMarkdown(core ++ app);
+  let odf = docPropertiesMarkdown(extractDocProperties("meta.xml", dptMeta()));
+  md == join("\n", [
+    "## Document metadata", "",
+    "Properties as recorded in the file, with their original names and values.", "",
+    "| Property | Value | Source |", "| --- | --- | --- |",
+    "| dc:creator | Jesse Rosenthal | docProps/core.xml |",
+    "| cp:lastModifiedBy | R & D | docProps/core.xml |",
+    "| cp:revision | 10 | docProps/core.xml |",
+    "| dcterms:created | 2016-05-09T20:15:00Z | docProps/core.xml |",
+    "| dcterms:modified | 2016-06-23T13:59:00Z | docProps/core.xml |",
+    "| TotalTime | 25 | docProps/app.xml |",
+    "| Company | A \\| B<br>C | docProps/app.xml |",
+    "",
+    "Empty in the file: dc:title."])
+  && listLength(filter(\l. l == "| meta:document-statistic/@meta:word-count | 1185 | meta.xml |", split(odf, "\n"))) == 1
+  && docPropertiesMarkdown([]) == ""
+  && withDocPropertiesMarkdown("# Doc", []) == "# Doc"
+  && withDocPropertiesMarkdown("# Doc", app) == "# Doc\n\n${docPropertiesMarkdown(app)}"
 }

@@ -74,7 +74,10 @@ pure func vrComment(author: string, text: string) -> Block =
 pure func vrSynthetic() -> ParseOutcome = {
   document: {
     format: "docx", filename: "synthetic.docx",
-    metadata: {title: "Plan", author: "Ada Example", created: "", modified: "", pageCount: 1},
+    metadata: {title: "Plan", author: "Ada Example", created: "", modified: "", pageCount: 1,
+               properties: [
+                 {source: "docProps/core.xml", path: "cp:coreProperties/cp:lastModifiedBy", name: "cp:lastModifiedBy", value: "Ben Sample", valueType: ""},
+                 {source: "docProps/custom.xml", path: "Properties/property[@name='OutputDir']/vt:lpwstr", name: "OutputDir", value: "I:\\STRATEGY\\Ada", valueType: "vt:lpwstr"}]},
     blocks: [
       TextBlock({text: "Write to us", style: "", level: 0,
                  runs: [vrRun("Write to us", "mailto:ada@example.invalid"), vrRun(" or call", "tel:+4500000000")]}),
@@ -131,7 +134,10 @@ func vrSyntheticChecks() -> int ! {IO, Declassify[label=doc_content]} {
   let f16 = vrCheck(vrCount(vrIsDelete, keepDel.document.blocks) == 1 && keepDel.report.deletionsDropped == 0,
                     "keepDeletions=true keeps the deletion (author still pseudonymised)");
   let f17 = vrCheck(vrRender(redactOutcome(defaultRedactPolicy(), raw)) == out, "deterministic: same input, same output");
-  f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10 + f11 + f12 + f13 + f14 + f15 + f16 + f17
+  let f18 = vrCheck(listLength(d.document.metadata.properties) == 0 && d.report.propertiesDropped == 2
+                    && contains(out, "lastModifiedBy") == false && contains(out, "STRATEGY") == false,
+                    "document properties dropped, counted, absent from JSON and Markdown");
+  f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10 + f11 + f12 + f13 + f14 + f15 + f16 + f17 + f18
 }
 
 -- ── public fixtures through the labelled entry point ────────────────────────

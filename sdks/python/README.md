@@ -74,6 +74,13 @@ print(result.format)          # "zip-office"
 print(result.blocks)          # List[Block]
 print(result.metadata.title)  # Document title
 print(result.metadata.author) # Document author
+
+# Every property the file records, verbatim (DOCX/PPTX/XLSX/ODT/ODP/ODS):
+# authorship, dates and editing time under their original names
+print(result.metadata.property("TotalTime"))          # "25" (minutes of editing)
+print(result.metadata.property("cp:lastModifiedBy"))  # "Jesse Rosenthal"
+for p in result.metadata.properties:
+    print(p.source, p.name, p.value)                  # docProps/core.xml cp:revision 10
 print(result.summary.tables)  # Number of tables found
 
 # markdown+metadata format includes sections

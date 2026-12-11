@@ -1268,3 +1268,26 @@ func TestStructuredErrorFlatFormatWithDetails(t *testing.T) {
 		t.Fatalf("expected suggested_fix, got %q", dpe.SuggestedFix)
 	}
 }
+
+func TestDocMetadata_Properties(t *testing.T) {
+	raw := `{"title":"","author":"Jesse Rosenthal","created":"","modified":"","pageCount":0,
+	  "properties":[{"source":"docProps/app.xml","path":"Properties/TotalTime","name":"TotalTime","value":"25"},
+	                {"source":"docProps/core.xml","path":"cp:coreProperties/dcterms:created","name":"dcterms:created","value":"2016-05-09T20:15:00Z","type":"dcterms:W3CDTF"}]}`
+	var m DocMetadata
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Properties) != 2 || m.Properties[1].Type != "dcterms:W3CDTF" || m.Properties[0].Source != "docProps/app.xml" {
+		t.Fatalf("properties = %+v", m.Properties)
+	}
+	if v, ok := m.Property("TotalTime"); !ok || v != "25" {
+		t.Fatalf("Property(TotalTime) = %q, %v", v, ok)
+	}
+	if _, ok := m.Property("cp:revision"); ok {
+		t.Fatal("Property(cp:revision) should be absent")
+	}
+	var empty DocMetadata
+	if err := json.Unmarshal([]byte(`{"title":"x"}`), &empty); err != nil || empty.Properties != nil {
+		t.Fatalf("older response: %+v %v", empty.Properties, err)
+	}
+}

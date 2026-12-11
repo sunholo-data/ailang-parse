@@ -6,7 +6,7 @@ import std/string (length, replaceMany, startsWith, substring, repeat)
 import std/math (intToFloat)
 import std/list (map, foldl, filter, length as listLength, forEachE, concat)
 import docparse/services/markdown_writer (renderMarkdown, renderBlockMd, headingPrefix)
-import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, TableCell, InlineRun, plainRun, simpleCell, ParsedDocument, ExtractionResult, DocMetadata, countBlocks, filterHeadings, filterTables, filterImages, filterChanges, filterSections, cellText)
+import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, TableCell, InlineRun, plainRun, simpleCell, ParsedDocument, ExtractionResult, DocMetadata, DocProperty, countBlocks, filterHeadings, filterTables, filterImages, filterChanges, filterSections, cellText)
 
 -- Output Formatter
 -- Converts ParsedDocument to structured JSON output with validation.
@@ -55,9 +55,17 @@ export pure func metadataToJson(meta: DocMetadata) -> Json {
     kv("author", js(meta.author)),
     kv("created", js(meta.created)),
     kv("modified", js(meta.modified)),
-    kv("pageCount", jnum(intToFloat(meta.pageCount)))
+    kv("pageCount", jnum(intToFloat(meta.pageCount))),
+    kv("properties", ja(map(docPropertyToJson, meta.properties)))
   ])
 }
+
+-- One document property: {source, path, name, value, type?}. `type` only when
+-- the file declares one. The same shape the Workbench's metadata.json uses.
+export pure func docPropertyToJson(p: DocProperty) -> Json =
+  jo(concat(
+    [kv("source", js(p.source)), kv("path", js(p.path)), kv("name", js(p.name)), kv("value", js(p.value))],
+    if length(p.valueType) > 0 then [kv("type", js(p.valueType))] else []))
 
 -- Generate a summary section
 export pure func summaryToJson(blocks: [Block]) -> Json {

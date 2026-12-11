@@ -92,6 +92,12 @@ for _, s := range result.Sections {
 	fmt.Printf("  %s: %s...\n", s.Heading, s.Markdown[:60])
 }
 
+// Every property the file records, verbatim (DOCX/PPTX/XLSX/ODT/ODP/ODS):
+// authorship, dates and editing time under their original names
+if minutes, ok := result.Metadata.Property("TotalTime"); ok {
+	fmt.Println("edited for", minutes, "minutes")
+}
+
 // Upload a local file (multipart)
 result, err := client.ParseFile(ctx, "local/report.docx")
 

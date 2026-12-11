@@ -56,7 +56,7 @@ import std/io (println)
 import std/result (Ok, Err)
 import std/ai (AIError)
 
-import docparse/types/document (mkText, mkHeading, mkTable, simpleCell, Block, TextBlock, SectionBlock, ParsedDocument, DocMetadata, emptyMetadata, countBlocks, filterImages, mkSection, mkNamedSection, ImageBlock, mkImage, mkImageFull)
+import docparse/types/document (mkText, mkHeading, mkTable, simpleCell, Block, TextBlock, SectionBlock, ParsedDocument, DocMetadata, DocProperty, emptyMetadata, countBlocks, filterImages, mkSection, mkNamedSection, ImageBlock, mkImage, mkImageFull)
 import docparse/services/format_router (detectFormat, getExtension, officeType, resolveFormat)
 
 -- Deterministic parsers (all ! {FS} or pure)
@@ -72,7 +72,8 @@ import docparse/services/odp_parser (parseOdp, parseOdpMetadata)
 import docparse/services/ods_parser (parseOds, parseOdsMetadata)
 import docparse/services/epub_parser (parseEpub, parseEpubMetadata)
 import docparse/services/zip_extract (resolveBlockImages, findSlideEntries, findSheetEntries)
-import std/zip (listEntries, readEntryBytes)
+import std/zip (listEntries, readEntryBytes, readEntry)
+import docparse/services/doc_properties (extractDocProperties)
 import docparse/services/html_parser (parseHtmlDoc)
 import docparse/services/markdown_parser (parseMarkdown, parseMarkdownMeta)
 import docparse/services/csv_parser (parseCsv, parseCsvBounded)
@@ -192,8 +193,8 @@ export func parseDocumentPure(filepath: string, opts: ParseOptions)
   -> Result[ParseOutcome, string] ! {FS} = {
   let ext = orchDispatchExt(filepath);
   let format = detectFormat(ext);
-  if format == "zip-office" then orchOffice(filepath, ext, opts)
-  else if format == "zip-odf" then orchOdf(filepath, ext)
+  if format == "zip-office" then orchWithDocProperties(filepath, format, orchOffice(filepath, ext, opts))
+  else if format == "zip-odf" then orchWithDocProperties(filepath, format, orchOdf(filepath, ext))
   else if format == "epub" then Ok(orchEpub(filepath))
   else if format == "html" then Ok(orchHtml(filepath))
   else if format == "markdown" then Ok(orchMarkdown(filepath))
@@ -217,6 +218,42 @@ export func parseDocumentPure(filepath: string, opts: ParseOptions)
   else if format == "text" then Ok(orchText(filepath))
   else Err(orchPureRefusal(format))
 }
+
+-- Document properties exactly as the package records them (doc_properties):
+-- OOXML docProps/core.xml, app.xml and custom.xml, ODF meta.xml. This is where
+-- editing time and authorship history live (TotalTime, cp:revision,
+-- cp:lastModifiedBy, meta:editing-duration, ...); the five normalised
+-- metadata fields keep none of it. Added here, on the one path every caller
+-- takes for these formats (CLI, hosted API, MCP), rather than in each parser,
+-- which the browser also loads. A missing or unreadable part contributes
+-- nothing and never fails the parse.
+pure func orchPropertyParts(format: string) -> [string] =
+  if format == "zip-office" then ["docProps/core.xml", "docProps/app.xml", "docProps/custom.xml"]
+  else if format == "zip-odf" then ["meta.xml"]
+  else []
+
+func orchDocProperties(filepath: string, parts: [string]) -> [DocProperty] ! {FS} =
+  match parts {
+    [] => [],
+    part :: rest => {
+      let here = match readEntry(filepath, part) {
+        Ok(xml) => extractDocProperties(part, xml),
+        Err(_) => []
+      };
+      concat(here, orchDocProperties(filepath, rest))
+    }
+  }
+
+func orchWithDocProperties(filepath: string, format: string, r: Result[ParseOutcome, string])
+  -> Result[ParseOutcome, string] ! {FS} =
+  match r {
+    Ok(o) => {
+      let doc = o.document;
+      let meta = doc.metadata;
+      Ok({o | document: {doc | metadata: {meta | properties: orchDocProperties(filepath, orchPropertyParts(format))}}})
+    },
+    Err(e) => Err(e)
+  }
 
 -- A parse that could not be attempted is an Err, never an Ok document whose
 -- only block carries the error text.
@@ -1116,7 +1153,7 @@ func orchLatex(filepath: string) -> ParseOutcome ! {IO, FS, Process} = {
   let blocks = parseLatex(content);
   let m = parseLatexMetadata(content);
   let meta = { title: m.title, author: m.author, created: "", modified: "",
-               pageCount: 0 };
+               pageCount: 0, properties: [] };
   let expandNote = if expanded
     then ["Expanded \\input/\\include: ${show(length(raw))} -> ${show(length(content))} chars"]
     else [];
