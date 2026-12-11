@@ -129,6 +129,11 @@ cat(res$markdown)
 for (s in res$sections) {
   cat("  ", s$heading, ": ", substr(s$markdown, 1, 60), "...\n", sep = "")
 }
+
+# Every property the file records, verbatim (DOCX/PPTX/XLSX/ODT/ODP/ODS):
+# a data frame of source, path, name, value, type
+p <- res$metadata$properties
+p$value[p$name == "TotalTime"]   # "25" (minutes of editing)
 ```
 
 ### Response metadata

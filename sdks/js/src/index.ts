@@ -31,7 +31,7 @@ export { UnstructuredClient } from "./compat.js";
 export { KeyManager } from "./keys.js";
 export type {
   Block, Cell,
-  ParseResult, DocMetadata, Summary,
+  ParseResult, DocMetadata, DocProperty, Summary,
   HealthResult, FormatsResult,
   KeyInfo, Quota, Usage, UsageInfo,
   Element, ElementMetadata,

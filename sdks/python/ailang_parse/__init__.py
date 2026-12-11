@@ -23,7 +23,7 @@ Unstructured migration::
 from .client import DocParse
 from .compat import UnstructuredClient
 from .types import (
-    Block, Cell, Section, InlineRun, ParseResult, ConvertResult, DocMetadata, Summary, ResponseMeta,
+    Block, Cell, Section, InlineRun, ParseResult, ConvertResult, DocMetadata, DocProperty, Summary, ResponseMeta,
     HealthResult, FormatsResult,
     KeyInfo, Quota, Usage, UsageInfo,
     Element, ElementMetadata,
@@ -37,7 +37,7 @@ __version__ = "0.14.0"
 __all__ = [
     "DocParse",
     "UnstructuredClient",
-    "Block", "Cell", "Section", "InlineRun", "ParseResult", "ConvertResult", "DocMetadata", "Summary",
+    "Block", "Cell", "Section", "InlineRun", "ParseResult", "ConvertResult", "DocMetadata", "DocProperty", "Summary",
     "ResponseMeta",
     "HealthResult", "FormatsResult",
     "KeyInfo", "Quota", "Usage", "UsageInfo",

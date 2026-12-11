@@ -268,12 +268,43 @@ class Block:
 # ── Metadata ──
 
 @dataclass
+class DocProperty:
+    """One document property exactly as the file records it.
+
+    From OOXML ``docProps/core.xml``, ``app.xml`` and ``custom.xml`` or ODF
+    ``meta.xml``: ``name`` is the file's qualified name (``dc:creator``,
+    ``TotalTime``, ``meta:editing-duration``) or a custom property's name,
+    ``value`` is untranslated, ``type`` is the declared type (``xsi:type``,
+    ``vt:*``) or ``""``, ``source`` is the part and ``path`` the element path.
+    """
+    source: str = ""
+    path: str = ""
+    name: str = ""
+    value: str = ""
+    type: str = ""
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "DocProperty":
+        return cls(
+            source=d.get("source", ""),
+            path=d.get("path", ""),
+            name=d.get("name", ""),
+            value=d.get("value", ""),
+            type=d.get("type", ""),
+        )
+
+
+@dataclass
 class DocMetadata:
     title: str = ""
     author: str = ""
     created: str = ""
     modified: str = ""
     page_count: int = 0
+    # Every property the document records, verbatim: editing time and
+    # authorship history (TotalTime, cp:revision, cp:lastModifiedBy,
+    # meta:editing-duration, ...). Empty for formats without property parts.
+    properties: List[DocProperty] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "DocMetadata":
@@ -283,7 +314,15 @@ class DocMetadata:
             created=d.get("created", ""),
             modified=d.get("modified", ""),
             page_count=d.get("pageCount", 0),
+            properties=[DocProperty.from_dict(p) for p in (d.get("properties") or []) if isinstance(p, dict)],
         )
+
+    def property(self, name: str) -> Optional[str]:
+        """Value of the first property with this name (e.g. ``"TotalTime"``), or None."""
+        for p in self.properties:
+            if p.name == name:
+                return p.value
+        return None
 
 
 @dataclass

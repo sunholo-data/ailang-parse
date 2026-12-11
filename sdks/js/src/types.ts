@@ -240,12 +240,35 @@ export interface Block {
 
 // ── Metadata ──
 
+/**
+ * One document property exactly as the file records it (OOXML
+ * docProps/core.xml, app.xml, custom.xml; ODF meta.xml). `name` is the file's
+ * qualified name (dc:creator, TotalTime, meta:editing-duration) or a custom
+ * property's name; `value` is untranslated; `type` is the declared type
+ * (xsi:type, vt:*) when the file gives one; `source` is the part and `path`
+ * the element path inside it.
+ */
+export interface DocProperty {
+  source: string;
+  path: string;
+  name: string;
+  value: string;
+  type?: string;
+}
+
 export interface DocMetadata {
   title: string;
   author: string;
   created: string;
   modified: string;
   pageCount: number;
+  /**
+   * Every property the document records, verbatim: editing time and
+   * authorship history (TotalTime, cp:revision, cp:lastModifiedBy,
+   * meta:editing-duration, ...). Empty for formats without property parts;
+   * absent from servers older than the field.
+   */
+  properties?: DocProperty[];
 }
 
 export interface Summary {

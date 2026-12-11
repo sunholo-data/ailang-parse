@@ -77,6 +77,10 @@ console.log(result.blocks);           // Block[]
 console.log(result.metadata.title);   // Document title
 console.log(result.summary.tables);   // Number of tables
 
+// Every property the file records, verbatim (DOCX/PPTX/XLSX/ODT/ODP/ODS):
+// authorship, dates and editing time under their original names
+const editMinutes = result.metadata.properties?.find((p) => p.name === 'TotalTime')?.value; // "25"
+
 // markdown+metadata format includes sections
 console.log(result.markdown);
 for (const s of result.sections) {
