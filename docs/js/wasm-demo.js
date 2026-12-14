@@ -147,6 +147,8 @@
     { name: 'docparse/services/step_ifc_parser', path: 'docparse/services/step_ifc_parser.ail', formats: ['ifc', 'step'] },
     { name: 'docparse/services/browser_step_ifc', path: 'docparse/services/browser_step_ifc.ail', formats: ['ifc', 'step'],
       binds: ['parseIfcContent', 'parseStepContent'] },
+    // akn_parser before xml_spec_parser: it dispatches <akomaNtoso> roots to it.
+    { name: 'docparse/services/akn_parser', path: 'docparse/services/akn_parser.ail', formats: ['xml', 'sec'] },
     { name: 'docparse/services/xml_spec_parser', path: 'docparse/services/xml_spec_parser.ail', formats: ['xml', 'sec'] },
     { name: 'docparse/services/browser_xml_spec', path: 'docparse/services/browser_xml_spec.ail', formats: ['xml', 'sec'],
       binds: ['parseXmlSpecContent', 'parseSecContent'] },

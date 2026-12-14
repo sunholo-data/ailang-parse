@@ -1,6 +1,6 @@
 module docparse/services/xml_spec_parser
 
--- Structured Regulatory XML (.xml: eCFR/USLM & generic XML) and
+-- Structured Regulatory XML (.xml: Akoma Ntoso, eCFR/USLM & generic XML) and
 -- UFGS SpecsIntact Construction Specifications (.sec) parser.
 --
 -- Pure AILANG ({FS} via orchestrator), zero AI, zero subprocesses.
@@ -13,6 +13,7 @@ import std/list (map, filter, foldl, reverse, concat, take, length as listLength
 import std/option (Option, Some, None, getOrElse)
 import std/result (Result, Ok, Err)
 import std/xml (parse, parseLenient, findAll, findFirst, getText, getAttr, getChildren, getTag, XmlNode)
+import docparse/services/akn_parser (isAknDoc, parseAknContent)
 import docparse/types/document (
   Block, DocMetadata, TableCell, emptyMetadata, simpleCell,
   mkHeading, mkPara, mkText, mkList, mkTable, mkSection
@@ -245,6 +246,10 @@ export pure func parseXmlSpec(content: string) -> Result[XmlSpecParseResult, str
     Err(e) => Err("XML parse error: ${e}"),
     Ok(doc) =>
       if toUpper(getTag(doc)) == "SEC" then parseSec(content)
+      else if isAknDoc(doc) then {
+        let r = parseAknContent(content, doc);
+        Ok({ format: "akn", metadata: r.metadata, blocks: r.blocks, warnings: r.warnings })
+      }
       else if isEcfrDoc(doc) then {
         let blocks = ecfrWalkNode(doc, 0);
         let firstHead = match findFirst(doc, "HEAD") { Some(h) => nodeText(h), None => "" };

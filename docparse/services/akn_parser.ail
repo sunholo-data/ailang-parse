@@ -1,0 +1,424 @@
+module docparse/services/akn_parser
+
+-- Akoma Ntoso (OASIS LegalDocML, AKN 3.0) legislation parser.
+--
+-- Akoma Ntoso is the publication format of Swiss federal law (Fedlex), EU and
+-- UK legislation and several parliaments. Pure AILANG, zero AI, zero
+-- subprocesses; dispatched from xml_spec_parser when the root element is
+-- <akomaNtoso>.
+--
+-- Mapping (each rule is checked against an independent extractor; see
+-- sunholo-data/ailang-law-audit oracle/akn_oracle.py):
+--   * hierarchy elements (chapter, section, article, paragraph, item, ...)
+--     become nested SectionBlock{kind: <element>, name: <eId>}
+--   * num + heading become one HeadingBlock ("Art. 41b Stelle für ...")
+--   * text containers (p, listIntroduction, ...) become TextBlocks whose runs
+--     carry bold/italic/superscript and, for <ref>, the link target in place,
+--     so a reference's offset in `text` is exact
+--   * a link target is fedlex:rs-uri when present, else href: in Fedlex the
+--     href of a citation can point at a taxonomy category while rs-uri names
+--     the act actually cited
+--   * <authorialNote> (footnotes; in Fedlex they hold the amendment history)
+--     is removed from the text it sits in and emitted right after that block
+--     as SectionBlock{kind: "footnote"} (the kind DOCX footnotes use, so every renderer labels it), so history never leaks into article text
+--   * FRBR identification goes to DocMetadata (title, dates) and to a leading
+--     SectionBlock{kind: "akn-meta", name: <work URI>} with key: value lines
+--     (language, work/expression URIs, every FRBRdate)
+--   * whitespace: ASCII runs collapse to one space and blocks are trimmed;
+--     a non-breaking space is content and is kept
+--
+-- Repeal detection ("Aufgehoben", "Abrogé") is deliberately NOT done here: a
+-- parser reports the text; interpreting it is the consumer's job.
+import std/string (length, trim, replace, split, join, startsWith, endsWith, substring, find, contains)
+import std/list (map, filter, foldl, flatMap, concat, any, reverse, length as listLength)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/xml (XmlNode, parse, getTag, getText, getAttr, getChildren, nodeKind, KindElement, KindText, KindComment)
+import docparse/types/document (Block, InlineRun, DocMetadata, TableCell, plainRun, simpleCellRuns, mkTable, mkText, mkTextRuns, mkHeadingRuns, mkNamedSection)
+
+export type AknParseResult = { metadata: DocMetadata, blocks: [Block], warnings: [string] }
+
+type AknInline = { runs: [InlineRun], notes: [XmlNode] }
+
+-- =====================================================================
+-- Pure helpers (contracted / inline-tested)
+-- =====================================================================
+
+-- Local name of a possibly prefixed tag: "akn:article" -> "article".
+export pure func aknLocal(tag: string) -> string
+ensures { endsWith(tag, result) && (find(tag, ":") >= 0 || result == tag) && (find(tag, ":") < 0 || length(result) < length(tag)) }
+  tests [
+    ("article", "article"),
+    ("akn:article", "article"),
+    ("", "")
+  ] {
+  let i = find(tag, ":")
+  if i < 0 then tag else substring(tag, i + 1, length(tag))
+}
+
+-- Heading level for a hierarchy element at nesting depth `depth`.
+export pure func aknHeadingLevel(depth: int) -> int
+requires { depth >= 0 }
+ensures { result >= 1 && result <= 6 && (depth > 5 || result == depth + 1) && (depth <= 5 || result == 6) }
+  tests [
+    (0, 1),
+    (3, 4),
+    (5, 6),
+    (6, 6),
+    (40, 6)
+  ] {
+  if depth > 5 then 6 else depth + 1
+}
+
+pure func aknIsAsciiSpace(c: string) -> bool = c == " " || c == "\n" || c == "\r" || c == "\t"
+
+-- Collapse every run of ASCII whitespace to a single space, keeping one
+-- leading/trailing space if there was any (so run boundaries still separate
+-- words). NBSP and other characters are untouched.
+export pure func aknCollapse(s: string) -> string
+ensures { !contains(result, "  ") && !contains(result, "\n") && !contains(result, "\t") && length(s) == 0 == (length(result) == 0) }
+  tests [
+    ("a  b", "a b"),
+    ("  a \n\t b ", " a b "),
+    ("\n\t", " "),
+    ("", ""),
+    ("x", "x")
+  ] {
+  if length(s) == 0 then "" else {
+    let flat = replace(replace(replace(s, "\r", " "), "\n", " "), "\t", " ")
+    let core = join(" ", filter(\w. length(w) > 0, split(flat, " ")))
+    let lead = aknIsAsciiSpace(substring(s, 0, 1))
+    let trail = aknIsAsciiSpace(substring(s, length(s) - 1, length(s)))
+    if length(core) == 0 then " " else "${if lead then " " else ""}${core}${if trail then " " else ""}"
+  }
+}
+
+pure func aknDropLeadingSpace(s: string) -> string = if startsWith(s, " ") then substring(s, 1, length(s)) else s
+
+pure func aknDropTrailingSpace(s: string) -> string = if endsWith(s, " ") then substring(s, 0, length(s) - 1) else s
+
+type AknNormAcc = { out: [InlineRun], ends: bool }
+
+-- Normalise a run list the way the block text is normalised: collapse inside
+-- runs, never two spaces across a run boundary, no leading or trailing space,
+-- no empty runs. `text` of the resulting block is the concatenation of runs.
+-- Block edges: ASCII spaces and NBSP are layout there (Fedlex puts an NBSP
+-- after every paragraph number), so they are trimmed; inside the text an NBSP
+-- is content ("Art. 41\u00a0Abs. 2") and stays.
+pure func aknIsEdgeSpace(c: string) -> bool = c == " " || c == "\u00a0"
+
+export pure func aknLStrip(s: string) -> string
+  tests [(" \u00a0 x ", "x "), ("x", "x"), ("\u00a0", "")]
+{
+  if length(s) > 0 && aknIsEdgeSpace(substring(s, 0, 1)) then aknLStrip(substring(s, 1, length(s))) else s
+}
+
+export pure func aknRStrip(s: string) -> string
+  tests [(" x \u00a0 ", " x"), ("x", "x"), (" ", "")]
+{
+  if length(s) > 0 && aknIsEdgeSpace(substring(s, length(s) - 1, length(s))) then aknRStrip(substring(s, 0, length(s) - 1)) else s
+}
+
+pure func aknTrimFront(runs: [InlineRun]) -> [InlineRun] =
+  match runs {
+    [] => [],
+    r :: rest => {
+      let t = aknLStrip(r.text);
+      if length(t) == 0 then aknTrimFront(rest) else {r | text: t} :: rest
+    }
+  }
+
+-- `revRuns` is in reverse order; the result is in reading order.
+pure func aknTrimBackRev(revRuns: [InlineRun]) -> [InlineRun] =
+  match revRuns {
+    [] => [],
+    r :: rest => {
+      let t = aknRStrip(r.text);
+      if length(t) == 0 then aknTrimBackRev(rest) else reverse({r | text: t} :: rest)
+    }
+  }
+
+-- Normalise a run list the way the block text is normalised: collapse ASCII
+-- whitespace inside runs, never two spaces across a run boundary, trimmed
+-- block edges, no empty runs. `text` of the block is the concatenation.
+export pure func aknNormRuns(runs: [InlineRun]) -> [InlineRun] {
+  let step = foldl(\acc r. {
+      let c = aknCollapse(r.text);
+      let t = if acc.ends then aknDropLeadingSpace(c) else c;
+      if length(t) == 0 then acc else { out: {r | text: t} :: acc.out, ends: endsWith(t, " ") }
+    }, { out: [], ends: true }, runs);
+  aknTrimFront(aknTrimBackRev(step.out))
+}
+
+export pure func aknRunsText(runs: [InlineRun]) -> string = join("", map(\r. r.text, runs))
+
+-- =====================================================================
+-- Element classes
+-- =====================================================================
+
+pure func aknMember(t: string, xs: [string]) -> bool = any(\x. x == t, xs)
+
+pure func aknIsHierarchy(t: string) -> bool =
+  aknMember(t, ["book", "part", "title", "subtitle", "chapter", "subchapter", "section", "subsection", "division", "subdivision", "article", "paragraph", "subparagraph", "clause", "subclause", "point", "indent", "alinea", "list", "item", "level", "hcontainer", "transitional", "rule", "subrule", "proviso", "sublist"])
+
+pure func aknIsTextContainer(t: string) -> bool =
+  aknMember(t, ["p", "listIntroduction", "listWrapUp", "intro", "wrapUp", "subheading", "crossHeading", "longTitle", "formula", "blockContainer", "block"])
+
+pure func aknIsTopSection(t: string) -> bool = t == "preface" || t == "preamble" || t == "conclusions"
+
+pure func aknIsLineBreak(t: string) -> bool = t == "br" || t == "eol" || t == "eop"
+
+pure func aknTag(n: XmlNode) -> string = aknLocal(getTag(n))
+
+pure func aknAttr(n: XmlNode, key: string) -> string = getOrElse(getAttr(n, key), "")
+
+-- The act a <ref> cites: fedlex:rs-uri when present, else href.
+pure func aknRefTarget(n: XmlNode) -> string {
+  let rs = aknAttr(n, "fedlex:rs-uri")
+  if length(rs) > 0 then rs else aknAttr(n, "href")
+}
+
+-- =====================================================================
+-- Inline content: runs + diverted footnotes
+-- =====================================================================
+
+pure func aknFmtFor(n: XmlNode, t: string, fmt: InlineRun) -> InlineRun =
+  if t == "b" || t == "strong" then { fmt | bold: true } else if t == "i" || t == "em" then { fmt | italic: true } else if t == "u" then { fmt | underline: true } else if t == "sup" then { fmt | vertAlign: "superscript" } else if t == "sub" then { fmt | vertAlign: "subscript" } else if t == "ref" then { fmt | href: aknRefTarget(n) } else fmt
+
+pure func aknInlineJoin(a: AknInline, b: AknInline) -> AknInline =
+  { runs: concat(a.runs, b.runs), notes: concat(a.notes, b.notes) }
+
+pure func aknInlineKids(kids: [XmlNode], fmt: InlineRun) -> AknInline =
+  foldl(\acc k. aknInlineJoin(acc, aknInline(k, fmt)), { runs: [], notes: [] }, kids)
+
+pure func aknInline(n: XmlNode, fmt: InlineRun) -> AknInline = match nodeKind(n) {
+  KindText => { runs: [{ fmt | text: getText(n) }], notes: [] },
+  KindComment => { runs: [], notes: [] },
+  KindElement => {
+    let t = aknTag(n)
+    if t == "authorialNote" then { runs: [], notes: [n] } else if aknIsLineBreak(t) then { runs: [{ fmt | text: " " }], notes: [] } else {
+      let inner = aknInlineKids(getChildren(n), aknFmtFor(n, t, fmt))
+      -- a <p> nested in inline content (e.g. inside a note) ends a line
+      if t == "p" then aknInlineJoin(inner, { runs: [{ fmt | text: " " }], notes: [] }) else inner
+    }
+  }
+}
+
+-- One SectionBlock{kind: "footnote"} per footnote, nested footnotes after it.
+pure func aknNotes(notes: [XmlNode]) -> [Block] = flatMap(\n. {
+  let inl = aknInlineKids(getChildren(n), plainRun(""))
+  let runs = aknNormRuns(inl.runs)
+  concat([mkNamedSection("footnote", "", [mkTextRuns(aknRunsText(runs), "normal", 0, runs)])], aknNotes(inl.notes))
+}, notes)
+
+-- =====================================================================
+-- Block structure
+-- =====================================================================
+
+pure func aknIsNumOrHeading(k: XmlNode) -> bool {
+  let t = aknTag(k)
+  t == "num" || t == "heading"
+}
+
+pure func aknHierarchy(n: XmlNode, t: string, depth: int) -> [Block] {
+  let kids = getChildren(n)
+  let heads = filter(\k. aknIsNumOrHeading(k), kids)
+  let headInl = foldl(\acc k. aknInlineJoin(acc, aknInlineJoin({ runs: [plainRun(" ")], notes: [] }, aknInline(k, plainRun("")))), { runs: [], notes: [] }, heads)
+  let headRuns = aknNormRuns(headInl.runs)
+  let headText = aknRunsText(headRuns)
+  let headBlocks = if length(headText) > 0 then [mkHeadingRuns(headText, aknHeadingLevel(depth), headRuns)] else []
+  let body = flatMap(\k. aknWalk(k, depth + 1), filter(\k. not aknIsNumOrHeading(k), kids));
+  [mkNamedSection(t, aknAttr(n, "eId"), concat(headBlocks, concat(aknNotes(headInl.notes), body)))]
+}
+
+pure func aknTextContainer(n: XmlNode) -> [Block] {
+  let inl = aknInlineKids(getChildren(n), plainRun(""))
+  let runs = aknNormRuns(inl.runs)
+  let text = aknRunsText(runs)
+  let own = if length(text) > 0 then [mkTextRuns(text, "normal", 0, runs)] else []
+  concat(own, aknNotes(inl.notes))
+}
+
+pure func aknWalk(n: XmlNode, depth: int) -> [Block] = if depth > 64 then [] else match nodeKind(n) {
+  KindComment => [],
+  KindText => {
+    let s = aknLStrip(aknRStrip(aknCollapse(getText(n))))
+    if length(s) > 0 then [mkText(s, "normal", 0)] else []
+  },
+  KindElement => {
+    let t = aknTag(n)
+    if aknIsHierarchy(t) then aknHierarchy(n, t, depth) else if t == "table" then aknTable(n) else if aknIsTextContainer(t) then aknTextContainer(n) else if t == "authorialNote" then aknNotes([n]) else if t == "meta" then [] else flatMap(\k. aknWalk(k, depth), getChildren(n))
+  }
+}
+
+-- A table is leaf content: each th/td becomes one cell whose runs keep link
+-- targets; footnotes inside cells follow the table. If the first row is all
+-- <th> it is the header row.
+type AknCell = { cell: TableCell, isHeader: bool, notes: [XmlNode] }
+
+pure func aknCell(c: XmlNode) -> AknCell {
+  let inl = aknInline(c, plainRun(""));
+  let runs = aknNormRuns(inl.runs);
+  { cell: simpleCellRuns(aknRunsText(runs), runs), isHeader: aknTag(c) == "th", notes: inl.notes }
+}
+
+pure func aknRow(tr: XmlNode) -> [AknCell] =
+  map(\c. aknCell(c), filter(\c. { let t = aknTag(c); t == "th" || t == "td" }, getChildren(tr)))
+
+pure func aknTable(n: XmlNode) -> [Block] {
+  let rows = map(\tr. aknRow(tr), filter(\k. aknTag(k) == "tr", getChildren(n)));
+  let cells = map(\r. map(\c. c.cell, r), rows);
+  let notes = flatMap(\r. flatMap(\c. c.notes, r), rows);
+  let table = match rows {
+    [] => mkTable([], []),
+    first :: rest =>
+      if listLength(first) > 0 && !any(\c. !c.isHeader, first)
+      then mkTable(map(\r. map(\c. c.cell, r), rest), map(\c. c.cell, first))
+      else mkTable(cells, [])
+  };
+  concat([table], aknNotes(notes))
+}
+
+-- =====================================================================
+-- Metadata (FRBR identification)
+-- =====================================================================
+
+pure func aknFirstChild(n: XmlNode, want: string) -> Option[XmlNode] = foldl(\acc k. match acc {
+  Some(_) => acc,
+  None => if aknTag(k) == want then Some(k) else None
+}, None, getChildren(n))
+
+pure func aknFindDeep(n: XmlNode, want: string) -> Option[XmlNode] =
+  if aknTag(n) == want then Some(n) else foldl(\acc k. match acc {
+    Some(_) => acc,
+    None => match nodeKind(k) {
+      KindElement => aknFindDeep(k, want),
+      _ => None
+    }
+  }, None, getChildren(n))
+
+pure func aknChildValue(n: Option[XmlNode], tag: string, attr: string) -> string = match n {
+  None => "",
+  Some(x) => match aknFirstChild(x, tag) {
+    Some(c) => aknAttr(c, attr),
+    None => ""
+  }
+}
+
+pure func aknDates(n: Option[XmlNode]) -> [{ name: string, date: string }] = match n {
+  None => [],
+  Some(x) => map(\c. { name: aknAttr(c, "name"), date: aknAttr(c, "date") }, filter(\c. aknTag(c) == "FRBRdate", getChildren(x)))
+}
+
+pure func aknDateNamed(ds: [{ name: string, date: string }], suffix: string) -> string =
+  foldl(\acc d. if length(acc) == 0 && endsWith(d.name, suffix) then d.date else acc, "", ds)
+
+pure func aknInlineText(n: Option[XmlNode]) -> string = match n {
+  None => "",
+  Some(x) => aknRunsText(aknNormRuns((aknInline(x, plainRun(""))).runs))
+}
+
+pure func aknMetaLine(key: string, value: string) -> [Block] =
+  if length(value) > 0 then [mkText("${key}: ${value}", "normal", 0)] else []
+
+-- =====================================================================
+-- Entry point
+-- =====================================================================
+
+pure func aknDocElement(root: XmlNode) -> XmlNode = foldl(\acc k. match nodeKind(k) {
+  KindElement => if aknTag(acc) == "akomaNtoso" then k else acc,
+  _ => acc
+}, root, getChildren(root))
+
+export pure func isAknDoc(root: XmlNode) -> bool = aknTag(root) == "akomaNtoso"
+
+export pure func parseAkn(root: XmlNode) -> AknParseResult {
+  let docEl = aknDocElement(root)
+  let work = aknFindDeep(docEl, "FRBRWork")
+  let expr = aknFindDeep(docEl, "FRBRExpression")
+  let workUri = aknChildValue(work, "FRBRuri", "value")
+  let exprUri = aknChildValue(expr, "FRBRuri", "value")
+  let lang = aknChildValue(expr, "FRBRlanguage", "language")
+  let workDates = aknDates(work)
+  let docNumber = aknInlineText(aknFindDeep(docEl, "docNumber"))
+  let docTitle = aknInlineText(aknFindDeep(docEl, "docTitle"))
+  let nameValue = aknChildValue(work, "FRBRname", "value")
+  let title = if length(docTitle) > 0 then docTitle else nameValue
+  let created = {
+    let d = aknDateNamed(workDates, "dateDocument")
+    if length(d) > 0 then d else match workDates {
+      [] => "",
+      d0 :: _ => d0.date
+    }
+  }
+  let modified = aknDateNamed(aknDates(expr), "dateApplicability")
+  let meta = { title: title, author: "", created: created, modified: modified, pageCount: 0 }
+  let metaLines = concat(concat(aknMetaLine("work", workUri), concat(aknMetaLine("expression", exprUri), aknMetaLine("language", lang))), concat(aknMetaLine("docNumber", docNumber), flatMap(\d. aknMetaLine("date.${d.name}", d.date), workDates)))
+  let metaBlock = [mkNamedSection("akn-meta", workUri, metaLines)]
+  let parts = flatMap(\p. match nodeKind(p) {
+    KindElement => {
+      let t = aknTag(p)
+      if t == "meta" then [] else if aknIsTopSection(t) then [mkNamedSection(t, "", flatMap(\k. aknWalk(k, 0), getChildren(p)))] else aknWalk(p, 0)
+    },
+    _ => []
+  }, getChildren(docEl))
+  let refs = aknRefStats(docEl, false);
+  let warnings = concat(
+    if listLength(parts) == 0 then ["akomaNtoso document has no body content"] else [],
+    concat(
+      if refs.nested > 0 then ["${show(refs.nested)} nested <ref> element(s): the innermost target is kept, the enclosing target is not representable in a run"] else [],
+      if refs.empty > 0 then ["${show(refs.empty)} <ref> element(s) with no visible text: their targets are not attached to any text"] else []));
+  { metadata: meta, blocks: concat(metaBlock, parts), warnings: warnings }
+}
+
+-- =====================================================================
+-- Reference diagnostics (reported as warnings, never silently dropped)
+-- =====================================================================
+
+type AknRefStats = { nested: int, empty: int }
+
+pure func aknRefStats(n: XmlNode, inRef: bool) -> AknRefStats =
+  match nodeKind(n) {
+    KindElement => {
+      let isRef = aknTag(n) == "ref";
+      let here = if isRef then {
+          nested: if inRef then 1 else 0,
+          empty: if length(aknLStrip(aknRStrip(aknCollapse(getText(n))))) == 0 then 1 else 0
+        } else { nested: 0, empty: 0 };
+      foldl(\acc k. {
+          let r = aknRefStats(k, inRef || isRef);
+          { nested: acc.nested + r.nested, empty: acc.empty + r.empty }
+        }, here, getChildren(n))
+    },
+    _ => { nested: 0, empty: 0 }
+  }
+
+-- =====================================================================
+-- Whitespace is content in Akoma Ntoso
+-- =====================================================================
+
+-- Akoma Ntoso is mixed-content document XML: a lone space between two inline
+-- elements ("<i>particuliers</i> <i>conformément</i>") separates words.
+-- std/xml drops whitespace-only text nodes unless xml:space="preserve" is in
+-- scope, so declare it on the root element. This is the XML 1.0 (s2.10)
+-- mechanism for exactly this, not a text-level patch.
+export pure func aknDeclarePreserve(content: string) -> string {
+  let i = find(content, "akomaNtoso");
+  if i < 0 then content
+  else {
+    let cut = i + 10;
+    "${substring(content, 0, cut)} xml:space=\"preserve\"${substring(content, cut, length(content))}"
+  }
+}
+
+-- Parse an Akoma Ntoso document from its source text with whitespace
+-- preserved. `fallback` is the tree already parsed without preservation; it is
+-- used only if the preserving re-parse fails, and that is reported.
+export pure func parseAknContent(content: string, fallback: XmlNode) -> AknParseResult =
+  match parse(aknDeclarePreserve(content)) {
+    Ok(doc) => parseAkn(doc),
+    Err(e) => {
+      let r = parseAkn(fallback);
+      { r | warnings: concat(r.warnings, ["whitespace-preserving parse failed (${e}); inter-element spaces may be lost"]) }
+    }
+  }

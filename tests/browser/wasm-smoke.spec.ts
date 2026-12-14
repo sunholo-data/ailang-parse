@@ -97,6 +97,14 @@ const WORKBENCH_CASES: { file: string; expect: string[] }[] = [
   { file: "../../data/test_files/comments.docx", expect: ['"type":"comment"', "I left a comment."] },
   { file: "../../data/test_files/track_changes_move.docx", expect: ['"changeType":"move-to"', "Here is the text to be moved."] },
   { file: "../../docs/assets/sample_rtf.rtf", expect: ["Sample RTF Document"] },
+  // Akoma Ntoso: <akomaNtoso> roots are routed to akn_parser inside the XML
+  // dialect dispatch; articles by eId, citations to the act, footnotes apart.
+  {
+    file: "../../docs/assets/sample_akn_fedlex.xml",
+    expect: ['"kind":"article"', '"name":"art_41_b"', '"kind":"footnote"',
+             '"href":"https://fedlex.data.admin.ch/eli/oc/2011/25"',
+             "Art. 41b Stelle für die Ausfertigung der biometrischen Ausweise"],
+  },
   // The chart's embedded workbook (ppt/embeddings/*.xlsx via the chart's rels)
   // is unzipped by JSZip and parsed by the browser XLSX path, nested in its
   // slide as the CLI nests it (pptx_package): FC-8321 exists only there.

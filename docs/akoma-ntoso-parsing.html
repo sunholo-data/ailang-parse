@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Akoma Ntoso (LegalDocML) Legislation Parsing — AILANG Parse</title>
+<link rel="icon" type="image/svg+xml" href="img/docparse-logo.svg">
+<meta name="description" content="Parse Akoma Ntoso legislation XML, the standard of Swiss Fedlex and of EU and UK law, into articles, paragraphs and citations that point at the act they name, with footnotes and amendment history kept out of the text. Deterministic, pure AILANG.">
+<meta property="og:title" content="Akoma Ntoso Legislation Parsing — AILANG Parse">
+<meta property="og:description" content="Articles by eId, citations that resolve to the act cited, footnotes separated from the text, FRBR metadata. Checked against an independent extractor on six Swiss federal acts.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://www.sunholo.com/ailang-parse/akoma-ntoso-parsing.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/design-system.css">
+<link rel="stylesheet" href="css/docparse.css">
+<link rel="stylesheet" href="css/prism.css">
+<link rel="stylesheet" href="css/docs-layout.css">
+<link rel="stylesheet" href="css/components.css">
+<!-- nav:ld -->
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "AILANG Parse", "item": "https://www.sunholo.com/ailang-parse/"}, {"@type": "ListItem", "position": 2, "name": "Docs", "item": "https://www.sunholo.com/ailang-parse/docs.html"}, {"@type": "ListItem", "position": 3, "name": "Formats", "item": "https://www.sunholo.com/ailang-parse/docs.html#formats"}, {"@type": "ListItem", "position": 4, "name": "Akoma Ntoso legislation (LegalDocML)", "item": "https://www.sunholo.com/ailang-parse/akoma-ntoso-parsing.html"}]}</script>
+<!-- /nav:ld -->
+</head>
+<body>
+<div id="header-mount"></div>
+<div class="page">
+<!-- nav:crumbs -->
+  <nav class="dp-crumbs" aria-label="Breadcrumb"><a href="docs.html">Docs</a><span aria-hidden="true">&rsaquo;</span><a href="docs.html#formats">Formats</a><span aria-hidden="true">&rsaquo;</span><span aria-current="page">Akoma Ntoso legislation (LegalDocML)</span></nav>
+<!-- /nav:crumbs -->
+  <section class="hero" style="margin-bottom:32px">
+    <h1 class="reveal"><span class="dp-accent">Akoma Ntoso</span> legislation parsing</h1>
+    <p class="subtitle reveal reveal-delay-1">Akoma Ntoso (OASIS LegalDocML) is the XML that Swiss federal law, EU and UK legislation and many parliaments publish in. AILANG Parse turns it into articles and paragraphs addressed by their <code>eId</code>, citations that point at the act they name, and footnotes kept apart from the text of the law.</p>
+    <div class="dp-hero-ctas reveal reveal-delay-2" style="margin-top:16px;margin-bottom:0">
+      <a href="workbench.html?sample=assets/sample_akn_fedlex.xml" class="dp-btn dp-btn--secondary" style="font-size:12px;padding:8px 18px;text-decoration:none">Try a Fedlex act in Workbench &rarr;</a>
+      <a href="assets/sample_akn_fedlex.xml" download class="dp-btn dp-btn--ghost" style="font-size:12px;padding:8px 16px;text-decoration:none">Download sample &darr;</a>
+    </div>
+  </section>
+  <div class="dp-docs-layout">
+    <aside class="dp-docs-sidebar reveal">
+      <nav>
+        <a href="#structure" class="active">Articles and paragraphs</a>
+        <a href="#citations">Citations</a>
+        <a href="#footnotes">Footnotes</a>
+        <a href="#metadata">Metadata</a>
+        <a href="#checked">How it is checked</a>
+        <a href="#limits">Limits</a>
+        <a href="#usage">CLI &amp; Workbench</a>
+      </nav>
+    </aside>
+    <main class="dp-docs-content">
+      <h2 id="structure">Articles and paragraphs</h2>
+      <p>Any <code>.xml</code> file whose root element is <code>&lt;akomaNtoso&gt;</code> is parsed as legislation, whatever namespace prefix it uses. Each hierarchy element (<code>chapter</code>, <code>section</code>, <code>article</code>, <code>paragraph</code>, <code>item</code> and the rest of the standard's set) becomes a section named by its <code>eId</code>, nested as in the source. The number and heading become one heading, so a reader sees <em>Art. 41b Stelle für die Ausfertigung der biometrischen Ausweise</em>, not a number on one line and a title on another. Tables become real tables.</p>
+      <p>This is article 41b of the Swiss Foreign Nationals and Integration Act (SR 142.20), shortened:</p>
+      <pre><code class="language-json">{
+  "type": "section", "kind": "article", "name": "art_41_b",
+  "blocks": [
+    { "type": "heading", "level": 2,
+      "text": "Art. 41b Stelle für die Ausfertigung der biometrischen Ausweise" },
+    { "type": "section", "kind": "footnote", "blocks": [
+      { "type": "text",
+        "text": "Eingefügt durch Art. 2 Ziff. I des BB vom 18. Juni 2010 (…), in Kraft seit 24. Jan. 2011 (AS 2011 175; BBl 2010 51).",
+        "runs": [ …, { "text": "AS ", "href": "https://fedlex.data.admin.ch/eli/oc/2011/25" }, … ] } ] },
+    { "type": "section", "kind": "paragraph", "name": "art_41_b/para_1",
+      "blocks": [
+        { "type": "heading", "level": 3, "text": "1" },
+        { "type": "text", "text": "Die mit der Ausfertigung von biometrischen Ausweisen betraute Stelle …, dass sie:" },
+        { "type": "section", "kind": "item", "name": "art_41_b/para_1/lbl_a", … } ] } ] }</code></pre>
+
+      <h2 id="citations">Citations point at the act they name</h2>
+      <p>A <code>&lt;ref&gt;</code> becomes a link on the words it covers, inside the paragraph's text, so a citation's position in the text is exact. Where Fedlex gives both, the link is <code>fedlex:rs-uri</code>, the act cited, not <code>href</code>: in SR 142.20, 125 of 1,420 citations have an <code>href</code> pointing at a subject category instead of the act. Links are kept in table cells too.</p>
+      <p>A run of text can carry one link. When a source nests one <code>&lt;ref&gt;</code> inside another, the innermost wins, and when a <code>&lt;ref&gt;</code> has no visible text its target has nothing to attach to. Both cases are counted in the output's <code>warnings</code> rather than dropped silently.</p>
+
+      <h2 id="footnotes">Footnotes stay out of the text</h2>
+      <p>In Fedlex, footnotes (<code>&lt;authorialNote&gt;</code>) carry each provision's amendment history: <em>Eingefügt durch…</em>, <em>Aufgehoben durch…</em>, <em>Fassung gemäss…</em>. They sit inside article numbers and in the middle of sentences, so a plain text extraction mixes the history into the law. Each one is taken out of the text it sits in and placed right after that block as a <code>footnote</code> section, with its own citations as links. Markdown, HTML, Word and Quarto output label it as a footnote.</p>
+      <p>Whitespace is content in this XML: a single space between two inline elements separates two words. It is kept, so <em>particuliers conformément</em> does not become <em>particuliersconformément</em>. Non-breaking spaces inside a sentence (<em>Art.&nbsp;41&nbsp;Abs.&nbsp;2</em>) are kept; at the start or end of a block they are trimmed.</p>
+
+      <h2 id="metadata">Metadata</h2>
+      <p>The document title comes from <code>docTitle</code> (with its footnote removed), <code>created</code> is the date of the act and <code>modified</code> the date of applicability of this version. A leading <code>akn-meta</code> section, named by the work URI, lists the language, the work and expression URIs, the document number and every FRBR date.</p>
+
+      <h2 id="checked">How it is checked</h2>
+      <p>Every test runs through an independent extractor: a short Python program using only the standard library that shares no code with the parser. Both reduce a document to the same sequence (sections by <code>eId</code>, headings, text with its links, footnotes, tables), and the sequences must agree exactly, whitespace included, with no footnote text in the body. CI runs this on a real Fedlex treaty with tables and on edge-case files.</p>
+      <p>Outside CI it passes on six Fedlex files: SR 142.20 in German, French and Italian, the Code of Obligations (SR 220), the Federal Constitution in French (SR 101) and a treaty (SR 0.142.112.681). Together that is 16,425 sections and 7,708 citations with no differences. The 2.2&nbsp;MB Code of Obligations parses in about 4 seconds. Each rule was also tested by breaking it on purpose (leaving footnotes in the text, ignoring <code>rs-uri</code>, dropping the whitespace handling) and confirming that the tests fail.</p>
+
+      <h2 id="limits">Limits</h2>
+      <ul>
+        <li>Tested on Swiss federal law (Fedlex). The parser follows the Akoma Ntoso standard, not a Fedlex-only shape, but EU and UK files have not yet been run through the same check.</li>
+        <li>The parser reports what the text says. It does not decide whether a provision is repealed: <em>Aufgehoben</em> placeholders come through as text for you to interpret.</li>
+        <li>An enclosing citation around another citation keeps only the inner target (reported in <code>warnings</code>).</li>
+      </ul>
+
+      <h2 id="usage">CLI &amp; Workbench</h2>
+      <pre><code class="language-bash">docparse sr142_20_de.xml                       # JSON + Markdown next to the file
+docparse sr142_20_de.xml --convert aig.docx    # Word, footnotes labelled
+docparse fedlex/ --output-dir parsed/          # a folder of acts, compiled once</code></pre>
+      <p>Try <code>sample_akn_fedlex.xml</code>, two articles of SR 142.20 as published, in the <a href="workbench.html?sample=assets/sample_akn_fedlex.xml">online Workbench</a> (<a href="assets/sample_akn_fedlex.xml" download>download sample</a>). It runs in your browser in WebAssembly. Swiss legal texts are in the public domain (URG Art.&nbsp;5).</p>
+<!-- nav:related -->
+      <nav class="dp-format-switch" aria-label="Other formats"><span class="dp-format-switch-label">Other formats</span><a class="dp-chip" href="docx-parsing.html">DOCX</a><a class="dp-chip" href="xlsx-parsing.html">XLSX</a><a class="dp-chip" href="pptx-parsing.html">PPTX</a><a class="dp-chip" href="pdf-parsing.html">PDF</a><a class="dp-chip" href="html-parsing.html">HTML</a><a class="dp-chip" href="email-parsing.html">Email</a><a class="dp-chip" href="odt-parsing.html">ODT</a><a class="dp-chip" href="ods-parsing.html">ODS</a><a class="dp-chip" href="odp-parsing.html">ODP</a><a class="dp-chip" href="epub-parsing.html">EPUB</a><a class="dp-chip" href="latex-parsing.html">LaTeX</a><a class="dp-chip" href="rtf-parsing.html">RTF</a><a class="dp-chip" href="dxf-parsing.html">DXF</a><a class="dp-chip" href="ply-parsing.html">PLY</a><a class="dp-chip" href="idf-parsing.html">IDF</a><a class="dp-chip" href="ifc-step-parsing.html">IFC / STEP</a><a class="dp-chip" href="fcstd-parsing.html">FCStd</a><a class="dp-chip" href="xml-sec-parsing.html">XML / SEC</a><span class="dp-chip dp-chip--here" aria-current="page">Akoma Ntoso</span><a class="dp-chip" href="ics-parsing.html">ICS</a><a class="dp-chip" href="ies-parsing.html">IES</a></nav>
+      <aside class="dp-related" aria-label="Related pages">
+        <h2 id="related">Related pages</h2>
+        <div class="dp-related-grid">
+      <a href="xml-sec-parsing.html" class="dp-doc-card" data-find="ecfr xml &amp; ufgs (.sec) federal regulation xml (ecfr) and ufgs specsintact construction specs as clean clauses and tables. xml ecfr cfr ufgs sec specsintact construction specification regulatory">
+        <div class="dp-doc-card-body">
+          <div class="dp-doc-card-title">eCFR XML &amp; UFGS (.sec)</div>
+          <div class="dp-doc-card-desc">Federal regulation XML (eCFR) and UFGS SpecsIntact construction specs as clean clauses and tables.</div>
+        </div>
+        <span class="dp-doc-card-arrow">&rarr;</span>
+      </a>
+      <a href="html-parsing.html" class="dp-doc-card" data-find="html tables, headings and lists from web pages and email bodies. html web page parsing">
+        <div class="dp-doc-card-body">
+          <div class="dp-doc-card-title">HTML</div>
+          <div class="dp-doc-card-desc">Tables, headings and lists from web pages and email bodies.</div>
+        </div>
+        <span class="dp-doc-card-arrow">&rarr;</span>
+      </a>
+      <a href="workbench.html" class="dp-doc-card" data-find="workbench drop files in your browser and see what comes out. no account. try demo browser wasm playground">
+        <div class="dp-doc-card-body">
+          <div class="dp-doc-card-title">Workbench</div>
+          <div class="dp-doc-card-desc">Drop files in your browser and see what comes out. No account.</div>
+        </div>
+        <span class="dp-doc-card-arrow">&rarr;</span>
+      </a>
+        </div>
+        <p class="dp-related-all"><a href="docs.html">All documentation &rarr;</a></p>
+      </aside>
+<!-- /nav:related -->
+    </main>
+  </div>
+  <div id="footer-mount"></div>
+</div>
+<script src="js/site-data.js"></script>
+<script src="js/components.js"></script>
+<script src="js/prism.min.js"></script>
+<script src="js/prism-ailang.js"></script>
+</body>
+</html>
