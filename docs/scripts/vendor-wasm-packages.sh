@@ -124,6 +124,7 @@ MODULES=(
   "services/ply_parser.ail"
   "services/idf_parser.ail"
   "services/step_ifc_parser.ail"
+  "services/akn_parser.ail"
   "services/xml_spec_parser.ail"
   "services/ics_parser.ail"
   "services/ies_parser.ail"

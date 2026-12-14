@@ -9,6 +9,25 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.70.0](https://github.com/sunholo-data/ailang-parse/compare/v0.69.0...v0.70.0) — 2026-12-14
+
+**Requires AILANG >= 0.61.0** (unchanged; checked on v0.64.1 and v1.0.0). New format: Akoma Ntoso (OASIS LegalDocML 3.0), the XML that Swiss federal law (Fedlex), EU and UK legislation and many parliaments publish in. New exported module: `docparse/services/akn_parser`.
+
+### Added
+- **Akoma Ntoso parser (`akn_parser.ail`):** `.xml` files whose root is `<akomaNtoso>` (any namespace prefix) are parsed as legislation instead of falling through the generic XML walk, which kept no `eId`, no reference target and no footnote. Hierarchy elements (`chapter`, `section`, `article`, `paragraph`, `item`, ...) become nested `SectionBlock{kind: <element>, name: <eId>}`; `num` + `heading` become one heading (`Art. 41b Stelle für ...`); text containers become `TextBlock`s whose runs carry `<ref>` link targets in place, so a citation's offset in the text is exact; tables become `TableBlock`s with link targets in cell runs.
+- **Footnotes kept out of the text:** `<authorialNote>` (in Fedlex: the amendment history, "Eingefügt durch ...", "Aufgehoben durch ...") is removed from the text it sits in and emitted right after that block as `SectionBlock{kind: "footnote"}`, the kind DOCX footnotes already use, so Markdown, HTML, DOCX and Quarto output label it as a footnote.
+- **Citations name the act cited:** a link target is `fedlex:rs-uri` when present, else `href` — in Fedlex the `href` of 125 of 1,420 citations in SR 142.20 points at a taxonomy category, not the act.
+- **Metadata from FRBR:** title from `docTitle`, `created` = date of the document, `modified` = date of applicability, plus a leading `SectionBlock{kind: "akn-meta", name: <work URI>}` with language, work and expression URIs, document number and every FRBR date.
+- **Warnings, not silent loss:** nested `<ref>` (only the innermost target fits a run) and `<ref>` with no visible text are counted in `warnings`.
+
+### Fixed
+- **Words glued together in legislation XML:** whitespace between two inline elements (`<i>particuliers</i> <i>conformément</i>`) was dropped by the XML layer; Akoma Ntoso is mixed content, so it is now parsed with `xml:space="preserve"` declared on the root (the XML 1.0 §2.10 mechanism).
+
+### Verification
+- `tests/test_akn_parser.sh` (new CI step): a differential gate against `tests/akn_oracle.py`, an independent Python stdlib extractor sharing no code with the parser, on a real Fedlex act (SR 0.142.112.681, with tables) and two edge-case files (nested and empty refs, notes inside numbers, prefixed namespace). Exact agreement is required on `eId` sequence, link targets, all text including whitespace, and no note text in body text.
+- Outside CI, the same gate passes on six Fedlex files (SR 142.20 DE/FR/IT, SR 220 Code of Obligations DE, SR 101 Constitution FR, SR 0.142.112.681 DE): 16,425 sections, 7,708 link targets, 0 text mismatches. SR 220 (2.2 MB) parses in about 4 s.
+- Mutation-tested: keeping notes inline, ignoring `rs-uri`, and dropping the whitespace-preserving parse each fail the test. `aknHeadingLevel` and `aknLocal` are Z3-verified; `aknCollapse` is test-only (its contract is outside what Z3 can decide).
+
 ## [v0.69.0](https://github.com/sunholo-data/ailang-parse/compare/v0.68.1...v0.69.0) — 2026-12-10
 
 **Requires AILANG >= 0.61.0** (unchanged). PPTX embedded workbooks/documents, `--describe` images described in place, and a procurement-tender regression fixture. New exported module: `docparse/services/pptx_package` (CLI-only, so the browser's PPTX bundle does not load the XLSX/DOCX parsers; the Workbench loads them only when a deck actually embeds a package).
