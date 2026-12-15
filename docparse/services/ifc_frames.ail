@@ -9,11 +9,12 @@ module docparse/services/ifc_frames
 -- + y * ay + z * az.
 
 import std/string (trim, split, replace, stringToFloat)
-import std/list (map, filterMap, nth, length as listLength)
+import std/list (map, filterMap, flatMap, nth, range, length as listLength)
+import std/array (fromList as arrayFromList, get as arrayGet)
 import std/math (sqrt, absFloat, round, floatToInt)
 import std/option (Option, Some, None)
-import std/map (lookup as mapLookup)
-import docparse/services/step_p21 (P21File, P21Ent, p21Args, parseRefId, nthStr)
+import std/map (fromList as mapFromList, lookup as mapLookup, toList as mapToList)
+import docparse/services/step_p21 (P21File, P21Ent, p21Args, parseRefId, parseRefList, nthStr)
 
 export type Vec3 = {x: float, y: float, z: float}
 
@@ -141,6 +142,90 @@ pure func placementAt(f: P21File, tok: string, depth: int) -> Option[Frame] =
           _ => None
         }
       }
+  }
+
+-- IfcCartesianTransformationOperator3D (and ...NonUniform) as a frame:
+-- IfcBaseAxis, each axis scaled.
+export pure func operatorFrame(f: P21File, tok: string) -> Option[Frame] =
+  match ent(f, tok) {
+    None => None,
+    Some(e) =>
+      if e.kind != "IFCCARTESIANTRANSFORMATIONOPERATOR3D" && e.kind != "IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM" then None
+      else {
+        let a = p21Args(e)
+        let s1 = match stringToFloat(trim(nthStr(a, 3))) { Some(v) => v, None => 1.0 }
+        let s2 = match stringToFloat(trim(nthStr(a, 5))) { Some(v) => v, None => s1 }
+        let s3 = match stringToFloat(trim(nthStr(a, 6))) { Some(v) => v, None => s1 }
+        let z = match dirRef(f, nthStr(a, 4)) { Some(v) => norm(v), None => vec(0.0, 0.0, 1.0) }
+        let x = firstProjAxis(z, dirRef(f, nthStr(a, 0)))
+        let yRef = match dirRef(f, nthStr(a, 1)) { Some(v) => v, None => vec(0.0, 1.0, 0.0) }
+        let y = norm(sub(sub(yRef, scale(dot(yRef, z), z)), scale(dot(yRef, x), x)))
+        match pointRef(f, nthStr(a, 2), "IFCCARTESIANPOINT") {
+          Some(o) => Some({o: o, ax: scale(s1, x), ay: scale(s2, y), az: scale(s3, z)}),
+          None => None
+        }
+      }
+  }
+
+-- The points of an IfcCartesianPointList2D/3D.
+export pure func coordList(pl: P21Ent) -> [Vec3] {
+  let dim = if pl.kind == "IFCCARTESIANPOINTLIST3D" then 3 else 2
+  let xs = numbersIn(nthStr(p21Args(pl), 0))
+  let n = listLength(xs) / dim
+  let arr = arrayFromList(xs)
+  map(\i. vec(arrayGet(arr, i * dim), arrayGet(arr, i * dim + 1), if dim == 3 then arrayGet(arr, i * dim + 2) else 0.0), range(0, n))
+}
+
+
+-- =====================================================================
+-- Face sets
+-- =====================================================================
+
+-- The vertices of face sets (IfcClosedShell, IfcOpenShell,
+-- IfcConnectedFaceSet) whose faces are bounded by IfcPolyLoops; None when
+-- any face is of another kind. A B-rep shares each vertex between faces,
+-- so each point is read once.
+export pure func shellPoints(f: P21File, shells: [string]) -> Option[[Vec3]] {
+  let ids = flatMap(\tok. shellVertexIds(f, tok), shells)
+  let unique = map(\q. { let (i, _) = q; i }, mapToList(mapFromList(map(\i. (i, true), ids))))
+  let pts = filterMap(\i. pointAt(f, i), unique)
+  if listLength(pts) == listLength(unique) && listLength(pts) > 0 then Some(pts) else None
+}
+
+pure func pointAt(f: P21File, i: int) -> Option[Vec3] =
+  match mapLookup(f.byId, i) {
+    Some(e) => if e.kind == "IFCCARTESIANPOINT" then vecOf(numbersIn(e.raw)) else None,
+    None => None
+  }
+
+-- Vertex ids, read from the raw arguments (a shell, a face, a bound and a
+-- loop each hold one list or reference first); -1 for anything that is not
+-- an IfcFace bounded by IfcPolyLoops.
+pure func shellVertexIds(f: P21File, tok: string) -> [int] =
+  match ent(f, tok) {
+    Some(sh) => flatMap(\fid. faceVertexIds(f, fid), parseRefList(sh.raw)),
+    None => [0 - 1]
+  }
+
+pure func faceVertexIds(f: P21File, fid: int) -> [int] =
+  match mapLookup(f.byId, fid) {
+    Some(fe) => if fe.kind == "IFCFACE" then flatMap(\bid. boundVertexIds(f, bid), parseRefList(fe.raw)) else [0 - 1],
+    None => [0 - 1]
+  }
+
+pure func boundVertexIds(f: P21File, bid: int) -> [int] =
+  match mapLookup(f.byId, bid) {
+    Some(be) => loopVertexIds(f, parseRefList(be.raw)),
+    None => [0 - 1]
+  }
+
+pure func loopVertexIds(f: P21File, refs: [int]) -> [int] =
+  match refs {
+    lid :: _ => match mapLookup(f.byId, lid) {
+      Some(le) => if le.kind == "IFCPOLYLOOP" then parseRefList(le.raw) else [0 - 1],
+      None => [0 - 1]
+    },
+    [] => [0 - 1]
   }
 
 -- =====================================================================

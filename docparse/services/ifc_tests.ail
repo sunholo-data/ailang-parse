@@ -1,0 +1,59 @@
+module docparse/services/ifc_tests
+
+-- Inline tests for ifc_geometry that read whole IFC fragments. They live in
+-- their own module, not in the browser's module set: in the pinned browser
+-- runtime the information-flow analysis of one function calling bodyBox
+-- this many times exceeds its work budget.
+
+import std/option (Some, None)
+import docparse/services/step_p21 (p21Read)
+import docparse/services/ifc_frames (identityFrame, worldPlacement, vecText)
+import docparse/services/ifc_geometry (BodyBox, bodyBox)
+
+pure func bodyText(b: BodyBox) -> string =
+  match b.box {
+    Some(bx) => "${vecText(bx.lo)}..${vecText(bx.hi)} ${b.note}",
+    None => "none ${b.note}"
+  }
+
+-- A placement chain with a turned parent; an extrusion over an indexed
+-- polycurve; a rectangle reached through a mapped item (origin, then a
+-- scaled target); a circle, its position turned 45 degrees, extruded
+-- along a slanted direction; an item of a
+-- kind with no box; a Representation that is not a product shape; a disk
+-- swept along a line; a faceted B-rep (one face with two bounds, the inner
+-- listed first); a surface model with a
+-- face bounded by an edge loop (no box).
+pure func geometryFixture() -> string =
+  "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((10.,0.,0.));\n#2=IFCDIRECTION((0.,0.,1.));\n#3=IFCDIRECTION((0.,1.,0.));\n#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);\n#5=IFCLOCALPLACEMENT($,#4);\n#6=IFCCARTESIANPOINT((5.,0.,1.));\n#7=IFCAXIS2PLACEMENT3D(#6,$,$);\n#8=IFCLOCALPLACEMENT(#5,#7);\n#9=IFCCARTESIANPOINTLIST2D(((0.,0.),(4.,0.),(4.,2.),(0.,2.)));\n#10=IFCINDEXEDPOLYCURVE(#9,$,.F.);\n#11=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#10);\n#12=IFCEXTRUDEDAREASOLID(#11,$,#2,3.);\n#13=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#12));\n#14=IFCPRODUCTDEFINITIONSHAPE($,$,(#13));\n#15=IFCRECTANGLEPROFILEDEF(.AREA.,$,#17,2.,1.);\n#16=IFCCARTESIANPOINT((1.,1.));\n#17=IFCAXIS2PLACEMENT2D(#16,$);\n#18=IFCEXTRUDEDAREASOLID(#15,$,#2,0.5);\n#19=IFCREPRESENTATIONMAP(#7,#20);\n#20=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#18));\n#21=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,2.,$);\n#22=IFCMAPPEDITEM(#19,#21);\n#23=IFCSHAPEREPRESENTATION($,'Body','MappedRepresentation',(#22));\n#24=IFCPRODUCTDEFINITIONSHAPE($,$,(#23));\n#25=IFCCIRCLEPROFILEDEF(.AREA.,$,#62,1.5);\n#26=IFCDIRECTION((1.,0.,1.));\n#27=IFCEXTRUDEDAREASOLID(#25,$,#26,5.656854249492381);\n#28=IFCSHAPEREPRESENTATION($,'Axis','Curve3D',(#10));\n#29=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#27,#12));\n#30=IFCPRODUCTDEFINITIONSHAPE($,$,(#28,#29));\n#31=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#12,#27);\n#32=IFCSHAPEREPRESENTATION($,'Body','Clipping',(#31));\n#33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));\n#34=IFCPRODUCTDEFINITIONSHAPE($,$,(#28));\n#35=IFCCARTESIANPOINT((0.,0.,0.));\n#36=IFCCARTESIANPOINT((10.,0.,0.));\n#37=IFCPOLYLINE((#35,#36));\n#38=IFCSWEPTDISKSOLID(#37,1.,$,$,$);\n#39=IFCSHAPEREPRESENTATION($,'Body','AdvancedSweptSolid',(#38));\n#40=IFCPRODUCTDEFINITIONSHAPE($,$,(#39));\n#41=IFCCARTESIANPOINT((0.,0.,5.));\n#42=IFCCARTESIANPOINT((2.,0.,5.));\n#43=IFCCARTESIANPOINT((0.,3.,7.));\n#44=IFCPOLYLOOP((#41,#42,#43));\n#45=IFCFACEOUTERBOUND(#44,.T.);\n#46=IFCFACE((#48,#45));\n#47=IFCPOLYLOOP((#35,#36,#41));\n#48=IFCFACEBOUND(#47,.T.);\n#49=IFCFACE((#48));\n#50=IFCCLOSEDSHELL((#46));\n#51=IFCFACETEDBREP(#50);\n#52=IFCSHAPEREPRESENTATION($,'Body','Brep',(#51));\n#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#52));\n#54=IFCEDGELOOP((#35));\n#55=IFCFACEOUTERBOUND(#54,.T.);\n#56=IFCFACE((#55));\n#57=IFCCONNECTEDFACESET((#46,#56));\n#58=IFCFACEBASEDSURFACEMODEL((#57));\n#59=IFCSHAPEREPRESENTATION($,'Body','SurfaceModel',(#58));\n#60=IFCPRODUCTDEFINITIONSHAPE($,$,(#59));\n#61=IFCDIRECTION((1.,1.));\n#62=IFCAXIS2PLACEMENT2D(#63,#61);\n#63=IFCCARTESIANPOINT((0.,0.));\nENDSEC;\nEND-ISO-10303-21;\n"
+
+export pure func testGeometry() -> [string]
+  tests [((), [
+    "10000,5000,1000",
+    "8000,5000,1000..10000,9000,4000 IFCEXTRUDEDAREASOLID",
+    "20000,1000,2000..24000,3000,3000 IFCMAPPEDITEM",
+    "-1500,-1500,0..5500,2000,4000 IFCEXTRUDEDAREASOLID x2",
+    "none unsupported: IFCBOOLEANCLIPPINGRESULT",
+    "none no Body representation",
+    "none no shape",
+    "none",
+    "0,-1000,-1000..10000,1000,1000 IFCSWEPTDISKSOLID",
+    "0,0,0..10000,3000,7000 IFCFACETEDBREP",
+    "none unsupported: IFCFACEBASEDSURFACEMODEL faces"
+  ])]
+{
+  let f = p21Read(geometryFixture())
+  let world = match worldPlacement(f, "#8") { Some(fr) => fr, None => identityFrame() }
+  [vecText(world.o),
+   bodyText(bodyBox(f, "#14", world)),
+   bodyText(bodyBox(f, "#24", identityFrame())),
+   bodyText(bodyBox(f, "#30", identityFrame())),
+   bodyText(bodyBox(f, "#33", identityFrame())),
+   bodyText(bodyBox(f, "#34", identityFrame())),
+   bodyText(bodyBox(f, "#13", identityFrame())),
+   match worldPlacement(f, "#4") { Some(_) => "placed", None => "none" },
+   bodyText(bodyBox(f, "#40", identityFrame())),
+   bodyText(bodyBox(f, "#53", identityFrame())),
+   bodyText(bodyBox(f, "#60", identityFrame()))]
+}
+
