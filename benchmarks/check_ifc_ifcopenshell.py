@@ -30,7 +30,12 @@ For each pair it requires:
     origin and rotation;
   - each storey placed relative to its building's placement;
   - each property set attached (once) to the object the spec puts it on,
-    with each property's value and IFC value type.
+    with each property's value and IFC value type. A derived value
+    ("derive" in the spec) is computed here from ifcopenshell's reading of
+    the file, not from the spec: footprint_area is the tessellated body's
+    volume over its height (m^2), height the body's z extent (file length
+    unit), gross_floor_area footprint_area x the building's storeys below
+    the body's top (1 when it has none).
 
 --compare-parse checks the parser's "ifc-geometry" table (`docparse
 model.ifc --output-dir DIR` writes DIR/model.ifc.json) against ifcopenshell,
@@ -65,6 +70,7 @@ import ifcopenshell.util.unit
 import ifcopenshell.validate
 
 TOL = 1e-6  # in metres, after the file's unit scale
+DERIVED = []  # (where, ifcopenshell's value, the file's value) per derived property
 
 
 def gid(project, path):
@@ -117,7 +123,20 @@ def check_value(where, prop, spec_prop):
     return None if ok else f"{where}: value {got!r}, spec gives {want!r}"
 
 
-def check_psets(problems, obj, path, spec_psets, project):
+def derived_value(name, geo):
+    """The value of a derive rule, from ifcopenshell's reading of the building."""
+    if geo is None:
+        return None
+    if name == "footprint_area":
+        return geo["area_m2"]
+    if name == "height":
+        return geo["height"]
+    if name == "gross_floor_area":
+        return geo["area_m2"] * (geo["floors"] if geo["has_storeys"] else 1)
+    return None
+
+
+def check_psets(problems, obj, path, spec_psets, project, geo=None):
     rels = [r for r in obj.IsDefinedBy if r.is_a("IfcRelDefinesByProperties")]
     names = [r.RelatingPropertyDefinition.Name for r in rels]
     if names != list(spec_psets):
@@ -138,34 +157,42 @@ def check_psets(problems, obj, path, spec_psets, project):
             if not got[name].is_a("IfcPropertySingleValue"):
                 problems.append(f"{where}.{name}: {got[name].is_a()}, not IfcPropertySingleValue")
                 continue
+            if "derive" in sp:
+                want = derived_value(sp["derive"], geo)
+                if want is None:
+                    problems.append(f"{where}.{name}: cannot derive {sp['derive']} from the file")
+                    continue
+                sp = {"type": sp["type"], "value": want}
+                DERIVED.append((f"{where}.{name}", sp["value"], got[name].NominalValue.wrappedValue if got[name].NominalValue else None))
             d = check_value(f"{where}.{name}", got[name], sp)
             if d:
                 problems.append(d)
 
 
 def check_body(problems, f, b, path, spec_b, site_lp, scale, site_matrix):
+    """Check a building's body; return what derived values are computed from."""
     lp = b.ObjectPlacement
     if lp is None or not lp.is_a("IfcLocalPlacement"):
         problems.append(f"{path}: ObjectPlacement is {lp.is_a() if lp else None}, not IfcLocalPlacement")
-        return
+        return None
     if lp.PlacementRelTo != site_lp:
         problems.append(f"{path}: placement is not relative to the site's")
     pds = b.Representation
     if pds is None or not pds.is_a("IfcProductDefinitionShape"):
         problems.append(f"{path}: Representation is {pds.is_a() if pds else None}, not IfcProductDefinitionShape")
-        return
+        return None
     reps = pds.Representations
     if len(reps) != 1 or (reps[0].RepresentationIdentifier, reps[0].RepresentationType) != ("Body", "SweptSolid"):
         problems.append(f"{path}: representations {[(r.RepresentationIdentifier, r.RepresentationType) for r in reps]}")
-        return
+        return None
     items = reps[0].Items
     if len(items) != 1 or not items[0].is_a("IfcExtrudedAreaSolid"):
         problems.append(f"{path}: body items {[i.is_a() for i in items]}")
-        return
+        return None
     prof = items[0].SweptArea
     if not prof.is_a("IfcArbitraryClosedProfileDef") or not prof.OuterCurve.is_a("IfcPolyline"):
         problems.append(f"{path}: swept area {prof.is_a()}")
-        return
+        return None
     ring = prof.OuterCurve.Points
     if ring[0] != ring[-1] or len(ring) != len(spec_b["footprint"]) + 1:
         problems.append(f"{path}: polyline of {len(ring)} points is not the footprint closed")
@@ -175,7 +202,7 @@ def check_body(problems, f, b, path, spec_b, site_lp, scale, site_matrix):
         world = ifcopenshell.geom.create_shape(settings(True), b)
     except Exception as e:  # noqa: BLE001 - report any tessellation failure
         problems.append(f"{path}: tessellation failed: {e}")
-        return
+        return None
     v = local.geometry.verts
     fp = [(x * scale, y * scale) for x, y in spec_b["footprint"]]
     z0, z1 = (z * scale for z in spec_b["z"])
@@ -204,6 +231,11 @@ def check_body(problems, f, b, path, spec_b, site_lp, scale, site_matrix):
         want = (min(p[axis] for p in moved), max(p[axis] for p in moved))
         if abs(got[0] - want[0]) > wtol or abs(got[1] - want[1]) > wtol:
             problems.append(f"{path}: world {'xyz'[axis]} range {got}, site placement gives {want}")
+    height_m = max(zs) - min(zs)
+    storeys = [o for r in b.IsDecomposedBy for o in r.RelatedObjects if o.is_a("IfcBuildingStorey")]
+    top = max(zs) / scale  # in file units, local to the building
+    return {"area_m2": vol / height_m, "height": height_m / scale, "has_storeys": bool(storeys),
+            "floors": sum(1 for st in storeys if st.Elevation < top - 1e-9 * max(1.0, abs(top)))}
 
 
 def check(spec_path, ifc_path):
@@ -285,7 +317,7 @@ def check(spec_path, ifc_path):
         if b.GlobalId != gid(project_name, path):
             problems.append(f"{path}: GlobalId {b.GlobalId}, spec path gives {gid(project_name, path)}")
         before = len(problems)
-        check_body(problems, f, b, path, sb, site_lp, scale, site_matrix)
+        geo = check_body(problems, f, b, path, sb, site_lp, scale, site_matrix)
         bodies += len(problems) == before
         storeys = [o for r in b.IsDecomposedBy for o in r.RelatedObjects]
         want_storeys = sb.get("storeys", [])
@@ -303,7 +335,7 @@ def check(spec_path, ifc_path):
                 want_z = origin[2] + want_storeys[k]["elevation"]
                 if abs(z - want_z) > 1e-6 * max(1.0, abs(want_z)):
                     problems.append(f"{path}.storeys[{k}]: placed at z {z}, want {want_z}")
-        check_psets(problems, b, path, sb.get("psets", {}), project_name)
+        check_psets(problems, b, path, sb.get("psets", {}), project_name, geo)
     if len(f.by_type("IfcBuildingStorey")) != sum(len(b.get("storeys", [])) for b in spec["buildings"]):
         problems.append("storeys outside the buildings' aggregations")
     return report(ifc_path, problems, rooted, bodies, len(spec["buildings"]))
@@ -444,6 +476,10 @@ def main(argv):
         return 2
     run = compare_parse if compare else check
     results = [run(pairs[i], pairs[i + 1]) for i in range(0, len(pairs), 2)]
+    if DERIVED:
+        print(f"  derived values ({len(DERIVED)}): the file's value, and ifcopenshell's reading of the geometry:")
+        for where, want, got in DERIVED:
+            print(f"       {where} = {got!r} (ifcopenshell: {want!r})")
     return 0 if all(results) else 1
 
 

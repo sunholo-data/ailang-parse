@@ -147,6 +147,11 @@ fi
 # The spec path each BIM refusal must name.
 bim_refusal_path() {
   case "$1" in
+    derive_no_floor)             echo 'buildings[0].psets.Areas.GrossFloorArea.derive' ;;
+    derive_on_site)              echo 'site.psets.Areas.SiteArea.derive' ;;
+    derive_type_mismatch)        echo 'buildings[0].psets.Areas.Height.type' ;;
+    derive_unknown)              echo 'buildings[0].psets.Areas.Volume.derive' ;;
+    derive_with_value)           echo 'buildings[0].psets.Areas.GrossFloorArea' ;;
     duplicate_building_name)     echo 'buildings[1].name' ;;
     duplicate_key)               echo 'buildings[0].z' ;;
     duplicate_storey_name)       echo 'buildings[0].storeys[1].name' ;;
