@@ -61,17 +61,21 @@
       <table class="dp-config-table">
         <thead><tr><th>DXF Section</th><th>Extracted Data</th><th>Output Block</th></tr></thead>
         <tbody>
-          <tr><td><code>HEADER</code></td><td><code>$ACADVER</code> (AutoCAD version), <code>$INSUNITS</code> (decoded units), <code>$EXTMIN</code>/<code>$EXTMAX</code> extents</td><td><code>SectionBlock("drawing-header")</code> + <code>TableBlock</code></td></tr>
+          <tr><td><code>HEADER</code></td><td><code>$ACADVER</code> (AutoCAD version), <code>$INSUNITS</code> (decoded units), <code>$EXTMIN</code>/<code>$EXTMAX</code> extents (when the header leaves them unset, the extents of the entity points, labelled as such)</td><td><code>SectionBlock("drawing-header")</code> + <code>TableBlock</code></td></tr>
           <tr><td><code>BLOCKS</code> &amp; <code>INSERT</code>+<code>ATTRIB</code></td><td>Title-block metadata (sheet, title, author, revision, status), equipment schedules, unattributed block counts, static block text (e.g. <code>SUPERSEDED</code> watermarks)</td><td><code>SectionBlock("drawing-inserts")</code> + <code>TableBlock</code></td></tr>
-          <tr><td><code>TEXT</code> / <code>MTEXT</code> / <code>MULTILEADER</code></td><td>Callout notes grouped by layer, sorted top-to-bottom / left-to-right, with DXF escapes stripped (<code>\P</code>, <code>%%c</code>&rarr;&Oslash;, <code>%%d</code>&rarr;&deg;, <code>%%p</code>&rarr;&plusmn;, <code>\f...;</code>, stacked fractions <code>\S1#2;</code>)</td><td><code>SectionBlock("drawing-annotations")</code> + <code>TextBlock</code></td></tr>
+          <tr><td><code>TEXT</code> / <code>MTEXT</code> / <code>MULTILEADER</code></td><td>Callout notes grouped by layer, sorted top-to-bottom / left-to-right. <code>TEXT</code> is plain text (backslashes, braces and spaces kept); MTEXT inline codes are stripped (<code>\P</code>, <code>\f...;</code>, stacked fractions <code>\S1#2;</code>). Both decode <code>\U+XXXX</code> and the <code>%%</code> codes (<code>%%c</code>&rarr;&Oslash;, <code>%%d</code>&rarr;&deg;, <code>%%p</code>&rarr;&plusmn;, <code>%%%</code>&rarr;%)</td><td><code>SectionBlock("drawing-annotations")</code> + <code>TextBlock</code></td></tr>
           <tr><td><code>DIMENSION</code></td><td>Rendered measurements with <code>&lt;&gt;</code> placeholder substitution (e.g. <code>&lt;&gt; TYP.</code> + <code>42: 12.5</code> &rarr; <code>12.5 TYP.</code>)</td><td><code>SectionBlock("drawing-dimensions")</code> + <code>TableBlock</code></td></tr>
           <tr><td><code>TABLES:LAYER</code> &amp; Geometry</td><td>Layer state (On/Off/Frozen/Locked), color, linetype, entity counts, and per-layer <code>(minX, minY) .. (maxX, maxY)</code> bounding boxes</td><td><code>SectionBlock("drawing-layers")</code> + <code>TableBlock</code></td></tr>
+          <tr><td><code>ENTITIES</code> (opt-in, <code>--dxf-entities</code>, CLI only)</td><td>One row per entity: handle, type, layer, points, closed flag, length (polyline perimeter with bulge arcs), area (closed polylines, circles), radius, text height, rotation, text or block name</td><td><code>SectionBlock("drawing-entities")</code> + <code>TableBlock</code></td></tr>
         </tbody>
       </table>
 
       <h2 id="usage">CLI &amp; Offline Usage</h2>
       <pre><code class="language-bash"># Parse an ASCII DXF drawing to Markdown
 docparse mechanical_plan.dxf --convert mechanical_plan.md
+
+# Add the per-entity geometry table (coordinates, lengths, areas, text)
+docparse mechanical_plan.dxf --dxf-entities
 
 # Confined offline conversion ({IO, FS} only — no AI, no network, no subprocess)
 ailang run --entry main --caps IO,FS \

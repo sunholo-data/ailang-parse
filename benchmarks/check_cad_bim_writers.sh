@@ -8,7 +8,10 @@
 #   2. a second conversion gives identical bytes (byte-reproducible);
 #   3. ezdxf loads it with no warnings, audit() reports zero errors AND zero
 #      fixes, and the layers, units and entities match the spec
-#      (benchmarks/check_dxf_ezdxf.py).
+#      (benchmarks/check_dxf_ezdxf.py);
+#   4. the parser's --dxf-entities table matches ezdxf's reading of it, and
+#      of the fixtures data/test_files/cad/*.dxf
+#      (benchmarks/check_dxf_entities_ezdxf.py).
 # For every spec under data/test_files/cad/refusals/: the conversion exits
 # non-zero, names the spec path of the problem, and writes no file.
 #
@@ -64,6 +67,29 @@ if [ ${#pairs[@]} -gt 0 ]; then
     pass=$((pass + ${#pairs[@]} / 2))
   else
     fail=$((fail + 1))
+  fi
+fi
+
+# The parser's per-entity table (--dxf-entities) against ezdxf's own reading
+# of the same files: every generated drawing, plus the ezdxf-made fixtures
+# under data/test_files/cad/*.dxf (bulges, arcs, MTEXT, INSERT, TEXT codes;
+# benchmarks/make_dxf_geometry_fixture.py writes geometry_sample.dxf).
+echo "DXF: --dxf-entities agrees with ezdxf"
+dxfs=()
+for ((i = 1; i < ${#pairs[@]}; i += 2)); do dxfs+=("${pairs[$i]}"); done
+for f in "$ROOT"/data/test_files/cad/*.dxf; do [ -f "$f" ] && dxfs+=("$f"); done
+if [ ${#dxfs[@]} -gt 0 ]; then
+  mkdir -p "$OUT/entities"
+  if log=$("$ROOT/bin/docparse" "${dxfs[@]}" --dxf-entities --output-dir "$OUT/entities" 2>&1); then
+    eargs=()
+    for f in "${dxfs[@]}"; do eargs+=("$f" "$OUT/entities/$(basename "$f").json"); done
+    if (cd "$ROOT" && uv run --quiet --no-project --with ezdxf python -I benchmarks/check_dxf_entities_ezdxf.py "${eargs[@]}"); then
+      pass=$((pass + ${#dxfs[@]}))
+    else
+      fail=$((fail + 1))
+    fi
+  else
+    bad "--dxf-entities parse failed" "$log"
   fi
 fi
 

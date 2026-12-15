@@ -8,7 +8,7 @@ import std/option (Some, None, isSome)
 import std/bytes (fromBase64)
 import std/result (Result, Ok, Err)
 import docparse/types/document (Block, TextBlock, TableCell, SectionBlock, ParsedDocument, ExtractionResult, DocMetadata, emptyMetadata, simpleCell, mergedCell, spanCell, cellText, countBlocks, filterHeadings, filterTables, filterImages, filterSections)
-import docparse/services/orchestrator (parseDocument, ParseOptions)
+import docparse/services/orchestrator (parseDocument, ParseOptions, ParseOutcome)
 import docparse/services/blocks_loader (loadBlocksDocument, isBlocksDocument)
 import docparse/services/format_router (detectFormat, getExtension, officeType, strategyDescription, needsAI, resolveFormat)
 import docparse/services/docx_parser (parseDocx, parseDocxMetadata, parseDocxImages, parseDocxHeaders, parseDocxFooters, parseDocxFootnotes, parseDocxEndnotes, parseDocxComments, parseDocxWithComments)
@@ -44,6 +44,7 @@ import docparse/services/odp_generator (generateOdpResult)
 import docparse/services/ods_generator (generateOdsResult)
 import docparse/services/qmd_generator (generateQmd)
 import docparse/services/dxf_writer (isCadSpecFile, writeDxfFromSpec)
+import docparse/services/dxf_entities (dxfEntityBlocks)
 import docparse/services/ifc_writer (isBimSpecFile, writeIfcFromSpec)
 import docparse/services/ai_generator (aiGenerateBlocks)
 import docparse/services/xml_helpers (xmlEscape)
@@ -54,7 +55,7 @@ import docparse/services/a2ui_formatter (documentToA2UI, blocksToA2UINodes, conv
 import pkg/sunholo/a2ui/components (A2UINode, renderA2UI)
 import std/xml (parse, findAll, findAllTexts, findAllAttrs, findFirst, getText, getAttr, getChildren, getTag)
 import std/zip (listEntries, readEntry, readEntryBytes)
-import std/ai (call)
+import std/ai (call, AIError)
 import std/io (println, exit)
 import std/math (intToFloat, floatToInt)
 import std/env (getArgs, getEnvOr)
@@ -220,7 +221,8 @@ export func main() -> () ! {IO @limit=50000, FS @limit=5000, AI @limit=200, Env,
       extractImages: true,
       threaded: hasFlag(args, "--threaded") || getEnvOr("DOCPARSE_THREADED", "") == "1",
       projectRoot: getEnvOr("DOCPARSE_PROJECT_ROOT", ""),
-      noAttachmentData: hasFlag(args, "--no-attachment-data") || getEnvOr("DOCPARSE_NO_ATTACHMENT_DATA", "") == "1"
+      noAttachmentData: hasFlag(args, "--no-attachment-data") || getEnvOr("DOCPARSE_NO_ATTACHMENT_DATA", "") == "1",
+      dxfEntities: hasFlag(args, "--dxf-entities") || getEnvOr("DOCPARSE_DXF_ENTITIES", "") == "1"
     };
     -- Inputs from more than one folder keep their folders below outDir, so
     -- a/Proposal.docx and b/Proposal.docx no longer write the same
@@ -414,10 +416,25 @@ pure func slideConvertOptions(filepath: string, convertTarget: string, opts: Par
     else opts
 }
 
+-- --dxf-entities: a DXF parse gains the per-entity geometry section. Built
+-- here, not in the orchestrator, because dxf_entities is CLI-only (not a
+-- package export).
+func mainWithDxfEntities(r: Result[ParseOutcome, AIError], filepath: string, opts: ParseOptions)
+  -> Result[ParseOutcome, AIError] ! {FS} =
+  match r {
+    Ok(outcome) =>
+      if opts.dxfEntities && outcome.document.format == "dxf" then {
+        let doc = outcome.document;
+        let doc2 = { doc | blocks: concat(doc.blocks, dxfEntityBlocks(readFile(filepath))) };
+        Ok({ outcome | document: doc2 })
+      } else r,
+    Err(e) => Err(e)
+  }
+
 func runParse(filepath: string, opts: ParseOptions, outDir: string, doSummarize: bool, convertTarget: string,
               referenceDoc: string, referenceSection: int, tableStyle: string, slideSize: string, refOpts: DocxRefOptions)
   -> bool ! {IO, FS, AI, Env, Net, Process, Clock} {
-  match parseDocument(filepath, slideConvertOptions(filepath, convertTarget, opts)) {
+  match mainWithDxfEntities(parseDocument(filepath, slideConvertOptions(filepath, convertTarget, opts)), filepath, opts) {
     -- Hard failure: print, write NOTHING. The error text must never become the
     -- document — a caller that gets a file back cannot tell a parse from a
     -- failure, and `ailang run --batch` scores it as a success. The code says
