@@ -1,0 +1,321 @@
+r"""Check docparse-written IFC files against their specs with ifcopenshell (test-time only).
+
+Usage (from check_cad_bim_writers.sh):
+    uv run --no-project --with ifcopenshell==0.9.0.post1 --with pytest \
+        python -I benchmarks/check_ifc_ifcopenshell.py SPEC IFC [SPEC IFC ...]
+
+(pytest is what ifcopenshell's EXPRESS rule executor imports; nothing here
+runs under pytest.)
+
+For each pair it requires:
+  - ifcopenshell.open succeeds and the schema is IFC4;
+  - ifcopenshell.validate (schema: types, cardinalities, inverses, and with
+    express_rules=True the WHERE rules and functions) logs nothing at all;
+  - every rooted entity's GlobalId is distinct, and equals
+    ifcopenshell.guid.compress(sha256("docparse-bim/v1|<project>|<path>")[:32])
+    for the spec path it was written for (an independent derivation);
+  - the units on the project: length metre (MILLI for "mm"), square metre,
+    cubic metre, radian;
+  - the decomposition project > site > buildings > storeys, in spec order,
+    with names decoded exactly (non-ASCII included) and storey elevations;
+  - each building: an IfcLocalPlacement relative to the site's in
+    ObjectPlacement; in Representation an IfcProductDefinitionShape with
+    one 'Body'/'SweptSolid' IfcShapeRepresentation of one
+    IfcExtrudedAreaSolid of an IfcArbitraryClosedProfileDef on a closed
+    IfcPolyline; ifcopenshell.geom tessellates it; in local coordinates its
+    vertices projected on the plan are exactly the footprint's points, its
+    z range is the spec's, and its volume is |footprint area| * height; in
+    world coordinates its bounding box is the footprint moved by the site's
+    origin and rotation;
+  - each storey placed relative to its building's placement;
+  - each property set attached (once) to the object the spec puts it on,
+    with each property's value and IFC value type.
+
+Prints one line per file and exits non-zero if any check fails.
+"""
+
+import hashlib
+import json
+import logging
+import math
+import sys
+
+import ifcopenshell
+import ifcopenshell.geom
+import ifcopenshell.guid
+import ifcopenshell.util.element
+import ifcopenshell.util.placement
+import ifcopenshell.util.shape
+import ifcopenshell.util.unit
+import ifcopenshell.validate
+
+TOL = 1e-6  # in metres, after the file's unit scale
+
+
+def gid(project, path):
+    h = hashlib.sha256(f"docparse-bim/v1|{project}|{path}".encode("utf-8")).hexdigest()
+    return ifcopenshell.guid.compress(h[:32])
+
+
+def area(pts):
+    return 0.5 * sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(pts, pts[1:] + pts[:1]))
+
+
+def settings(world):
+    s = ifcopenshell.geom.settings()
+    try:
+        s.set("use-world-coords", world)
+    except Exception:
+        s.set(s.USE_WORLD_COORDS, world)
+    return s
+
+
+def plan_points(verts):
+    xs, ys = verts[0::3], verts[1::3]
+    out = []
+    for x, y in zip(xs, ys):
+        if not any(abs(x - p[0]) <= 1e-7 and abs(y - p[1]) <= 1e-7 for p in out):
+            out.append((x, y))
+    return out
+
+
+def same_point_set(got, want, tol):
+    return len(got) == len(want) and all(
+        any(abs(g[0] - w[0]) <= tol and abs(g[1] - w[1]) <= tol for g in got) for w in want
+    )
+
+
+def check_value(where, prop, spec_prop):
+    want_type = spec_prop["type"]
+    nv = prop.NominalValue
+    if nv is None or nv.is_a() != want_type:
+        return f"{where}: value type {nv.is_a() if nv else None}, spec gives {want_type}"
+    got, want = nv.wrappedValue, spec_prop["value"]
+    if want_type in ("IfcReal", "IfcLengthMeasure", "IfcAreaMeasure"):
+        ok = isinstance(got, float) and abs(got - float(want)) <= 1e-9 * max(1.0, abs(float(want)))
+    elif want_type == "IfcInteger":
+        ok = isinstance(got, int) and not isinstance(got, bool) and got == want
+    elif want_type == "IfcBoolean":
+        ok = isinstance(got, bool) and got == want
+    else:
+        ok = got == want
+    return None if ok else f"{where}: value {got!r}, spec gives {want!r}"
+
+
+def check_psets(problems, obj, path, spec_psets, project):
+    rels = [r for r in obj.IsDefinedBy if r.is_a("IfcRelDefinesByProperties")]
+    names = [r.RelatingPropertyDefinition.Name for r in rels]
+    if names != list(spec_psets):
+        problems.append(f"{path}: property sets {names}, spec gives {list(spec_psets)}")
+        return
+    for k, (rel, (pname, props)) in enumerate(zip(rels, spec_psets.items())):
+        pset = rel.RelatingPropertyDefinition
+        where = f"{path}.psets.{pname}"
+        if len(rel.RelatedObjects) != 1:
+            problems.append(f"{where}: related to {len(rel.RelatedObjects)} objects, want 1")
+        if pset.GlobalId != gid(project, f"{path}.psets[{k}]") or rel.GlobalId != gid(project, f"{path}.psets[{k}]#rel"):
+            problems.append(f"{where}: GlobalIds not derived from the spec path")
+        got = {p.Name: p for p in pset.HasProperties}
+        if list(got) != list(props):
+            problems.append(f"{where}: properties {list(got)}, spec gives {list(props)}")
+            continue
+        for name, sp in props.items():
+            if not got[name].is_a("IfcPropertySingleValue"):
+                problems.append(f"{where}.{name}: {got[name].is_a()}, not IfcPropertySingleValue")
+                continue
+            d = check_value(f"{where}.{name}", got[name], sp)
+            if d:
+                problems.append(d)
+
+
+def check_body(problems, f, b, path, spec_b, site_lp, scale, site_matrix):
+    lp = b.ObjectPlacement
+    if lp is None or not lp.is_a("IfcLocalPlacement"):
+        problems.append(f"{path}: ObjectPlacement is {lp.is_a() if lp else None}, not IfcLocalPlacement")
+        return
+    if lp.PlacementRelTo != site_lp:
+        problems.append(f"{path}: placement is not relative to the site's")
+    pds = b.Representation
+    if pds is None or not pds.is_a("IfcProductDefinitionShape"):
+        problems.append(f"{path}: Representation is {pds.is_a() if pds else None}, not IfcProductDefinitionShape")
+        return
+    reps = pds.Representations
+    if len(reps) != 1 or (reps[0].RepresentationIdentifier, reps[0].RepresentationType) != ("Body", "SweptSolid"):
+        problems.append(f"{path}: representations {[(r.RepresentationIdentifier, r.RepresentationType) for r in reps]}")
+        return
+    items = reps[0].Items
+    if len(items) != 1 or not items[0].is_a("IfcExtrudedAreaSolid"):
+        problems.append(f"{path}: body items {[i.is_a() for i in items]}")
+        return
+    prof = items[0].SweptArea
+    if not prof.is_a("IfcArbitraryClosedProfileDef") or not prof.OuterCurve.is_a("IfcPolyline"):
+        problems.append(f"{path}: swept area {prof.is_a()}")
+        return
+    ring = prof.OuterCurve.Points
+    if ring[0] != ring[-1] or len(ring) != len(spec_b["footprint"]) + 1:
+        problems.append(f"{path}: polyline of {len(ring)} points is not the footprint closed")
+
+    try:
+        local = ifcopenshell.geom.create_shape(settings(False), b)
+        world = ifcopenshell.geom.create_shape(settings(True), b)
+    except Exception as e:  # noqa: BLE001 - report any tessellation failure
+        problems.append(f"{path}: tessellation failed: {e}")
+        return
+    v = local.geometry.verts
+    fp = [(x * scale, y * scale) for x, y in spec_b["footprint"]]
+    z0, z1 = (z * scale for z in spec_b["z"])
+    tol = TOL * max(1.0, max(abs(c) for p in fp for c in p))
+    if not same_point_set(plan_points(v), fp, tol):
+        problems.append(f"{path}: plan vertices {sorted(plan_points(v))}, footprint {sorted(fp)}")
+    zs = v[2::3]
+    if abs(min(zs) - z0) > tol or abs(max(zs) - z1) > tol:
+        problems.append(f"{path}: z range [{min(zs)}, {max(zs)}], spec gives [{z0}, {z1}]")
+    vol = ifcopenshell.util.shape.get_volume(local.geometry)
+    want_vol = abs(area(fp)) * (z1 - z0)
+    if abs(vol - want_vol) > 1e-6 * max(1.0, want_vol):
+        problems.append(f"{path}: volume {vol}, footprint area x height gives {want_vol}")
+
+    # World coordinates: the footprint moved by the site's placement.
+    # site_matrix is in the file's units; the tessellation is in metres.
+    wv = world.geometry.verts
+    moved = []
+    for x, y in spec_b["footprint"]:
+        for z in spec_b["z"]:
+            p = site_matrix @ [x, y, z, 1.0]
+            moved.append((p[0] * scale, p[1] * scale, p[2] * scale))
+    wtol = TOL * max(1.0, max(abs(c) for p in moved for c in p))
+    for axis in range(3):
+        got = (min(wv[axis::3]), max(wv[axis::3]))
+        want = (min(p[axis] for p in moved), max(p[axis] for p in moved))
+        if abs(got[0] - want[0]) > wtol or abs(got[1] - want[1]) > wtol:
+            problems.append(f"{path}: world {'xyz'[axis]} range {got}, site placement gives {want}")
+
+
+def check(spec_path, ifc_path):
+    spec = json.load(open(spec_path, encoding="utf-8"))
+    project_name = spec["project"]["name"]
+    problems = []
+    f = ifcopenshell.open(ifc_path)
+    if f.schema != "IFC4":
+        problems.append(f"schema {f.schema}")
+
+    log = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(f, log, express_rules=True)
+    problems += [f"validate: {s.get('level', '')} " + " | ".join(str(s.get("message", s)).split("\n"))[:400]
+                 for s in log.statements]
+
+    rooted = f.by_type("IfcRoot")
+    ids = [e.GlobalId for e in rooted]
+    if len(set(ids)) != len(ids):
+        problems.append("GlobalIds repeat")
+
+    scale = ifcopenshell.util.unit.calculate_unit_scale(f)
+    want_scale = {"m": 1.0, "mm": 0.001}[spec["units"]]
+    if abs(scale - want_scale) > 1e-12:
+        problems.append(f"unit scale {scale}, want {want_scale}")
+
+    projects = f.by_type("IfcProject")
+    sites = f.by_type("IfcSite")
+    if len(projects) != 1 or len(sites) != 1:
+        problems.append(f"{len(projects)} projects and {len(sites)} sites, want 1 and 1")
+        return report(ifc_path, problems, rooted, 0)
+    project, site = projects[0], sites[0]
+    units = sorted(
+        (u.UnitType, u.Prefix, u.Name) for u in project.UnitsInContext.Units if u.is_a("IfcSIUnit")
+    )
+    want_units = sorted([
+        ("LENGTHUNIT", "MILLI" if spec["units"] == "mm" else None, "METRE"),
+        ("AREAUNIT", None, "SQUARE_METRE"),
+        ("VOLUMEUNIT", None, "CUBIC_METRE"),
+        ("PLANEANGLEUNIT", None, "RADIAN"),
+    ])
+    if units != want_units or len(project.UnitsInContext.Units) != 4:
+        problems.append(f"units {units}, want {want_units}")
+    if project.Name != project_name or project.GlobalId != gid(project_name, "project"):
+        problems.append(f"project {project.Name!r} {project.GlobalId}")
+
+    agg = project.IsDecomposedBy
+    if len(agg) != 1 or list(agg[0].RelatedObjects) != [site] or agg[0].GlobalId != gid(project_name, "project#aggregates"):
+        problems.append("project does not aggregate exactly the site")
+    if site.Name != spec["site"]["name"] or site.GlobalId != gid(project_name, "site"):
+        problems.append(f"site {site.Name!r} {site.GlobalId}")
+    site_lp = site.ObjectPlacement
+    if site_lp is None or not site_lp.is_a("IfcLocalPlacement") or site_lp.PlacementRelTo is not None:
+        problems.append("site placement is not an absolute IfcLocalPlacement")
+        return report(ifc_path, problems, rooted, 0)
+    site_matrix = ifcopenshell.util.placement.get_local_placement(site_lp)
+    origin = spec["site"].get("origin", [0, 0, 0]) + [0] * (3 - len(spec["site"].get("origin", [0, 0, 0])))
+    rot = math.radians(spec["site"].get("rotation", 0))
+    # get_local_placement works in the file's units.
+    want_m = [[math.cos(rot), -math.sin(rot), 0, origin[0]],
+              [math.sin(rot), math.cos(rot), 0, origin[1]],
+              [0, 0, 1, origin[2]]]
+    if any(abs(site_matrix[i][j] - want_m[i][j]) > 1e-6 * max(1.0, abs(want_m[i][j])) for i in range(3) for j in range(4)):
+        problems.append(f"site placement matrix {site_matrix.tolist()}, spec gives {want_m}")
+    check_psets(problems, site, "site", spec["site"].get("psets", {}), project_name)
+
+    site_aggs = site.IsDecomposedBy
+    buildings = [o for r in site_aggs for o in r.RelatedObjects]
+    if len(site_aggs) != 1 or site_aggs[0].GlobalId != gid(project_name, "site#aggregates"):
+        problems.append(f"site has {len(site_aggs)} aggregations, want 1 with the derived GlobalId")
+    if [b.Name for b in buildings] != [b["name"] for b in spec["buildings"]] or not all(b.is_a("IfcBuilding") for b in buildings):
+        problems.append(f"site aggregates {[(b.is_a(), b.Name) for b in buildings]}, spec gives {[b['name'] for b in spec['buildings']]}")
+        return report(ifc_path, problems, rooted, 0)
+    if len(f.by_type("IfcBuilding")) != len(buildings):
+        problems.append("buildings outside the site's aggregation")
+
+    bodies = 0
+    for i, (b, sb) in enumerate(zip(buildings, spec["buildings"])):
+        path = f"buildings[{i}]"
+        if b.GlobalId != gid(project_name, path):
+            problems.append(f"{path}: GlobalId {b.GlobalId}, spec path gives {gid(project_name, path)}")
+        before = len(problems)
+        check_body(problems, f, b, path, sb, site_lp, scale, site_matrix)
+        bodies += len(problems) == before
+        storeys = [o for r in b.IsDecomposedBy for o in r.RelatedObjects]
+        want_storeys = sb.get("storeys", [])
+        if [(s.Name, s.Elevation) for s in storeys] != [(s["name"], float(s["elevation"])) for s in want_storeys]:
+            problems.append(f"{path}: storeys {[(s.Name, s.Elevation) for s in storeys]}, spec gives {want_storeys}")
+        if want_storeys and (len(b.IsDecomposedBy) != 1 or b.IsDecomposedBy[0].GlobalId != gid(project_name, f"{path}#aggregates")):
+            problems.append(f"{path}: storey aggregation missing or GlobalId not derived")
+        for k, s in enumerate(storeys):
+            if s.GlobalId != gid(project_name, f"{path}.storeys[{k}]"):
+                problems.append(f"{path}.storeys[{k}]: GlobalId not derived from the spec path")
+            if s.ObjectPlacement is None or s.ObjectPlacement.PlacementRelTo != b.ObjectPlacement:
+                problems.append(f"{path}.storeys[{k}]: not placed relative to its building")
+            else:
+                z = ifcopenshell.util.placement.get_local_placement(s.ObjectPlacement)[2][3]
+                want_z = origin[2] + want_storeys[k]["elevation"]
+                if abs(z - want_z) > 1e-6 * max(1.0, abs(want_z)):
+                    problems.append(f"{path}.storeys[{k}]: placed at z {z}, want {want_z}")
+        check_psets(problems, b, path, sb.get("psets", {}), project_name)
+    if len(f.by_type("IfcBuildingStorey")) != sum(len(b.get("storeys", [])) for b in spec["buildings"]):
+        problems.append("storeys outside the buildings' aggregations")
+    return report(ifc_path, problems, rooted, bodies, len(spec["buildings"]))
+
+
+def report(ifc_path, problems, rooted, bodies, nbuildings=0):
+    name = ifc_path.rsplit("/", 1)[-1]
+    summary = (f"validate (schema + express rules) issues={sum(p.startswith('validate:') for p in problems)}, "
+               f"GlobalIds={len(rooted)} distinct={len(set(e.GlobalId for e in rooted))}, "
+               f"bodies tessellated and matching={bodies}/{nbuildings}")
+    if problems:
+        print(f"  FAIL {name}: {summary}")
+        for p in problems[:10]:
+            print(f"       {p}")
+        return False
+    print(f"  ok   {name}: {summary}")
+    return True
+
+
+def main(argv):
+    if len(argv) < 2 or len(argv) % 2:
+        print(__doc__)
+        return 2
+    logging.getLogger("ifcopenshell").setLevel(logging.ERROR)
+    results = [check(argv[i], argv[i + 1]) for i in range(0, len(argv), 2)]
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

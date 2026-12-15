@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# External conformance for the CAD writer (design D6, v0.71.0 phase 1: DXF).
+# External conformance for the CAD and BIM writers (design D6, v0.71.0
+# phase 1: DXF, phase 2: IFC4).
 #
 # For every spec under data/test_files/cad/*.cad.json:
 #   1. `docparse SPEC --convert OUT.dxf` succeeds (it validates, writes and
@@ -11,8 +12,19 @@
 # For every spec under data/test_files/cad/refusals/: the conversion exits
 # non-zero, names the spec path of the problem, and writes no file.
 #
-# ezdxf is a test-time dependency only, run in an ephemeral uv environment:
+# For every spec under data/test_files/bim/*.bim.json the same, with
+# ifcopenshell instead of ezdxf: open, validate (schema and EXPRESS rules),
+# tessellate every building body and compare it, the spatial tree, GlobalIds
+# and property sets with the spec (benchmarks/check_ifc_ifcopenshell.py).
+# Each refusal under data/test_files/bim/refusals/ must name the exact spec
+# path listed in bim_refusal_path below.
+#
+# ezdxf and ifcopenshell are test-time dependencies only, run in ephemeral uv
+# environments (ifcopenshell pinned: its validator and geometry kernel change
+# between releases; pytest is what its EXPRESS rule executor imports):
 #   uv run --no-project --with ezdxf python -I benchmarks/check_dxf_ezdxf.py
+#   uv run --no-project --with ifcopenshell==0.9.0.post1 --with pytest \
+#     python -I benchmarks/check_ifc_ifcopenshell.py
 #
 # Usage (repo root): bash benchmarks/check_cad_bim_writers.sh
 set -uo pipefail
@@ -66,6 +78,74 @@ for spec in "$ROOT"/data/test_files/cad/refusals/*.cad.json; do
     ok "$name: ${msg#Error generating DXF: }"
   else
     bad "$name: exit $code, file written: $([ -e "$target" ] && echo yes || echo no)" "$log"
+  fi
+done
+
+echo "IFC: generate, reproduce"
+pairs=()
+for spec in "$ROOT"/data/test_files/bim/*.bim.json; do
+  name="$(basename "$spec" .bim.json)"
+  a="$OUT/$name.ifc"
+  b="$OUT/$name.again.ifc"
+  if log=$("$ROOT/bin/docparse" "$spec" --convert "$a" 2>&1) && [ -f "$a" ]; then
+    ok "$name: generated and read back"
+    pairs+=("$spec" "$a")
+  else
+    bad "$name: conversion failed" "$log"
+    continue
+  fi
+  if "$ROOT/bin/docparse" "$spec" --convert "$b" > /dev/null 2>&1 && cmp -s "$a" "$b"; then
+    ok "$name: byte-reproducible ($(wc -c < "$a" | tr -d ' ') bytes)"
+  else
+    bad "$name: second conversion differs"
+  fi
+done
+
+echo "IFC: ifcopenshell open + validate + tessellate"
+if [ ${#pairs[@]} -gt 0 ]; then
+  if (cd "$ROOT" && uv run --quiet --no-project --with ifcopenshell==0.9.0.post1 --with pytest \
+        python -I benchmarks/check_ifc_ifcopenshell.py "${pairs[@]}"); then
+    pass=$((pass + ${#pairs[@]} / 2))
+  else
+    fail=$((fail + 1))
+  fi
+fi
+
+# The spec path each BIM refusal must name.
+bim_refusal_path() {
+  case "$1" in
+    duplicate_building_name)     echo 'buildings[1].name' ;;
+    duplicate_key)               echo 'buildings[0].z' ;;
+    duplicate_storey_name)       echo 'buildings[0].storeys[1].name' ;;
+    footprint_closing_vertex)    echo 'buildings[0].footprint[4]' ;;
+    footprint_collinear)         echo 'buildings[0].footprint' ;;
+    footprint_repeated_vertex)   echo 'buildings[0].footprint[2]' ;;
+    footprint_self_intersecting) echo 'buildings[0].footprint' ;;
+    footprint_two_points)        echo 'buildings[0].footprint' ;;
+    misspelt_key)                echo 'buildings[0].storys' ;;
+    pset_value_type_mismatch)    echo 'buildings[0].psets.Identity.Phase.value' ;;
+    storey_above_building)       echo 'buildings[0].storeys[1].elevation' ;;
+    storey_same_elevation)       echo 'buildings[0].storeys[1].elevation' ;;
+    unknown_format)              echo 'format' ;;
+    unknown_pset_type)           echo 'site.psets.Identity.Code.type' ;;
+    unknown_unit)                echo 'units' ;;
+    zero_height)                 echo 'buildings[1].z' ;;
+    *)                           echo '' ;;
+  esac
+}
+
+echo "IFC: refusals write nothing"
+for spec in "$ROOT"/data/test_files/bim/refusals/*.bim.json; do
+  name="$(basename "$spec" .bim.json)"
+  target="$OUT/refused-$name.ifc"
+  want="$(bim_refusal_path "$name")"
+  log=$("$ROOT/bin/docparse" "$spec" --convert "$target" 2>&1)
+  code=$?
+  msg=$(printf '%s\n' "$log" | grep '^Error generating IFC: ' | head -1)
+  if [ -n "$want" ] && [ $code -ne 0 ] && [ ! -e "$target" ] && [ "${msg#Error generating IFC: "$want": }" != "$msg" ]; then
+    ok "$name: ${msg#Error generating IFC: }"
+  else
+    bad "$name: exit $code, file written: $([ -e "$target" ] && echo yes || echo no), want path '${want:-(none listed)}'" "$log"
   fi
 done
 
