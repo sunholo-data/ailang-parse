@@ -9,7 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
-## Unreleased (v0.71.0)
+## [v0.71.0](https://github.com/sunholo-data/ailang-parse/compare/v0.70.0...v0.71.0) — 2026-12-15
 
 **Requires AILANG >= 1.0.0** (raised from 0.61.0). The writers below use the `?` operator and standard-library functions that AILANG 0.61.0 lacks (`std/string.padLeft`, `std/list.enumerate`, `find`, `groupBy`, `std/result.mapResult`). The CI floor check now builds AILANG v1.0.0. The browser Workbench is unaffected: it does not load the writer.
 
@@ -20,6 +20,12 @@ separately — see `sdks/` for per-SDK changelogs.
   - Output is a pure function of the spec, so the same spec gives the same bytes. Handles come from one counter (`dxfPlan`, Z3-verified), and every entity is owned by the model-space block record.
   - After writing, the file is read back through `parseDxf` and a group-code census. Any difference from the spec in layers, units or per-layer entity counts fails the command and removes the file.
   - `benchmarks/check_cad_bim_writers.sh` loads each fixture in ezdxf 1.4.5 (test-time only): 0 audit errors, 0 fixes, every entity matches the spec, and two runs are byte-identical. 88 inline tests.
+- **IFC4 writer** (`docparse/services/ifc_writer.ail`): `docparse model.json --convert model.ifc` writes an IFC4 STEP file from a `docparse-bim/v1` spec: a project, a site (optional origin and rotation), buildings with a closed footprint and a z range, storeys, and typed property sets on the site and buildings; units `m` or `mm`.
+  - Each building is aggregated under the site, placed relative to it, and has a `Body`/`SweptSolid` representation: an `IfcExtrudedAreaSolid` of its footprint over its z range. Storeys are aggregated under their building. Units are assigned on the project.
+  - Every GlobalId is derived from `docparse-bim/v1|<project name>|<spec path>` (SHA-256, IFC base64), so it is stable across runs and unique in the file. STEP strings are escaped per ISO 10303-21, including `\X2\` for non-ASCII.
+  - Refusals name their spec path: a footprint with fewer than 3 or repeated points, z max not above z min, a storey outside its building's z range, duplicate names, an unknown property type, key, unit or format.
+  - After writing, the file is read back by an entity census and by `step_ifc_parser`; any difference fails the command and removes the file.
+  - `benchmarks/check_ifc_ifcopenshell.py` (ifcopenshell 0.9.0.post1, test-time only): 0 schema and EXPRESS-rule issues on both fixtures, every building body tessellates to its footprint and height (and volume), GlobalIds match an independent derivation, the spatial tree, units and property values and types match the spec. `check_cad_bim_writers.sh` now runs 37 checks (15 DXF, 6 IFC, 16 IFC refusals).
 
 ---
 

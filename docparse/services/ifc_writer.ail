@@ -1,0 +1,1582 @@
+module docparse/services/ifc_writer
+
+-- IFC writer: a `docparse-bim/v1` JSON spec in, an IFC4 STEP physical file
+-- (ISO 10303-21) out. Deterministic and {FS} only, like every generator.
+--
+--   docparse model.bim.json --convert model.ifc
+--
+-- The spec (design_docs/planned/v0_71_0/v0_71_0_dxf_ifc_writers.md, D1):
+--
+--   {"format": "docparse-bim/v1", "units": "m",
+--    "project": {"name": "Campus"},
+--    "site": {"name": "Site", "origin": [0, 0, 0], "rotation": 0,
+--             "psets": {"SiteData": {"Zone": {"type": "IfcLabel", "value": "Z1"}}}},
+--    "buildings": [
+--      {"name": "B1", "footprint": [[10,10],[90,10],[90,60],[10,60]], "z": [0, 12],
+--       "storeys": [{"name": "L1", "elevation": 0}, {"name": "L2", "elevation": 6}],
+--       "psets": {"Layout": {"Phase": {"type": "IfcInteger", "value": 1}}}}]}
+--
+-- `units` is "m" or "mm" (length; area and volume stay square and cubic
+-- metres). `origin` ([x, y] or [x, y, z]) and `rotation` (degrees about z)
+-- place the site; footprints, z ranges and storey elevations are in site
+-- coordinates. Property values carry their IFC type (IfcText, IfcLabel,
+-- IfcIdentifier, IfcInteger, IfcReal, IfcBoolean, IfcLengthMeasure,
+-- IfcAreaMeasure), so the writer never guesses one.
+--
+-- Refuse rather than repair: every problem is an error naming its spec path
+-- (`buildings[1].footprint[4]: ...`), and nothing is written. Unknown and
+-- repeated keys are refused too.
+--
+-- The writer owns the structure, which is what a hand-written IFC gets wrong:
+--   - every rooted entity has its own GlobalId, 22-character IFC base64 of the
+--     first 128 bits of sha256("docparse-bim/v1|<project name>|<spec path>"),
+--     so ids are stable across runs and distinct within a file;
+--   - IfcProject > IfcSite > IfcBuilding > IfcBuildingStorey, each level by
+--     IfcRelAggregates; SI units assigned on the project; one model context
+--     and a 'Body' subcontext;
+--   - each building: an IfcLocalPlacement relative to the site's in the
+--     ObjectPlacement slot, and in the Representation slot an
+--     IfcProductDefinitionShape with one IfcShapeRepresentation
+--     ('Body', 'SweptSolid') holding an IfcExtrudedAreaSolid of an
+--     IfcArbitraryClosedProfileDef on a closed IfcPolyline (first point
+--     repeated by reference), at z[0], depth z[1] - z[0];
+--   - typed property sets, one IfcRelDefinesByProperties each;
+--   - entity ids from one counter, every reference pointing backwards
+--     (the *Plan functions carry the contracts); strings escaped per
+--     ISO 10303-21 (\X2\ / \X4\ for anything outside printable ASCII);
+--     reals always with a decimal point; a fixed header timestamp, so the
+--     same spec gives the same bytes.
+--
+-- Read-back: after writing, the file is parsed again with the existing STEP
+-- parser (schema, project, units, spatial names and elevations, property
+-- values) and censused entity by entity (id order, backward references,
+-- GlobalIds, placements, body chain, aggregation, typed property sets). Any
+-- difference fails the conversion and the file is removed.
+
+import std/string (length, join, chars, charCode, padLeft, toUpper, trim, substring, startsWith, endsWith, split, stringToInt, find as strFind)
+import std/list (map, flatMap, mapAccumL, enumerate, foldl, filter, any, all, find, findIndex, nth, reverse, range, take, zip, length as listLength)
+import std/json (Json, decode, get, keys, asArray, asNumber, asString, asObject, getString, JInt, JBool, JString, JNumber, JNull, JArray, JObject)
+import std/math (round, floatToInt, absFloat, sin, cos, PI)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err, mapResult)
+import std/fs (writeFile, readFile, removeFile)
+import std/crypto (sha256Hex)
+import std/map as M
+import docparse/services/step_ifc_parser (parseIfc, decodeStepString)
+import docparse/services/dxf_writer (dxfHex, dxfHexValue)
+import docparse/types/document (Block, TableBlock, SectionBlock, TableCell)
+
+-- =====================================================================
+-- Spec types
+-- =====================================================================
+
+export type BimPt = {x: float, y: float}
+
+export type BimValue = VStr(string) | VInt(int) | VNum(float) | VBool(bool) deriving (Eq)
+
+export type BimProp = {name: string, ifcType: string, value: BimValue}
+
+export type BimPset = {name: string, props: [BimProp]}
+
+export type BimStorey = {name: string, elevation: float}
+
+export type BimBuilding = {name: string, footprint: [BimPt], z0: float, z1: float, storeys: [BimStorey], psets: [BimPset]}
+
+export type BimSite = {name: string, ox: float, oy: float, oz: float, rotation: float, psets: [BimPset]}
+
+export type BimSpec = {units: string, project: string, site: BimSite, buildings: [BimBuilding]}
+
+-- =====================================================================
+-- Pure helpers: numbers, strings, GlobalIds
+-- =====================================================================
+
+pure func dropTrailingZeros(s: string) -> string =
+  if length(s) > 1 && endsWith(s, "0") then dropTrailingZeros(substring(s, 0, length(s) - 1)) else s
+
+-- A STEP real: fixed point at 1e-9, trailing zeros dropped, always a decimal
+-- point, never an exponent and never "-0.0".
+export pure func stepReal(x: float) -> string
+  tests [(0.0, "0.0"), (12.0, "12.0"), (1.5, "1.5"), (-2.25, "-2.25"), (0.1, "0.1"),
+         (0.00001, "0.00001"), (-0.0, "0.0"), (-0.0000000001, "0.0"), (0.49999999999999994, "0.5"),
+         (0.0000000000000000612, "0.0"), (123456.7, "123456.7"), (-1000000000.0, "-1000000000.0"),
+         (0.3333333333333, "0.333333333")]
+{
+  let scaled = floatToInt(round(absFloat(x) * 1000000000.0))
+  let whole = scaled / 1000000000
+  let frac = scaled % 1000000000
+  let digits = dropTrailingZeros(padLeft(show(frac), 9, "0"))
+  let sign = if x < 0.0 && scaled > 0 then "-" else ""
+  "${sign}${show(whole)}.${digits}"
+}
+
+pure func stepChar(c: string) -> string {
+  let n = charCode(c)
+  if c == "'" then "''"
+  else if c == "\\" then "\\\\"
+  else if n >= 32 && n <= 126 then c
+  else if n <= 65535 then "\\X2\\${padLeft(dxfHex(n), 4, "0")}\\X0\\"
+  else "\\X4\\${padLeft(dxfHex(n), 8, "0")}\\X0\\"
+}
+
+-- A STEP string literal (ISO 10303-21 7.3.3): apostrophe doubled, backslash
+-- doubled, printable ASCII as is, anything else as \X2\hhhh\X0\ (or
+-- \X4\hhhhhhhh\X0\ beyond U+FFFF).
+export pure func stepString(s: string) -> string
+  tests [("Level 1", "'Level 1'"), ("", "''"), ("Owner's", "'Owner''s'"), ("a\\b", "'a\\\\b'"),
+         ("caf\u{e9}", "'caf\\X2\\00E9\\X0\\'"), ("A\nB", "'A\\X2\\000A\\X0\\B'"),
+         ("\u{1F600}", "'\\X4\\0001F600\\X0\\'"), ("#3 (x, y);", "'#3 (x, y);'")]
+{
+  "'${join("", map(stepChar, chars(s)))}'"
+}
+
+pure func guidAlphabet() -> string = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$"
+
+-- One digit of IFC base64.
+pure func b64(d: int) -> string
+  requires { d >= 0, d < 64 }
+  ensures { length(result) == 1 }
+{
+  substring(guidAlphabet(), d, d + 1)
+}
+
+-- A byte as two IFC base64 digits (the first is 0-3).
+pure func enc2(n: int) -> string
+  requires { n >= 0, n < 256 }
+  ensures { length(result) == 2 }
+{
+  "${b64(n / 64)}${b64(n % 64)}"
+}
+
+-- Three bytes as four IFC base64 digits.
+pure func enc4(n: int) -> string
+  requires { n >= 0, n < 16777216 }
+  ensures { length(result) == 4 }
+{
+  "${b64(n / 262144)}${b64((n / 4096) % 64)}${b64((n / 64) % 64)}${b64(n % 64)}"
+}
+
+pure func hexByteGroup(h: string, a: int, b: int) -> int {
+  let v = dxfHexValue(substring(h, a, b))
+  if v < 0 then 0 else v
+}
+
+-- 32 hexadecimal digits (128 bits) as a 22-character IFC GlobalId: the
+-- first byte as two digits, then five groups of three bytes as four each
+-- (the encoding ifcopenshell.guid.compress uses).
+export pure func ifcGuidFromHex(h: string) -> string
+  tests [("00000000000000000000000000000000", "0000000000000000000000"),
+         ("ffffffffffffffffffffffffffffffff", "3$$$$$$$$$$$$$$$$$$$$$"),
+         ("0123456789abcdef0123456789abcdef", "018qLdYQlDxm4ZHMU9gytl")]
+{
+  let g0 = hexByteGroup(h, 0, 2)
+  let g1 = hexByteGroup(h, 2, 8)
+  let g2 = hexByteGroup(h, 8, 14)
+  let g3 = hexByteGroup(h, 14, 20)
+  let g4 = hexByteGroup(h, 20, 26)
+  let g5 = hexByteGroup(h, 26, 32)
+  if g0 > 255 || g1 > 16777215 || g2 > 16777215 || g3 > 16777215 || g4 > 16777215 || g5 > 16777215 then ""
+  else "${enc2(g0)}${enc4(g1)}${enc4(g2)}${enc4(g3)}${enc4(g4)}${enc4(g5)}"
+}
+
+-- The GlobalId of the entity at `path` in a project's spec.
+export pure func ifcGlobalId(project: string, path: string) -> string
+  tests [(("Campus", "buildings[0]"), "3a0Xv6oaF6Uy1clFSfq87l")]
+{
+  ifcGuidFromHex(substring(sha256Hex("docparse-bim/v1|${project}|${path}"), 0, 32))
+}
+
+-- True when `g` is a well-formed GlobalId: 22 characters of the IFC base64
+-- alphabet, the first 0-3.
+export pure func isIfcGuid(g: string) -> bool
+  tests [("3a0Xv6oaF6Uy1clFSfq87l", true), ("0000000000000000000000", true), ("4000000000000000000000", false),
+         ("3a0Xv6oaF6Uy1clFSfq87", false), ("3a0Xv6oaF6Uy1clFSfq8-l", false)]
+{
+  length(g) == 22
+    && any(\c. c == substring(g, 0, 1), ["0", "1", "2", "3"])
+    && all(\c. strFind(guidAlphabet(), c) >= 0, chars(g))
+}
+
+-- Every GlobalId path a spec's file uses, in file order: project, its
+-- aggregation, site, site property sets (each with its relation), each
+-- building, its storeys, their aggregation, its property sets, and the
+-- site's aggregation of the buildings.
+export pure func gidPaths(spec: BimSpec) -> [string] {
+  let psetPaths = \owner n. flatMap(\k. ["${owner}.psets[${show(k)}]", "${owner}.psets[${show(k)}]#rel"], range(0, n))
+  let bPaths = flatMap(\q. {
+      let (i, b) = q
+      let path = "buildings[${show(i)}]"
+      let ns = listLength(b.storeys)
+      [path] ++ map(\k. "${path}.storeys[${show(k)}]", range(0, ns))
+        ++ (if ns > 0 then ["${path}#aggregates"] else [])
+        ++ psetPaths(path, listLength(b.psets))
+    }, enumerate(spec.buildings))
+  ["project", "site", "project#aggregates"] ++ psetPaths("site", listLength(spec.site.psets)) ++ bPaths ++ ["site#aggregates"]
+}
+
+-- The first pair (earlier, later) of equal elements, if any.
+pure func repeatAt(xs: [string]) -> Option[(int, int)] = repeatFrom(xs, 1)
+
+pure func repeatFrom(xs: [string], i: int) -> Option[(int, int)] =
+  match nth(xs, i) {
+    None => None,
+    Some(x) => match findIndex(\y. y == x, xs) {
+      Some(k) => if k < i then Some((k, i)) else repeatFrom(xs, i + 1),
+      None => repeatFrom(xs, i + 1)
+    }
+  }
+
+-- The GlobalIds of a spec's file are pairwise distinct (and well formed).
+export pure func gidsDistinct(text: string) -> (int, bool, bool)
+  tests [("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\",\"psets\":{\"A\":{\"x\":{\"type\":\"IfcLabel\",\"value\":\"1\"}},\"B\":{\"y\":{\"type\":\"IfcInteger\",\"value\":2}}}},\"buildings\":[{\"name\":\"B1\",\"footprint\":[[0,0],[1,0],[1,1]],\"z\":[0,3],\"storeys\":[{\"name\":\"L1\",\"elevation\":0},{\"name\":\"L2\",\"elevation\":1.5}],\"psets\":{\"C\":{\"z\":{\"type\":\"IfcBoolean\",\"value\":true}}}},{\"name\":\"B2\",\"footprint\":[[2,0],[3,0],[3,1]],\"z\":[0,3]}]}",
+          (15, true, true))]
+{
+  match parseBimSpec(text) {
+    Err(_) => (0, false, false),
+    Ok(spec) => {
+      let ids = map(\p. ifcGlobalId(spec.project, p), gidPaths(spec))
+      (listLength(ids), repeatAt(ids) == None, all(isIfcGuid, ids))
+    }
+  }
+}
+
+-- =====================================================================
+-- Entity id allocation: one counter, every reference pointing backwards
+-- =====================================================================
+
+export type HeadPlan = {
+  origin: int, zDir: int, wcs: int, ctx: int, body: int,
+  len: int, area: int, vol: int, angle: int, units: int, project: int,
+  sitePt: int, siteDir: int, siteAx: int, siteLp: int, site: int, projAgg: int, next: int
+}
+
+-- The fixed head of every file: shared geometry, contexts, units, project,
+-- site placement, site, and the project's aggregation of the site.
+export pure func ifcHeadPlan() -> HeadPlan
+  ensures { result.origin == 1, result.wcs > result.origin, result.ctx > result.wcs, result.body > result.ctx,
+            result.len > result.body, result.area > result.len, result.vol > result.area, result.angle > result.vol,
+            result.units > result.angle, result.project > result.units, result.project > result.ctx,
+            result.sitePt > result.project, result.siteDir > result.sitePt, result.siteAx > result.siteDir,
+            result.siteAx > result.zDir, result.siteLp > result.siteAx, result.site > result.siteLp,
+            result.projAgg > result.site, result.next == result.projAgg + 1, result.zDir > result.origin, result.wcs > result.zDir }
+{
+  {origin: 1, zDir: 2, wcs: 3, ctx: 4, body: 5, len: 6, area: 7, vol: 8, angle: 9, units: 10, project: 11,
+   sitePt: 12, siteDir: 13, siteAx: 14, siteLp: 15, site: 16, projAgg: 17, next: 18}
+}
+
+export type BuildingPlan = {lp: int, pt0: int, poly: int, profile: int, basePt: int, baseAx: int,
+                            solid: int, rep: int, pds: int, building: int, next: int}
+
+-- A building's ids from `start`: placement, nPts footprint points, polyline,
+-- profile, extrusion base, solid, shape representation, product shape,
+-- building.
+export pure func buildingPlan(start: int, nPts: int) -> BuildingPlan
+  requires { start >= 1, start <= 1000000000, nPts >= 3, nPts <= 1000000 }
+  ensures { result.lp == start, result.pt0 == start + 1, result.poly == result.pt0 + nPts,
+            result.profile > result.poly, result.baseAx > result.basePt, result.solid > result.profile,
+            result.solid > result.baseAx, result.rep > result.solid, result.pds > result.rep,
+            result.building > result.pds, result.building > result.lp, result.next == result.building + 1,
+            result.next == start + nPts + 9 }
+{
+  let poly = start + 1 + nPts
+  {lp: start, pt0: start + 1, poly: poly, profile: poly + 1, basePt: poly + 2, baseAx: poly + 3,
+   solid: poly + 4, rep: poly + 5, pds: poly + 6, building: poly + 7, next: poly + 8}
+}
+
+export type StoreyPlan = {pt: int, ax: int, lp: int, storey: int, next: int}
+
+-- A storey's ids from `start`, placed relative to its building's placement.
+export pure func storeyPlan(start: int, buildingLp: int) -> StoreyPlan
+  requires { buildingLp >= 1, start > buildingLp, start <= 1000000000 }
+  ensures { result.pt == start, result.ax > result.pt, result.lp > result.ax, result.lp > buildingLp,
+            result.storey > result.lp, result.next == result.storey + 1, result.next == start + 4 }
+{
+  {pt: start, ax: start + 1, lp: start + 2, storey: start + 3, next: start + 4}
+}
+
+export type PsetPlan = {prop0: int, pset: int, rel: int, next: int}
+
+-- A property set's ids from `start`: nProps properties, the set, and the
+-- relation to its owner (emitted earlier).
+export pure func psetPlan(start: int, nProps: int, owner: int) -> PsetPlan
+  requires { owner >= 1, start > owner, start <= 1000000000, nProps >= 1, nProps <= 1000000 }
+  ensures { result.prop0 == start, result.pset == start + nProps, result.rel == result.pset + 1,
+            result.rel > owner, result.next == result.rel + 1 }
+{
+  {prop0: start, pset: start + nProps, rel: start + nProps + 1, next: start + nProps + 2}
+}
+
+-- =====================================================================
+-- Spec parsing and validation (first error wins, with its spec path)
+-- =====================================================================
+
+pure func sub(path: string, key: string) -> string =
+  if length(path) == 0 then key else "${path}.${key}"
+
+pure func checkKeys(j: Json, allowed: [string], path: string) -> Result[(), string] {
+  let ks = keys(j)
+  match find(\k. not any(\a. a == k, allowed), ks) {
+    Some(k) => Err("${sub(path, k)}: unknown key (allowed: ${join(", ", allowed)})"),
+    None => match repeatAt(ks) {
+      Some((_, i)) => match nth(ks, i) {
+        Some(k) => Err("${sub(path, k)}: key appears more than once"),
+        None => Ok(())
+      },
+      None => Ok(())
+    }
+  }
+}
+
+pure func needObject(j: Json, path: string) -> Result[(), string] =
+  match asObject(j) {
+    Some(_) => Ok(()),
+    None => Err("${if length(path) == 0 then "spec" else path}: must be a JSON object")
+  }
+
+pure func needField(j: Json, key: string, path: string) -> Result[Json, string] =
+  match get(j, key) {
+    Some(v) => Ok(v),
+    None => Err("${sub(path, key)}: required")
+  }
+
+pure func needString(j: Json, key: string, path: string) -> Result[string, string] {
+  let v = needField(j, key, path)?
+  match asString(v) {
+    Some(s) => Ok(s),
+    None => Err("${sub(path, key)}: must be a string")
+  }
+}
+
+-- Names (IfcLabel): non-empty, at most 255 characters.
+export pure func nameError(s: string) -> string
+  tests [("B1", ""), ("", "must not be empty"), ("Caf\u{e9} 'A'", "")]
+{
+  if length(s) == 0 then "must not be empty"
+  else if listLength(chars(s)) > 255 then "must be at most 255 characters"
+  else ""
+}
+
+pure func needName(j: Json, key: string, path: string) -> Result[string, string] {
+  let s = needString(j, key, path)?
+  let e = nameError(s)
+  if length(e) > 0 then Err("${sub(path, key)}: ${e}") else Ok(s)
+}
+
+pure func needArray(j: Json, key: string, path: string) -> Result[[Json], string] {
+  let v = needField(j, key, path)?
+  match asArray(v) {
+    Some(xs) => Ok(xs),
+    None => Err("${sub(path, key)}: must be an array")
+  }
+}
+
+-- Coordinates and values stay within +-1e9: far beyond any real model, and
+-- inside what stepReal prints exactly.
+pure func inRange(x: float) -> bool = absFloat(x) <= 1000000000.0
+
+pure func needNumber(j: Json, key: string, path: string) -> Result[float, string] {
+  let v = needField(j, key, path)?
+  match asNumber(v) {
+    Some(x) => if inRange(x) then Ok(x) else Err("${sub(path, key)}: must be within +-1e9 (got ${show(x)})"),
+    None => Err("${sub(path, key)}: must be a number")
+  }
+}
+
+pure func toPoint(v: Json, path: string) -> Result[BimPt, string] =
+  match asArray(v) {
+    Some([a, b]) => match (asNumber(a), asNumber(b)) {
+      (Some(x), Some(y)) =>
+        if inRange(x) && inRange(y) then Ok({x: x, y: y})
+        else Err("${path}: coordinates must be within +-1e9"),
+      _ => Err("${path}: must be [x, y] with two numbers")
+    },
+    _ => Err("${path}: must be a point [x, y]")
+  }
+
+pure func jsonKind(v: Json) -> string =
+  match v {
+    JInt(_) => "an integer",
+    JNumber(_) => "a number",
+    JString(_) => "a string",
+    JBool(_) => "a boolean",
+    JNull => "null",
+    JArray(_) => "an array",
+    JObject(_) => "an object"
+  }
+
+-- ---------------------------------------------------------------------
+-- Property values
+-- ---------------------------------------------------------------------
+
+pure func valueTypes() -> [string] =
+  ["IfcText", "IfcLabel", "IfcIdentifier", "IfcInteger", "IfcReal", "IfcBoolean", "IfcLengthMeasure", "IfcAreaMeasure"]
+
+-- What JSON value an IFC value type takes: string, integer, number or
+-- boolean; "" for a type v1 does not write.
+export pure func valueKind(t: string) -> string
+  tests [("IfcText", "string"), ("IfcLabel", "string"), ("IfcIdentifier", "string"), ("IfcInteger", "integer"),
+         ("IfcReal", "number"), ("IfcLengthMeasure", "number"), ("IfcAreaMeasure", "number"),
+         ("IfcBoolean", "boolean"), ("IfcLogical", ""), ("ifclabel", ""), ("", "")]
+{
+  if t == "IfcText" || t == "IfcLabel" || t == "IfcIdentifier" then "string"
+  else if t == "IfcInteger" then "integer"
+  else if t == "IfcReal" || t == "IfcLengthMeasure" || t == "IfcAreaMeasure" then "number"
+  else if t == "IfcBoolean" then "boolean"
+  else ""
+}
+
+pure func parseValue(t: string, v: Json, path: string) -> Result[BimValue, string] {
+  let k = valueKind(t)
+  if k == "string" then match v {
+    JString(s) =>
+      if t != "IfcText" && listLength(chars(s)) > 255 then Err("${path}: an ${t} must be at most 255 characters (use IfcText)")
+      else Ok(VStr(s)),
+    _ => Err("${path}: an ${t} needs a string (got ${jsonKind(v)})")
+  }
+  else if k == "integer" then match v {
+    JInt(n) => Ok(VInt(n)),
+    _ => Err("${path}: an ${t} needs an integer (got ${jsonKind(v)})")
+  }
+  else if k == "number" then match asNumber(v) {
+    Some(x) => if inRange(x) then Ok(VNum(x)) else Err("${path}: must be within +-1e9 (got ${show(x)})"),
+    None => Err("${path}: an ${t} needs a number (got ${jsonKind(v)})")
+  }
+  else match v {
+    JBool(b) => Ok(VBool(b)),
+    _ => Err("${path}: an ${t} needs true or false (got ${jsonKind(v)})")
+  }
+}
+
+pure func keyAt(entries: [{key: string, value: Json}], i: int) -> string =
+  match nth(entries, i) { Some(e) => e.key, None => "" }
+
+pure func parseProp(e: {key: string, value: Json}, path: string) -> Result[BimProp, string] {
+  let p = "${path}.${e.key}"
+  let nErr = nameError(e.key)
+  let j = e.value
+  if length(nErr) > 0 then Err("${p}: property name ${nErr}")
+  else {
+    let _o = needObject(j, p)?
+    let _k = checkKeys(j, ["type", "value"], p)?
+    let t = needString(j, "type", p)?
+    let v = needField(j, "value", p)?
+    if length(valueKind(t)) == 0 then Err("${p}.type: unknown value type \"${t}\" (allowed: ${join(", ", valueTypes())})")
+    else {
+      let val = parseValue(t, v, "${p}.value")?
+      Ok({name: e.key, ifcType: t, value: val})
+    }
+  }
+}
+
+pure func parsePset(e: {key: string, value: Json}, path: string) -> Result[BimPset, string] {
+  let p = "${path}.${e.key}"
+  let nErr = nameError(e.key)
+  if length(nErr) > 0 then Err("${p}: property set name ${nErr}")
+  else match asObject(e.value) {
+    None => Err("${p}: must be an object of properties"),
+    Some(entries) =>
+      if listLength(entries) == 0 then Err("${p}: a property set needs at least one property")
+      else match repeatAt(map(\x. x.key, entries)) {
+        Some((_, i)) => Err("${p}: property \"${keyAt(entries, i)}\" appears more than once"),
+        None => {
+          let props = mapResult(\x. parseProp(x, p), entries)?
+          Ok({name: e.key, props: props})
+        }
+      }
+  }
+}
+
+-- `psets` of an object: {"SetName": {"PropName": {"type": ..., "value": ...}}}.
+@allow_empty_ok("psets are optional: an absent key means no property sets")
+pure func parsePsets(j: Json, path: string) -> Result[[BimPset], string] =
+  match get(j, "psets") {
+    None => Ok([]),
+    Some(v) => match asObject(v) {
+      None => Err("${path}.psets: must be an object of property sets"),
+      Some(entries) => match repeatAt(map(\x. x.key, entries)) {
+        Some((_, i)) => Err("${path}.psets: property set \"${keyAt(entries, i)}\" appears more than once"),
+        None => mapResult(\x. parsePset(x, "${path}.psets"), entries)
+      }
+    }
+  }
+
+-- ---------------------------------------------------------------------
+-- Footprints: a simple polygon, given open (the writer closes it)
+-- ---------------------------------------------------------------------
+
+pure func ptAt(pts: [BimPt], i: int) -> BimPt =
+  match nth(pts, i) { Some(p) => p, None => {x: 0.0, y: 0.0} }
+
+pure func samePt(a: BimPt, b: BimPt) -> bool = a.x == b.x && a.y == b.y
+
+pure func minF(a: float, b: float) -> float = if a < b then a else b
+
+pure func maxF(a: float, b: float) -> float = if a > b then a else b
+
+-- Twice the signed area of the triangle a, b, c (positive: counter-clockwise).
+pure func turn(a: BimPt, b: BimPt, c: BimPt) -> float =
+  (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+
+pure func signOf(v: float) -> int = if v > 0.0 then 1 else if v < 0.0 then 0 - 1 else 0
+
+-- c lies in the bounding box of a, b (used once a, b, c are collinear).
+pure func inBox(a: BimPt, b: BimPt, c: BimPt) -> bool =
+  minF(a.x, b.x) <= c.x && c.x <= maxF(a.x, b.x) && minF(a.y, b.y) <= c.y && c.y <= maxF(a.y, b.y)
+
+-- Closed segments p1-p2 and p3-p4 share at least one point.
+export pure func segmentsMeet(p1: BimPt, p2: BimPt, p3: BimPt, p4: BimPt) -> bool {
+  let d1 = signOf(turn(p3, p4, p1))
+  let d2 = signOf(turn(p3, p4, p2))
+  let d3 = signOf(turn(p1, p2, p3))
+  let d4 = signOf(turn(p1, p2, p4))
+  if d1 * d2 < 0 && d3 * d4 < 0 then true
+  else (d1 == 0 && inBox(p3, p4, p1)) || (d2 == 0 && inBox(p3, p4, p2))
+    || (d3 == 0 && inBox(p1, p2, p3)) || (d4 == 0 && inBox(p1, p2, p4))
+}
+
+-- Twice the signed area of the closed polygon.
+export pure func signedArea2(pts: [BimPt]) -> float {
+  let n = listLength(pts)
+  foldl(\acc i. {
+    let a = ptAt(pts, i)
+    let b = ptAt(pts, (i + 1) % n)
+    acc + a.x * b.y - b.x * a.y
+  }, 0.0, range(0, n))
+}
+
+-- Index of the first vertex equal to the one before it; -1 if none.
+pure func repeatedVertex(pts: [BimPt]) -> int =
+  match findIndex(\i. samePt(ptAt(pts, i - 1), ptAt(pts, i)), range(1, listLength(pts))) {
+    Some(k) => k + 1,
+    None => 0 - 1
+  }
+
+-- Index of the first vertex where the outline doubles back along itself.
+pure func foldsBackAt(pts: [BimPt]) -> int {
+  let n = listLength(pts)
+  let back = \k. {
+    let a = ptAt(pts, (k + n - 1) % n)
+    let b = ptAt(pts, k)
+    let c = ptAt(pts, (k + 1) % n)
+    turn(a, b, c) == 0.0 && (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y) < 0.0
+  }
+  match findIndex(back, range(0, n)) {
+    Some(k) => k,
+    None => 0 - 1
+  }
+}
+
+-- The first pair of non-adjacent edges that meet (edge k runs from point k
+-- to point k + 1, the last back to point 0).
+pure func crossingEdges(pts: [BimPt]) -> Option[(int, int)] {
+  let n = listLength(pts)
+  let pairs = flatMap(\i. map(\j. (i, j), range(i + 2, n)), range(0, n))
+  let nonAdjacent = filter(\p. { let (i, j) = p; not (i == 0 && j == n - 1) }, pairs)
+  find(\p. {
+    let (i, j) = p
+    segmentsMeet(ptAt(pts, i), ptAt(pts, (i + 1) % n), ptAt(pts, j), ptAt(pts, (j + 1) % n))
+  }, nonAdjacent)
+}
+
+-- What is wrong with a footprint, as a suffix of its spec path; "" if it is
+-- a simple polygon of at least 3 points.
+export pure func footprintError(pts: [BimPt]) -> string
+  tests [
+    ([{x: 0.0, y: 0.0}, {x: 4.0, y: 0.0}, {x: 4.0, y: 3.0}, {x: 0.0, y: 3.0}], ""),
+    ([{x: 0.0, y: 0.0}, {x: 0.0, y: 3.0}, {x: 4.0, y: 3.0}, {x: 4.0, y: 0.0}], ""),
+    ([{x: 0.0, y: 0.0}, {x: 4.0, y: 0.0}], ": a footprint needs at least 3 points (got 2)"),
+    ([{x: 0.0, y: 0.0}, {x: 4.0, y: 0.0}, {x: 4.0, y: 0.0}, {x: 0.0, y: 3.0}], "[2]: repeats the previous point (zero-length edge)"),
+    ([{x: 0.0, y: 0.0}, {x: 4.0, y: 0.0}, {x: 4.0, y: 3.0}, {x: 0.0, y: 0.0}], "[3]: repeats the first point; the writer closes the footprint itself"),
+    ([{x: 0.0, y: 0.0}, {x: 2.0, y: 0.0}, {x: 4.0, y: 0.0}], ": the points enclose no area (they lie on one line)"),
+    ([{x: 0.0, y: 0.0}, {x: 4.0, y: 0.0}, {x: 4.0, y: 3.0}, {x: 4.0, y: 1.0}], "[2]: the outline turns back on itself here"),
+    ([{x: 0.0, y: 0.0}, {x: 4.0, y: 4.0}, {x: 4.0, y: 0.0}, {x: 0.0, y: 2.0}], ": edges 0 and 2 intersect; a footprint must be a simple polygon (edge k runs from point k to the next)"),
+    ([{x: 0.0, y: 0.0}, {x: 2.0, y: 0.0}, {x: 2.0, y: 2.0}, {x: 4.0, y: 2.0}, {x: 4.0, y: 4.0}, {x: 2.0, y: 4.0}, {x: 2.0, y: 2.0}, {x: 0.0, y: 2.0}],
+     ": edges 1 and 5 intersect; a footprint must be a simple polygon (edge k runs from point k to the next)")
+  ]
+{
+  let n = listLength(pts)
+  let rep = repeatedVertex(pts)
+  let back = foldsBackAt(pts)
+  if n < 3 then ": a footprint needs at least 3 points (got ${show(n)})"
+  else if rep >= 0 then "[${show(rep)}]: repeats the previous point (zero-length edge)"
+  else if samePt(ptAt(pts, 0), ptAt(pts, n - 1)) then "[${show(n - 1)}]: repeats the first point; the writer closes the footprint itself"
+  else if signedArea2(pts) == 0.0 then ": the points enclose no area (they lie on one line)"
+  else if back >= 0 then "[${show(back)}]: the outline turns back on itself here"
+  else match crossingEdges(pts) {
+    Some((i, j)) => ": edges ${show(i)} and ${show(j)} intersect; a footprint must be a simple polygon (edge k runs from point k to the next)",
+    None => ""
+  }
+}
+
+pure func parseFootprint(j: Json, path: string) -> Result[[BimPt], string] {
+  let raw = needArray(j, "footprint", path)?
+  let p = "${path}.footprint"
+  let pts = mapResult(\q. { let (i, v) = q; toPoint(v, "${p}[${show(i)}]") }, enumerate(raw))?
+  let err = footprintError(pts)
+  if length(err) > 0 then Err("${p}${err}") else Ok(pts)
+}
+
+pure func parseZ(j: Json, path: string) -> Result[(float, float), string] {
+  let raw = needField(j, "z", path)?
+  let p = "${path}.z"
+  match asArray(raw) {
+    Some([a, b]) => match (asNumber(a), asNumber(b)) {
+      (Some(z0), Some(z1)) =>
+        if not (inRange(z0) && inRange(z1)) then Err("${p}: must be within +-1e9")
+        else if z1 <= z0 then Err("${p}: the top (${stepReal(z1)}) must be above the bottom (${stepReal(z0)}); a building needs a positive height")
+        else Ok((z0, z1)),
+      _ => Err("${p}: must be [bottom, top] with two numbers")
+    },
+    _ => Err("${p}: must be [bottom, top]")
+  }
+}
+
+-- ---------------------------------------------------------------------
+-- Storeys, buildings, site, project
+-- ---------------------------------------------------------------------
+
+pure func parseStorey(q: (int, Json), path: string, z0: float, z1: float) -> Result[BimStorey, string] {
+  let (i, j) = q
+  let p = "${path}.storeys[${show(i)}]"
+  let _o = needObject(j, p)?
+  let _k = checkKeys(j, ["name", "elevation"], p)?
+  let name = needName(j, "name", p)?
+  let e = needNumber(j, "elevation", p)?
+  if e < z0 || e > z1 then Err("${p}.elevation: ${stepReal(e)} is outside the building's z range [${stepReal(z0)}, ${stepReal(z1)}]")
+  else Ok({name: name, elevation: e})
+}
+
+pure func storeyNameAt(ss: [BimStorey], i: int) -> string =
+  match nth(ss, i) { Some(s) => s.name, None => "" }
+
+-- A repeated storey name or elevation, as a suffix of the building's path.
+pure func storeyRepeat(ss: [BimStorey]) -> Option[string] =
+  match repeatAt(map(\s. s.name, ss)) {
+    Some((k, i)) => Some("storeys[${show(i)}].name: \"${storeyNameAt(ss, i)}\" repeats storeys[${show(k)}]"),
+    None => match repeatAt(map(\s. stepReal(s.elevation), ss)) {
+      Some((k, i)) => Some("storeys[${show(i)}].elevation: repeats the elevation of storeys[${show(k)}]"),
+      None => None
+    }
+  }
+
+@allow_empty_ok("storeys are optional: an absent key means a building without storeys")
+pure func parseBuilding(q: (int, Json)) -> Result[BimBuilding, string] {
+  let (i, j) = q
+  let path = "buildings[${show(i)}]"
+  let _o = needObject(j, path)?
+  let _k = checkKeys(j, ["name", "footprint", "z", "storeys", "psets"], path)?
+  let name = needName(j, "name", path)?
+  let fp = parseFootprint(j, path)?
+  let zr = parseZ(j, path)?
+  let (z0, z1) = zr
+  let rawStoreys = match get(j, "storeys") {
+    None => Ok([]),
+    Some(v) => match asArray(v) {
+      Some(xs) => Ok(xs),
+      None => Err("${path}.storeys: must be an array")
+    }
+  }
+  let rs = rawStoreys?
+  let storeys = mapResult(\s. parseStorey(s, path, z0, z1), enumerate(rs))?
+  let psets = parsePsets(j, path)?
+  match storeyRepeat(storeys) {
+    Some(msg) => Err("${path}.${msg}"),
+    None => Ok({name: name, footprint: fp, z0: z0, z1: z1, storeys: storeys, psets: psets})
+  }
+}
+
+pure func toOrigin(v: Json, path: string) -> Result[(float, float, float), string] =
+  match asArray(v) {
+    Some([a, b]) => match (asNumber(a), asNumber(b)) {
+      (Some(x), Some(y)) => if inRange(x) && inRange(y) then Ok((x, y, 0.0)) else Err("${path}: coordinates must be within +-1e9"),
+      _ => Err("${path}: must be [x, y] or [x, y, z] with numbers")
+    },
+    Some([a, b, c]) => match (asNumber(a), asNumber(b), asNumber(c)) {
+      (Some(x), Some(y), Some(z)) => if inRange(x) && inRange(y) && inRange(z) then Ok((x, y, z)) else Err("${path}: coordinates must be within +-1e9"),
+      _ => Err("${path}: must be [x, y] or [x, y, z] with numbers")
+    },
+    _ => Err("${path}: must be [x, y] or [x, y, z]")
+  }
+
+pure func parseSite(root: Json) -> Result[BimSite, string] {
+  let j = needField(root, "site", "")?
+  let _o = needObject(j, "site")?
+  let _k = checkKeys(j, ["name", "origin", "rotation", "psets"], "site")?
+  let name = needName(j, "name", "site")?
+  let origin = match get(j, "origin") {
+    None => Ok((0.0, 0.0, 0.0)),
+    Some(v) => toOrigin(v, "site.origin")
+  }
+  let o = origin?
+  let (ox, oy, oz) = o
+  let rotation = match get(j, "rotation") {
+    None => Ok(0.0),
+    Some(_) => needNumber(j, "rotation", "site")
+  }
+  let r = rotation?
+  let psets = parsePsets(j, "site")?
+  if r < 0.0 - 360.0 || r > 360.0 then Err("site.rotation: must be degrees within [-360, 360] (got ${stepReal(r)})")
+  else Ok({name: name, ox: ox, oy: oy, oz: oz, rotation: r, psets: psets})
+}
+
+pure func buildingNameAt(bs: [BimBuilding], i: int) -> string =
+  match nth(bs, i) { Some(b) => b.name, None => "" }
+
+-- The `format` a spec declares, or "" when the text is not a JSON object with
+-- a string `format`.
+export pure func bimSpecFormat(text: string) -> string =
+  match decode(text) {
+    Ok(j) => match getString(j, "format") { Some(f) => f, None => "" },
+    Err(_) => ""
+  }
+
+-- Parse and validate a docparse-bim/v1 spec.
+export pure func parseBimSpec(text: string) -> Result[BimSpec, string] {
+  let j = match decode(text) {
+    Ok(v) => Ok(v),
+    Err(e) => Err("spec: invalid JSON: ${e}")
+  }
+  let root = j?
+  let _o = needObject(root, "")?
+  let fmt = needString(root, "format", "")?
+  if fmt != "docparse-bim/v1" then Err("format: unknown format \"${fmt}\" (this writer reads docparse-bim/v1)")
+  else {
+    let _k = checkKeys(root, ["format", "units", "project", "site", "buildings"], "")?
+    let units = needString(root, "units", "")?
+    if units != "m" && units != "mm" then Err("units: unknown unit \"${units}\" (allowed: m, mm)")
+    else {
+      let pj = needField(root, "project", "")?
+      let _po = needObject(pj, "project")?
+      let _pk = checkKeys(pj, ["name"], "project")?
+      let pname = needName(pj, "name", "project")?
+      let site = parseSite(root)?
+      let raw = needArray(root, "buildings", "")?
+      if listLength(raw) == 0 then Err("buildings: a model needs at least one building")
+      else {
+        let bs = mapResult(parseBuilding, enumerate(raw))?
+        match repeatAt(map(\b. b.name, bs)) {
+          Some((k, i)) => Err("buildings[${show(i)}].name: \"${buildingNameAt(bs, i)}\" repeats buildings[${show(k)}]"),
+          None => Ok({units: units, project: pname, site: site, buildings: bs})
+        }
+      }
+    }
+  }
+}
+
+-- The validation error for a spec text, or "ok". The inline tests below are
+-- the refusal table of D1.
+export pure func bimSpecError(text: string) -> string
+  tests [
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3]}]}", "ok"),
+    ("{\"format\":\"docparse-bim/v2\",\"units\":\"m\"}", "format: unknown format \"docparse-bim/v2\" (this writer reads docparse-bim/v1)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"ft\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[]}", "units: unknown unit \"ft\" (allowed: m, mm)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[]}", "buildings: a model needs at least one building"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[],\"scale\":2}", "scale: unknown key (allowed: format, units, project, site, buildings)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"units\":\"mm\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[]}", "units: key appears more than once"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"foot_print\":[[0,0],[4,0],[4,3]],\"z\":[0,3]}]}", "buildings[0].foot_print: unknown key (allowed: name, footprint, z, storeys, psets)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0]],\"z\":[0,3]}]}", "buildings[0].footprint: a footprint needs at least 3 points (got 2)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3],[0,0]],\"z\":[0,3]}]}", "buildings[0].footprint[3]: repeats the first point; the writer closes the footprint itself"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[3,3]}]}", "buildings[0].z: the top (3.0) must be above the bottom (3.0); a building needs a positive height"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[5,3]}]}", "buildings[0].z: the top (3.0) must be above the bottom (5.0); a building needs a positive height"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"storeys\":[{\"name\":\"L1\",\"elevation\":0},{\"name\":\"L2\",\"elevation\":3.5}]}]}", "buildings[0].storeys[1].elevation: 3.5 is outside the building's z range [0.0, 3.0]"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"storeys\":[{\"name\":\"L1\",\"elevation\":-0.5}]}]}", "buildings[0].storeys[0].elevation: -0.5 is outside the building's z range [0.0, 3.0]"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"storeys\":[{\"name\":\"L1\",\"elevation\":0},{\"name\":\"L1\",\"elevation\":1}]}]}", "buildings[0].storeys[1].name: \"L1\" repeats storeys[0]"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"storeys\":[{\"name\":\"L1\",\"elevation\":1},{\"name\":\"L2\",\"elevation\":1.0}]}]}", "buildings[0].storeys[1].elevation: repeats the elevation of storeys[0]"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3]},{\"name\":\"C\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3]},{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3]}]}", "buildings[2].name: \"B\" repeats buildings[0]"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\",\"psets\":{\"A\":{\"x\":{\"type\":\"IfcString\",\"value\":\"1\"}}}},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3]}]}", "site.psets.A.x.type: unknown value type \"IfcString\" (allowed: IfcText, IfcLabel, IfcIdentifier, IfcInteger, IfcReal, IfcBoolean, IfcLengthMeasure, IfcAreaMeasure)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"n\":{\"type\":\"IfcInteger\",\"value\":1.5}}}}]}", "buildings[0].psets.A.n.value: an IfcInteger needs an integer (got a number)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"n\":{\"type\":\"IfcLabel\",\"value\":3}}}}]}", "buildings[0].psets.A.n.value: an IfcLabel needs a string (got an integer)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"n\":{\"type\":\"IfcBoolean\",\"value\":\"yes\"}}}}]}", "buildings[0].psets.A.n.value: an IfcBoolean needs true or false (got a string)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"n\":{\"type\":\"IfcReal\",\"value\":1,\"unit\":\"m\"}}}}]}", "buildings[0].psets.A.n.unit: unknown key (allowed: type, value)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\",\"psets\":{\"A\":{}}},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3]}]}", "site.psets.A: a property set needs at least one property"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"\"},\"site\":{\"name\":\"S\"},\"buildings\":[]}", "project.name: must not be empty"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\",\"rotation\":400},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3]}]}", "site.rotation: must be degrees within [-360, 360] (got 400.0)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\",\"origin\":[1]},\"buildings\":[]}", "site.origin: must be [x, y] or [x, y, z]"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"buildings\":[]}", "site: required"),
+    ("[1,2]", "spec: must be a JSON object")
+  ]
+{
+  match parseBimSpec(text) {
+    Ok(_) => "ok",
+    Err(e) => e
+  }
+}
+
+-- =====================================================================
+-- Emission
+-- =====================================================================
+
+pure func ref(id: int) -> string = "#${show(id)}"
+
+pure func refList(ids: [int]) -> string = "(${join(",", map(ref, ids))})"
+
+pure func ent(id: int, body: string) -> string = "#${show(id)}=${body};"
+
+-- A typed property value: IFCLABEL('x'), IFCINTEGER(3), IFCREAL(1.5), IFCBOOLEAN(.T.), ...
+export pure func stepValue(p: BimProp) -> string {
+  let lit = match p.value {
+    VStr(s) => stepString(s),
+    VInt(n) => show(n),
+    VNum(x) => stepReal(x),
+    VBool(b) => if b then ".T." else ".F."
+  }
+  "${toUpper(p.ifcType)}(${lit})"
+}
+
+type Emitted = {lines: [string], id: int, next: int}
+
+pure func psetLines(ps: BimPset, start: int, owner: int, gidPath: string, project: string) -> Emitted {
+  let p = psetPlan(start, listLength(ps.props), owner)
+  let props = map(\q. {
+    let (i, pr) = q
+    ent(p.prop0 + i, "IFCPROPERTYSINGLEVALUE(${stepString(pr.name)},$,${stepValue(pr)},$)")
+  }, enumerate(ps.props))
+  let pset = ent(p.pset, "IFCPROPERTYSET('${ifcGlobalId(project, gidPath)}',$,${stepString(ps.name)},$,${refList(range(p.prop0, p.pset))})")
+  let rel = ent(p.rel, "IFCRELDEFINESBYPROPERTIES('${ifcGlobalId(project, "${gidPath}#rel")}',$,$,$,(${ref(owner)}),${ref(p.pset)})")
+  {lines: props ++ [pset, rel], id: p.pset, next: p.next}
+}
+
+-- An owner's property sets, each with its relation, from id `start`.
+pure func psetsLines(psets: [BimPset], start: int, owner: int, ownerPath: string, project: string) -> ([string], int) {
+  let (chunks, next) = mapAccumL(\s q. {
+    let (k, ps) = q
+    let e = psetLines(ps, s, owner, "${ownerPath}.psets[${show(k)}]", project)
+    (e.lines, e.next)
+  }, start, enumerate(psets))
+  (flatMap(\c. c, chunks), next)
+}
+
+pure func storeyLines(s: BimStorey, path: string, start: int, buildingLp: int, project: string) -> Emitted {
+  let p = storeyPlan(start, buildingLp)
+  {lines: [
+    ent(p.pt, "IFCCARTESIANPOINT((0.0,0.0,${stepReal(s.elevation)}))"),
+    ent(p.ax, "IFCAXIS2PLACEMENT3D(${ref(p.pt)},$,$)"),
+    ent(p.lp, "IFCLOCALPLACEMENT(${ref(buildingLp)},${ref(p.ax)})"),
+    ent(p.storey, "IFCBUILDINGSTOREY('${ifcGlobalId(project, path)}',$,${stepString(s.name)},$,$,${ref(p.lp)},$,$,.ELEMENT.,${stepReal(s.elevation)})")
+  ], id: p.storey, next: p.next}
+}
+
+pure func buildingLines(b: BimBuilding, i: int, start: int, h: HeadPlan, project: string) -> Emitted {
+  let path = "buildings[${show(i)}]"
+  let n = listLength(b.footprint)
+  let p = buildingPlan(start, n)
+  let pts = map(\q. {
+    let (k, pt) = q
+    ent(p.pt0 + k, "IFCCARTESIANPOINT((${stepReal(pt.x)},${stepReal(pt.y)}))")
+  }, enumerate(b.footprint))
+  let ring = range(p.pt0, p.pt0 + n) ++ [p.pt0]
+  let shape = [
+    ent(p.poly, "IFCPOLYLINE(${refList(ring)})"),
+    ent(p.profile, "IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,${ref(p.poly)})"),
+    ent(p.basePt, "IFCCARTESIANPOINT((0.0,0.0,${stepReal(b.z0)}))"),
+    ent(p.baseAx, "IFCAXIS2PLACEMENT3D(${ref(p.basePt)},$,$)"),
+    ent(p.solid, "IFCEXTRUDEDAREASOLID(${ref(p.profile)},${ref(p.baseAx)},${ref(h.zDir)},${stepReal(b.z1 - b.z0)})"),
+    ent(p.rep, "IFCSHAPEREPRESENTATION(${ref(h.body)},'Body','SweptSolid',(${ref(p.solid)}))"),
+    ent(p.pds, "IFCPRODUCTDEFINITIONSHAPE($,$,(${ref(p.rep)}))"),
+    ent(p.building, "IFCBUILDING('${ifcGlobalId(project, path)}',$,${stepString(b.name)},$,$,${ref(p.lp)},${ref(p.pds)},$,.ELEMENT.,$,$,$)")
+  ]
+  let (storeys, afterStoreys) = mapAccumL(\s q. {
+    let (k, st) = q
+    let e = storeyLines(st, "${path}.storeys[${show(k)}]", s, p.lp, project)
+    ({lines: e.lines, id: e.id, next: e.next}, e.next)
+  }, p.next, enumerate(b.storeys))
+  let storeyIds = map(\e. e.id, storeys)
+  let agg = if listLength(storeyIds) == 0 then []
+    else [ent(afterStoreys, "IFCRELAGGREGATES('${ifcGlobalId(project, "${path}#aggregates")}',$,$,$,${ref(p.building)},${refList(storeyIds)})")]
+  let afterAgg = afterStoreys + listLength(agg)
+  let (psetL, afterPsets) = psetsLines(b.psets, afterAgg, p.building, path, project)
+  {lines: [ent(p.lp, "IFCLOCALPLACEMENT(${ref(h.siteLp)},${ref(h.wcs)})")] ++ pts ++ shape
+            ++ flatMap(\e. e.lines, storeys) ++ agg ++ psetL,
+   id: p.building, next: afterPsets}
+}
+
+pure func lengthPrefix(units: string) -> string = if units == "mm" then ".MILLI." else "$"
+
+-- The DATA section, one entity instance per line.
+export pure func ifcDataLines(spec: BimSpec) -> [string] {
+  let h = ifcHeadPlan()
+  let pj = spec.project
+  let s = spec.site
+  let rad = s.rotation * PI() / 180.0
+  let head = [
+    ent(h.origin, "IFCCARTESIANPOINT((0.0,0.0,0.0))"),
+    ent(h.zDir, "IFCDIRECTION((0.0,0.0,1.0))"),
+    ent(h.wcs, "IFCAXIS2PLACEMENT3D(${ref(h.origin)},$,$)"),
+    ent(h.ctx, "IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.00001,${ref(h.wcs)},$)"),
+    ent(h.body, "IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*,${ref(h.ctx)},$,.MODEL_VIEW.,$)"),
+    ent(h.len, "IFCSIUNIT(*,.LENGTHUNIT.,${lengthPrefix(spec.units)},.METRE.)"),
+    ent(h.area, "IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.)"),
+    ent(h.vol, "IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.)"),
+    ent(h.angle, "IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.)"),
+    ent(h.units, "IFCUNITASSIGNMENT(${refList([h.len, h.area, h.vol, h.angle])})"),
+    ent(h.project, "IFCPROJECT('${ifcGlobalId(pj, "project")}',$,${stepString(pj)},$,$,$,$,(${ref(h.ctx)}),${ref(h.units)})"),
+    ent(h.sitePt, "IFCCARTESIANPOINT((${stepReal(s.ox)},${stepReal(s.oy)},${stepReal(s.oz)}))"),
+    ent(h.siteDir, "IFCDIRECTION((${stepReal(cos(rad))},${stepReal(sin(rad))},0.0))"),
+    ent(h.siteAx, "IFCAXIS2PLACEMENT3D(${ref(h.sitePt)},${ref(h.zDir)},${ref(h.siteDir)})"),
+    ent(h.siteLp, "IFCLOCALPLACEMENT($,${ref(h.siteAx)})"),
+    ent(h.site, "IFCSITE('${ifcGlobalId(pj, "site")}',$,${stepString(s.name)},$,$,${ref(h.siteLp)},$,$,.ELEMENT.,$,$,$,$,$)"),
+    ent(h.projAgg, "IFCRELAGGREGATES('${ifcGlobalId(pj, "project#aggregates")}',$,$,$,${ref(h.project)},(${ref(h.site)}))")
+  ]
+  let (sitePsets, afterSite) = psetsLines(s.psets, h.next, h.site, "site", pj)
+  let (buildings, afterBuildings) = mapAccumL(\st q. {
+    let (i, b) = q
+    let e = buildingLines(b, i, st, h, pj)
+    ({lines: e.lines, id: e.id, next: e.next}, e.next)
+  }, afterSite, enumerate(spec.buildings))
+  let siteAgg = ent(afterBuildings, "IFCRELAGGREGATES('${ifcGlobalId(pj, "site#aggregates")}',$,$,$,${ref(h.site)},${refList(map(\e. e.id, buildings))})")
+  head ++ sitePsets ++ flatMap(\e. e.lines, buildings) ++ [siteAgg]
+}
+
+-- The whole file. Pure, so the same spec always gives the same bytes.
+export pure func renderIfc(spec: BimSpec) -> string {
+  let header = [
+    "ISO-10303-21;",
+    "HEADER;",
+    "FILE_DESCRIPTION(('ViewDefinition [DesignTransferView]'),'2;1');",
+    "FILE_NAME(${stepString(spec.project)},'1970-01-01T00:00:00',(''),(''),'AILANG Parse','AILANG Parse docparse-bim/v1','');",
+    "FILE_SCHEMA(('IFC4'));",
+    "ENDSEC;",
+    "DATA;"
+  ]
+  let lines = header ++ ifcDataLines(spec) ++ ["ENDSEC;", "END-ISO-10303-21;"]
+  "${join("\n", lines)}\n"
+}
+
+-- =====================================================================
+-- Reading a written file back
+-- =====================================================================
+
+-- ---------------------------------------------------------------------
+-- 1. Through the existing STEP/IFC parser
+-- ---------------------------------------------------------------------
+
+pure func tableOf(blocks: [Block], kind: string) -> [[TableCell]] =
+  match find(\b. match b { SectionBlock(s) => s.kind == kind, _ => false }, blocks) {
+    Some(SectionBlock(s)) => match find(\b. match b { TableBlock(_) => true, _ => false }, s.blocks) {
+      Some(TableBlock(t)) => t.rows,
+      _ => []
+    },
+    _ => []
+  }
+
+pure func cell(row: [TableCell], i: int) -> string =
+  match nth(row, i) { Some(c) => c.text, None => "" }
+
+pure func headerValue(rows: [[TableCell]], prop: string) -> string =
+  match find(\r. cell(r, 0) == prop, rows) {
+    Some(r) => cell(r, 1),
+    None => ""
+  }
+
+-- What the parser makes of a name the writer encoded.
+pure func parsedName(s: string) -> string = decodeStepString(stepString(s))
+
+-- The parser's "Units" line for a spec's unit assignment.
+export pure func expectedUnits(units: string) -> string =
+  "Length: ${if units == "mm" then "millimeters" else "meter"}; Area: square_metre; Volume: cubic_metre; Angle: radian"
+
+-- The parser's spatial rows (class, name, elevation), in file order.
+pure func expectedSpatial(spec: BimSpec) -> [string] =
+  ["IFCPROJECT|${parsedName(spec.project)}|", "IFCSITE|${parsedName(spec.site.name)}|"]
+    ++ flatMap(\b. ["IFCBUILDING|${parsedName(b.name)}|"]
+         ++ map(\s. "IFCBUILDINGSTOREY|${parsedName(s.name)}|${stepReal(s.elevation)}", b.storeys), spec.buildings)
+
+pure func parsedValue(v: BimValue) -> string =
+  match v {
+    VStr(s) => parsedName(s),
+    VInt(n) => show(n),
+    VNum(x) => stepReal(x),
+    VBool(b) => if b then "true" else "false"
+  }
+
+pure func psetRows(owner: string, psets: [BimPset]) -> [string] =
+  flatMap(\ps. map(\p. "${parsedName(owner)}|${parsedName(ps.name)}|${parsedName(p.name)}|${parsedValue(p.value)}", ps.props), psets)
+
+-- The parser's property rows (element, set, property, value), in file order.
+pure func expectedProps(spec: BimSpec) -> [string] =
+  psetRows(spec.site.name, spec.site.psets) ++ flatMap(\b. psetRows(b.name, b.psets), spec.buildings)
+
+pure func firstDiff(what: string, want: [string], got: [string], reader: string) -> Option[string] =
+  if want == got then None
+  else match findIndex(\i. (match (nth(want, i), nth(got, i)) { (Some(a), Some(b)) => a != b, _ => true }), range(0, listLength(want) + 1)) {
+    Some(i) => Some("${what} ${show(i)}: spec gives \"${match nth(want, i) { Some(a) => a, None => "(none)" }}\", ${reader} \"${match nth(got, i) { Some(b) => b, None => "(none)" }}\""),
+    None => Some("${what}: ${reader} ${show(listLength(got))}, spec gives ${show(listLength(want))}")
+  }
+
+-- Compare the parser's reading of a written file with its spec: schema,
+-- project name, units, entity total, spatial names and storey elevations,
+-- property values. Ok carries the entity count the parser saw.
+export pure func parserReadBack(spec: BimSpec, content: string, entities: int) -> Result[int, string] =
+  match parseIfc(content) {
+    Err(e) => Err("the IFC parser refused the file: ${e}"),
+    Ok(res) => {
+      let header = tableOf(res.blocks, "ifc-header")
+      let spatial = map(\r. "${cell(r, 0)}|${cell(r, 1)}|${cell(r, 3)}", tableOf(res.blocks, "ifc-spatial"))
+      let props = map(\r. "${cell(r, 0)}|${cell(r, 1)}|${cell(r, 2)}|${cell(r, 3)}", tableOf(res.blocks, "ifc-properties"))
+      let schema = headerValue(header, "IFC Schema")
+      let project = headerValue(header, "Project Name")
+      let units = headerValue(header, "Units")
+      let total = headerValue(header, "Total Entities")
+      if schema != "IFC4" then Err("schema: parser read ${schema}")
+      else if project != parsedName(spec.project) then Err("project: spec has ${parsedName(spec.project)}, parser read ${project}")
+      else if units != expectedUnits(spec.units) then Err("units: spec gives ${expectedUnits(spec.units)}, parser read ${units}")
+      else if total != show(entities) then Err("entities: the file has ${show(entities)}, parser read ${total}")
+      else match firstDiff("spatial row", expectedSpatial(spec), spatial, "parser read") {
+        Some(d) => Err(d),
+        None => match firstDiff("property row", take(500, expectedProps(spec)), props, "parser read") {
+          Some(d) => Err(d),
+          None => Ok(entities)
+        }
+      }
+    }
+  }
+
+-- ---------------------------------------------------------------------
+-- 2. An independent census of the DATA section
+-- ---------------------------------------------------------------------
+
+type StepEnt = {id: int, kind: string, args: [string]}
+
+type SplitAcc = {inStr: bool, depth: int, buf: [string], out: [string]}
+
+-- Top-level comma-separated arguments, respecting '...' and (...).
+export pure func splitArgs(s: string) -> [string]
+  tests [("#1,$,'a,b',(#2,#3),.T.", ["#1", "$", "'a,b'", "(#2,#3)", ".T."]),
+         ("'it''s (x', 3", ["'it''s (x'", " 3"]), ("", [""])]
+{
+  let st = foldl(\a c.
+    if a.inStr then (if c == "'" then {a | inStr: false, buf: c :: a.buf} else {a | buf: c :: a.buf})
+    else if c == "'" then {a | inStr: true, buf: c :: a.buf}
+    else if c == "(" then {a | depth: a.depth + 1, buf: c :: a.buf}
+    else if c == ")" then {a | depth: a.depth - 1, buf: c :: a.buf}
+    else if c == "," && a.depth == 0 then {a | buf: [], out: join("", reverse(a.buf)) :: a.out}
+    else {a | buf: c :: a.buf},
+    {inStr: false, depth: 0, buf: [], out: []}, chars(s))
+  reverse(join("", reverse(st.buf)) :: st.out)
+}
+
+type RefAcc = {inStr: bool, reading: bool, digits: string, refs: [int]}
+
+pure func flushRef(a: RefAcc) -> RefAcc =
+  if a.reading then {a | reading: false, digits: "", refs: (match stringToInt(a.digits) { Some(n) => n, None => 0 }) :: a.refs}
+  else a
+
+pure func enterString(a: RefAcc) -> RefAcc {
+  let b = flushRef(a)
+  {b | inStr: true}
+}
+
+pure func startRef(a: RefAcc) -> RefAcc {
+  let b = flushRef(a)
+  {b | reading: true, digits: ""}
+}
+
+-- Every #n reference outside string literals, in order.
+export pure func refsIn(s: string) -> [int]
+  tests [("#12,'#3',(#4,#5)", [12, 4, 5]), ("$,'it''s #9',#7", [7]), ("", [])]
+{
+  let st = foldl(\a c.
+    if a.inStr then (if c == "'" then {a | inStr: false} else a)
+    else if c == "'" then enterString(a)
+    else if c == "#" then startRef(a)
+    else if a.reading && charCode(c) >= 48 && charCode(c) <= 57 then {a | digits: "${a.digits}${c}"}
+    else flushRef(a),
+    {inStr: false, reading: false, digits: "", refs: []}, chars(s))
+  reverse(flushRef(st).refs)
+}
+
+-- "#n=KIND(args);" as an entity; None for anything else.
+pure func parseDataLine(line: string) -> Option[StepEnt] {
+  let eq = strFind(line, "=")
+  let lp = strFind(line, "(")
+  if not startsWith(line, "#") || eq < 2 || lp < eq || not endsWith(line, ");") then None
+  else match stringToInt(substring(line, 1, eq)) {
+    Some(id) => Some({id: id, kind: substring(line, eq + 1, lp), args: splitArgs(substring(line, lp + 1, length(line) - 2))}),
+    None => None
+  }
+}
+
+-- The lines between DATA; and the next ENDSEC;.
+pure func dataSection(content: string) -> [string] {
+  let ls = split(content, "\n")
+  match findIndex(\l. l == "DATA;", ls) {
+    None => [],
+    Some(i) => {
+      let rest = filter(\q. { let (k, _) = q; k > i }, enumerate(ls))
+      let body = map(\q. { let (_, l) = q; l }, rest)
+      match findIndex(\l. l == "ENDSEC;", body) {
+        Some(e) => take(e, body),
+        None => body
+      }
+    }
+  }
+}
+
+pure func argOf(e: StepEnt, i: int) -> string =
+  match nth(e.args, i) { Some(a) => a, None => "" }
+
+pure func refOf(s: string) -> Option[int] =
+  if startsWith(s, "#") then stringToInt(substring(s, 1, length(s))) else None
+
+-- The items of a STEP list "(a,b,c)"; [] for anything else.
+pure func listItems(s: string) -> [string] =
+  if length(s) >= 2 && startsWith(s, "(") && endsWith(s, ")") then
+    (if length(s) == 2 then [] else splitArgs(substring(s, 1, length(s) - 1)))
+  else []
+
+pure func itemAt(xs: [string], i: int) -> string =
+  match nth(xs, i) { Some(x) => x, None => "" }
+
+pure func entAt(m: M.Map[int, StepEnt], r: string) -> Option[StepEnt] =
+  match refOf(r) {
+    Some(id) => M.lookup(m, id),
+    None => None
+  }
+
+pure func kindOf(m: M.Map[int, StepEnt], r: string) -> string =
+  match entAt(m, r) { Some(e) => e.kind, None => "" }
+
+pure func expectKind(m: M.Map[int, StepEnt], r: string, kind: string, what: string) -> Result[StepEnt, string] =
+  match entAt(m, r) {
+    Some(e) => if e.kind == kind then Ok(e) else Err("${what} is ${e.kind} (${r}), not ${kind}"),
+    None => Err("${what} (${r}) is not a reference to an entity")
+  }
+
+pure func rootedKinds() -> [string] =
+  ["IFCPROJECT", "IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY", "IFCRELAGGREGATES", "IFCPROPERTYSET", "IFCRELDEFINESBYPROPERTIES"]
+
+pure func unquote(s: string) -> string =
+  if length(s) >= 2 && startsWith(s, "'") && endsWith(s, "'") then substring(s, 1, length(s) - 1) else s
+
+pure func ofKind(ents: [StepEnt], kind: string) -> [StepEnt] = filter(\e. e.kind == kind, ents)
+
+-- The coordinate list of a point or direction entity; "KIND?" or "?" when
+-- the reference is not one.
+pure func coordText(m: M.Map[int, StepEnt], r: string, kind: string) -> string =
+  match entAt(m, r) {
+    Some(e) => if e.kind == kind then argOf(e, 0) else "${e.kind}?",
+    None => "?"
+  }
+
+pure func pointText(m: M.Map[int, StepEnt], r: string) -> string = coordText(m, r, "IFCCARTESIANPOINT")
+
+-- A building's placement and body, entity by entity.
+pure func buildingProblem(m: M.Map[int, StepEnt], b: StepEnt, siteLp: string, want: BimBuilding) -> Result[(), string] {
+  let who = "building ${stepString(want.name)}"
+  let lp = expectKind(m, argOf(b, 5), "IFCLOCALPLACEMENT", "${who}: ObjectPlacement")?
+  let pds = expectKind(m, argOf(b, 6), "IFCPRODUCTDEFINITIONSHAPE", "${who}: Representation")?
+  let reps = listItems(argOf(pds, 2))
+  let rep = expectKind(m, itemAt(reps, 0), "IFCSHAPEREPRESENTATION", "${who}: shape representation")?
+  let ctx = expectKind(m, argOf(rep, 0), "IFCGEOMETRICREPRESENTATIONSUBCONTEXT", "${who}: representation context")?
+  let items = listItems(argOf(rep, 3))
+  let solid = expectKind(m, itemAt(items, 0), "IFCEXTRUDEDAREASOLID", "${who}: body item")?
+  let profile = expectKind(m, argOf(solid, 0), "IFCARBITRARYCLOSEDPROFILEDEF", "${who}: swept area")?
+  let poly = expectKind(m, argOf(profile, 2), "IFCPOLYLINE", "${who}: profile curve")?
+  let base = expectKind(m, argOf(solid, 1), "IFCAXIS2PLACEMENT3D", "${who}: extrusion position")?
+  let ring = listItems(argOf(poly, 0))
+  let n = listLength(want.footprint)
+  let wantPts = map(\p. "(${stepReal(p.x)},${stepReal(p.y)})", want.footprint)
+  let gotPts = map(\k. pointText(m, itemAt(ring, k)), range(0, n))
+  if argOf(lp, 0) != siteLp then Err("${who}: placed relative to ${argOf(lp, 0)}, not the site's placement ${siteLp}")
+  else if listLength(reps) != 1 || listLength(items) != 1 then Err("${who}: ${show(listLength(reps))} representations with ${show(listLength(items))} items, want 1 and 1")
+  else if argOf(ctx, 0) != "'Body'" then Err("${who}: representation context ${argOf(ctx, 0)}, not 'Body'")
+  else if argOf(rep, 1) != "'Body'" || argOf(rep, 2) != "'SweptSolid'" then Err("${who}: representation ${argOf(rep, 1)}/${argOf(rep, 2)}, not 'Body'/'SweptSolid'")
+  else if argOf(profile, 0) != ".AREA." then Err("${who}: profile type ${argOf(profile, 0)}, not .AREA.")
+  else if listLength(ring) != n + 1 then Err("${who}: polyline has ${show(listLength(ring))} points, want ${show(n + 1)} (the footprint, closed)")
+  else if itemAt(ring, 0) != itemAt(ring, n) then Err("${who}: polyline is not closed (first ${itemAt(ring, 0)}, last ${itemAt(ring, n)})")
+  else if gotPts != wantPts then Err("${who}: footprint points ${join(" ", gotPts)}, spec gives ${join(" ", wantPts)}")
+  else if pointText(m, argOf(base, 0)) != "(0.0,0.0,${stepReal(want.z0)})" then Err("${who}: extrusion starts at ${pointText(m, argOf(base, 0))}, spec z[0] is ${stepReal(want.z0)}")
+  else if coordText(m, argOf(solid, 2), "IFCDIRECTION") != "(0.0,0.0,1.0)" then Err("${who}: extrusion direction ${coordText(m, argOf(solid, 2), "IFCDIRECTION")}, want (0.0,0.0,1.0)")
+  else if argOf(solid, 3) != stepReal(want.z1 - want.z0) then Err("${who}: extrusion depth ${argOf(solid, 3)}, spec gives ${stepReal(want.z1 - want.z0)}")
+  else Ok(())
+}
+
+pure func nameOf(m: M.Map[int, StepEnt], r: string) -> string =
+  match entAt(m, r) { Some(e) => argOf(e, 2), None => r }
+
+pure func idAt(es: [StepEnt], i: int) -> int =
+  match nth(es, i) { Some(e) => e.id, None => 0 }
+
+-- Ids run 1, 2, 3, ... in file order: one counter.
+pure func idSequence(ents: [StepEnt]) -> Result[(), string] =
+  match find(\q. { let (i, e) = q; e.id != i + 1 }, enumerate(ents)) {
+    Some((i, e)) => Err("entity ${show(i + 1)} in file order has id #${show(e.id)}; ids must run 1, 2, 3, ... from one counter"),
+    None => Ok(())
+  }
+
+-- Every reference points to an entity written before it.
+pure func backwardRefs(ents: [StepEnt]) -> Result[(), string] =
+  match find(\e. any(\r. r < 1 || r >= e.id, refsIn(join(",", e.args))), ents) {
+    Some(e) => Err("#${show(e.id)} ${e.kind} refers to an entity that is not written before it"),
+    None => Ok(())
+  }
+
+-- Every rooted entity's GlobalId is well formed, used once, and the one its
+-- spec path gives, in file order.
+pure func globalIds(spec: BimSpec, ents: [StepEnt]) -> Result[(), string] {
+  let rooted = filter(\e. any(\k. k == e.kind, rootedKinds()), ents)
+  let got = map(\e. unquote(argOf(e, 0)), rooted)
+  let want = map(\p. ifcGlobalId(spec.project, p), gidPaths(spec))
+  match findIndex(\g. not isIfcGuid(g), got) {
+    Some(i) => Err("#${show(idAt(rooted, i))}: GlobalId ${itemAt(got, i)} is not 22 characters of IFC base64"),
+    None => match repeatAt(got) {
+      Some((k, i)) => Err("GlobalId ${itemAt(got, i)} is used by #${show(idAt(rooted, k))} and #${show(idAt(rooted, i))}"),
+      None => match firstDiff("GlobalId", want, got, "the file has") {
+        Some(d) => Err(d),
+        None => Ok(())
+      }
+    }
+  }
+}
+
+pure func unitText(m: M.Map[int, StepEnt], r: string) -> string =
+  match entAt(m, r) {
+    Some(u) => if u.kind == "IFCSIUNIT" then "${argOf(u, 1)} ${argOf(u, 2)} ${argOf(u, 3)}" else u.kind,
+    None => r
+  }
+
+-- One project, with its units (length, area, volume, plane angle) and a 3D
+-- model context.
+pure func projectFacts(spec: BimSpec, ents: [StepEnt], m: M.Map[int, StepEnt]) -> Result[(), string] =
+  match ofKind(ents, "IFCPROJECT") {
+    [p] => {
+      let ua = expectKind(m, argOf(p, 8), "IFCUNITASSIGNMENT", "project: UnitsInContext")?
+      let units = map(\r. unitText(m, r), listItems(argOf(ua, 0)))
+      let want = [".LENGTHUNIT. ${lengthPrefix(spec.units)} .METRE.", ".AREAUNIT. $ .SQUARE_METRE.",
+                  ".VOLUMEUNIT. $ .CUBIC_METRE.", ".PLANEANGLEUNIT. $ .RADIAN."]
+      let ctx = expectKind(m, itemAt(listItems(argOf(p, 7)), 0), "IFCGEOMETRICREPRESENTATIONCONTEXT", "project: RepresentationContexts")?
+      if argOf(p, 2) != stepString(spec.project) then Err("project: name ${argOf(p, 2)}, spec gives ${stepString(spec.project)}")
+      else if units != want then Err("project: units [${join(", ", units)}], want [${join(", ", want)}]")
+      else if argOf(ctx, 1) != "'Model'" || argOf(ctx, 2) != "3" then Err("project: context ${argOf(ctx, 1)} of dimension ${argOf(ctx, 2)}, want 'Model' of 3")
+      else Ok(())
+    },
+    ps => Err("the file has ${show(listLength(ps))} IFCPROJECT entities, want 1")
+  }
+
+-- One site, placed absolutely at the spec's origin and rotation; Ok carries
+-- its placement reference.
+pure func siteFacts(spec: BimSpec, ents: [StepEnt], m: M.Map[int, StepEnt]) -> Result[string, string] =
+  match ofKind(ents, "IFCSITE") {
+    [st] => {
+      let s = spec.site
+      let rad = s.rotation * PI() / 180.0
+      let lp = expectKind(m, argOf(st, 5), "IFCLOCALPLACEMENT", "site: ObjectPlacement")?
+      let ax = expectKind(m, argOf(lp, 1), "IFCAXIS2PLACEMENT3D", "site: relative placement")?
+      let origin = "(${stepReal(s.ox)},${stepReal(s.oy)},${stepReal(s.oz)})"
+      let dir = "(${stepReal(cos(rad))},${stepReal(sin(rad))},0.0)"
+      if argOf(st, 2) != stepString(s.name) then Err("site: name ${argOf(st, 2)}, spec gives ${stepString(s.name)}")
+      else if argOf(lp, 0) != "$" then Err("site: placed relative to ${argOf(lp, 0)}, want an absolute placement")
+      else if pointText(m, argOf(ax, 0)) != origin then Err("site: origin ${pointText(m, argOf(ax, 0))}, spec gives ${origin}")
+      else if coordText(m, argOf(ax, 1), "IFCDIRECTION") != "(0.0,0.0,1.0)" then Err("site: axis ${coordText(m, argOf(ax, 1), "IFCDIRECTION")}, want (0.0,0.0,1.0)")
+      else if coordText(m, argOf(ax, 2), "IFCDIRECTION") != dir then Err("site: x direction ${coordText(m, argOf(ax, 2), "IFCDIRECTION")}, spec rotation gives ${dir}")
+      else Ok(argOf(st, 5))
+    },
+    ss => Err("the file has ${show(listLength(ss))} IFCSITE entities, want 1")
+  }
+
+-- Each building: name, placement relative to the site, body.
+pure func buildingFacts(spec: BimSpec, ents: [StepEnt], m: M.Map[int, StepEnt], siteLp: string) -> Result[(), string] {
+  let bs = ofKind(ents, "IFCBUILDING")
+  if listLength(bs) != listLength(spec.buildings) then
+    Err("the file has ${show(listLength(bs))} IFCBUILDING entities, the spec ${show(listLength(spec.buildings))}")
+  else {
+    let _r = mapResult(\q. {
+      let (b, w) = q
+      if argOf(b, 2) != stepString(w.name) then Err("building #${show(b.id)}: name ${argOf(b, 2)}, spec gives ${stepString(w.name)}")
+      else buildingProblem(m, b, siteLp, w)
+    }, zip(bs, spec.buildings))
+    match _r { Ok(_) => Ok(()), Err(e) => Err(e) }
+  }
+}
+
+-- The aggregation tree: project > site > buildings, building > storeys.
+pure func aggregationFacts(spec: BimSpec, ents: [StepEnt], m: M.Map[int, StepEnt]) -> Result[(), string] {
+  let member = \r. "${kindOf(m, r)} ${nameOf(m, r)}"
+  let got = map(\e. "${member(argOf(e, 4))} > ${join(", ", map(member, listItems(argOf(e, 5))))}", ofKind(ents, "IFCRELAGGREGATES"))
+  let want = ["IFCPROJECT ${stepString(spec.project)} > IFCSITE ${stepString(spec.site.name)}"]
+    ++ flatMap(\b. if listLength(b.storeys) == 0 then []
+         else ["IFCBUILDING ${stepString(b.name)} > ${join(", ", map(\s. "IFCBUILDINGSTOREY ${stepString(s.name)}", b.storeys))}"], spec.buildings)
+    ++ ["IFCSITE ${stepString(spec.site.name)} > ${join(", ", map(\b. "IFCBUILDING ${stepString(b.name)}", spec.buildings))}"]
+  match firstDiff("aggregation", want, got, "the file has") {
+    Some(d) => Err(d),
+    None => Ok(())
+  }
+}
+
+-- One storey against its spec: placed relative to the building that
+-- aggregates it, at its elevation.
+pure func storeyProblem(m: M.Map[int, StepEnt], parentOf: M.Map[string, string], s: StepEnt, w: BimStorey) -> Result[(), string] {
+  let who = "storey ${stepString(w.name)}"
+  let lp = expectKind(m, argOf(s, 5), "IFCLOCALPLACEMENT", "${who}: ObjectPlacement")?
+  let ax = expectKind(m, argOf(lp, 1), "IFCAXIS2PLACEMENT3D", "${who}: relative placement")?
+  let parent = match M.lookup(parentOf, ref(s.id)) { Some(p) => p, None => "" }
+  let parentLp = match entAt(m, parent) { Some(pe) => argOf(pe, 5), None => "" }
+  let at = "(0.0,0.0,${stepReal(w.elevation)})"
+  if argOf(s, 2) != stepString(w.name) then Err("storey #${show(s.id)}: name ${argOf(s, 2)}, spec gives ${stepString(w.name)}")
+  else if kindOf(m, parent) != "IFCBUILDING" then Err("${who}: not aggregated by a building")
+  else if argOf(lp, 0) != parentLp then Err("${who}: placed relative to ${argOf(lp, 0)}, not its building's placement ${parentLp}")
+  else if argOf(s, 9) != stepReal(w.elevation) then Err("${who}: Elevation ${argOf(s, 9)}, spec gives ${stepReal(w.elevation)}")
+  else if pointText(m, argOf(ax, 0)) != at then Err("${who}: placed at ${pointText(m, argOf(ax, 0))}, want ${at}")
+  else Ok(())
+}
+
+-- Each storey: placed relative to the building that aggregates it, at its
+-- elevation.
+pure func storeyFacts(spec: BimSpec, ents: [StepEnt], m: M.Map[int, StepEnt]) -> Result[(), string] {
+  let parentOf = M.fromList(flatMap(\e. map(\r. (r, argOf(e, 4)), listItems(argOf(e, 5))), ofKind(ents, "IFCRELAGGREGATES")))
+  let ss = ofKind(ents, "IFCBUILDINGSTOREY")
+  let want = flatMap(\b. b.storeys, spec.buildings)
+  if listLength(ss) != listLength(want) then
+    Err("the file has ${show(listLength(ss))} IFCBUILDINGSTOREY entities, the spec ${show(listLength(want))}")
+  else {
+    let _r = mapResult(\q. { let (s, w) = q; storeyProblem(m, parentOf, s, w) }, zip(ss, want))?
+    Ok(())
+  }
+}
+
+pure func propText(m: M.Map[int, StepEnt], r: string) -> string =
+  match entAt(m, r) {
+    Some(p) => if p.kind == "IFCPROPERTYSINGLEVALUE" then "${argOf(p, 0)}=${argOf(p, 2)}" else p.kind,
+    None => "?"
+  }
+
+pure func wantPsets(kind: string, name: string, psets: [BimPset]) -> [string] =
+  map(\ps. "${kind} ${stepString(name)}: ${stepString(ps.name)} {${join("; ", map(\p. "${stepString(p.name)}=${stepValue(p)}", ps.props))}}", psets)
+
+-- Each property set: attached once, to the object the spec puts it on,
+-- with each property's typed value.
+pure func psetFacts(spec: BimSpec, ents: [StepEnt], m: M.Map[int, StepEnt]) -> Result[(), string] {
+  let member = \r. "${kindOf(m, r)} ${nameOf(m, r)}"
+  let sig = \r. {
+    let owners = join(", ", map(member, listItems(argOf(r, 4))))
+    match entAt(m, argOf(r, 5)) {
+      Some(ps) =>
+        if ps.kind != "IFCPROPERTYSET" then "${owners}: ${ps.kind}"
+        else "${owners}: ${argOf(ps, 2)} {${join("; ", map(\p. propText(m, p), listItems(argOf(ps, 4))))}}",
+      None => "${owners}: ?"
+    }
+  }
+  let got = map(sig, ofKind(ents, "IFCRELDEFINESBYPROPERTIES"))
+  let want = wantPsets("IFCSITE", spec.site.name, spec.site.psets)
+    ++ flatMap(\b. wantPsets("IFCBUILDING", b.name, b.psets), spec.buildings)
+  let sets = listLength(ofKind(ents, "IFCPROPERTYSET"))
+  match firstDiff("property set", want, got, "the file has") {
+    Some(d) => Err(d),
+    None => if sets != listLength(want) then Err("the file has ${show(sets)} IFCPROPERTYSET entities for ${show(listLength(want))} relations")
+      else Ok(())
+  }
+}
+
+-- Read the DATA section of a written file entity by entity and check it
+-- against the spec. Ok carries the entity count.
+export pure func ifcCensus(spec: BimSpec, content: string) -> Result[int, string] {
+  let lines = dataSection(content)
+  let parsed = map(parseDataLine, lines)
+  match findIndex(\o. match o { None => true, _ => false }, parsed) {
+    Some(i) => Err("DATA line ${show(i + 1)} is not an entity instance: ${itemAt(lines, i)}"),
+    None => {
+      let ents = flatMap(\o. match o { Some(e) => [e], None => [] }, parsed)
+      let m = M.fromList(map(\e. (e.id, e), ents))
+      let _seq = idSequence(ents)?
+      let _refs = backwardRefs(ents)?
+      let _gids = globalIds(spec, ents)?
+      let _proj = projectFacts(spec, ents, m)?
+      let siteLp = siteFacts(spec, ents, m)?
+      let _b = buildingFacts(spec, ents, m, siteLp)?
+      let _a = aggregationFacts(spec, ents, m)?
+      let _s = storeyFacts(spec, ents, m)?
+      let _p = psetFacts(spec, ents, m)?
+      if listLength(ents) == 0 then Err("the DATA section is empty") else Ok(listLength(ents))
+    }
+  }
+}
+
+-- The census, then the existing parser. Ok carries the entity count.
+export pure func ifcReadBack(spec: BimSpec, content: string) -> Result[int, string] {
+  let n = ifcCensus(spec, content)?
+  parserReadBack(spec, content, n)
+}
+
+-- A small spec used by the tests below: two buildings, three storeys, a
+-- site property set and a building property set.
+pure func testSpecText() -> string =
+  "{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\",\"psets\":{\"Site\":{\"Code\":{\"type\":\"IfcIdentifier\",\"value\":\"X-1\"}}}},\"buildings\":[{\"name\":\"B1\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,6],\"storeys\":[{\"name\":\"L1\",\"elevation\":0},{\"name\":\"L2\",\"elevation\":3}],\"psets\":{\"Id\":{\"Phase\":{\"type\":\"IfcInteger\",\"value\":1},\"Live\":{\"type\":\"IfcBoolean\",\"value\":true}}}},{\"name\":\"Owner's \\\"B2\\\" caf\u{e9}\",\"footprint\":[[10,0],[14,0],[14,3],[10,3]],\"z\":[-1,2.5],\"storeys\":[{\"name\":\"G\",\"elevation\":-1}]}]}"
+
+pure func testRenderReadsBack() -> bool
+  tests [((), true)]
+{
+  match parseBimSpec(testSpecText()) {
+    Err(_) => false,
+    Ok(s) => {
+      let content = renderIfc(s)
+      let data = ifcDataLines(s)
+      ifcReadBack(s, content) == Ok(listLength(data))
+        && startsWith(content, "ISO-10303-21;\nHEADER;\n")
+        && endsWith(content, "ENDSEC;\nEND-ISO-10303-21;\n")
+        && any(\l. l == "FILE_SCHEMA(('IFC4'));", split(content, "\n"))
+        && renderIfc(s) == content
+    }
+  }
+}
+
+-- Lines of the test spec's file, as written: head 1-17, site property set
+-- 18-20, building B1 from 21 (placement, 3 points, polyline, profile,
+-- extrusion base, solid, representation, product shape, building 32),
+-- storeys 33-40, their aggregation 41, B1's property set 42-45. GlobalIds
+-- checked against Python's sha256 + ifcopenshell.guid.compress.
+pure func testFileFacts() -> [string]
+  tests [((), ["#21=IFCLOCALPLACEMENT(#15,#3);",
+               "#25=IFCPOLYLINE((#22,#23,#24,#22));",
+               "#26=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#25);",
+               "#29=IFCEXTRUDEDAREASOLID(#26,#28,#2,6.0);",
+               "#30=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#29));",
+               "#31=IFCPRODUCTDEFINITIONSHAPE($,$,(#30));",
+               "#32=IFCBUILDING('1zQc3OYjhntd4du9xBGNQe',$,'B1',$,$,#21,#31,$,.ELEMENT.,$,$,$);",
+               "#10=IFCUNITASSIGNMENT((#6,#7,#8,#9));",
+               "#6=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+               "#39=IFCLOCALPLACEMENT(#21,#38);",
+               "#40=IFCBUILDINGSTOREY('2i_NTQUxjcyWZR49Mu9I9o',$,'L2',$,$,#39,$,$,.ELEMENT.,3.0);",
+               "#41=IFCRELAGGREGATES('1oloEF5tJoBA6rfEKPZY$u',$,$,$,#32,(#36,#40));",
+               "#42=IFCPROPERTYSINGLEVALUE('Phase',$,IFCINTEGER(1),$);",
+               "#43=IFCPROPERTYSINGLEVALUE('Live',$,IFCBOOLEAN(.T.),$);",
+               "#44=IFCPROPERTYSET('0G0pGAS5N2BqeCXORt0O$j',$,'Id',$,(#42,#43));",
+               "#45=IFCRELDEFINESBYPROPERTIES('3kRdkdfGhkdUt$RHfeqBiw',$,$,$,(#32),#44);",
+               "#58=IFCBUILDING('3zI5AMXuHeY2k2Jhe3yW66',$,'Owner''s \"B2\" caf\\X2\\00E9\\X0\\',$,$,#46,#57,$,.ELEMENT.,$,$,$);",
+               "#64=IFCRELAGGREGATES('0qWwhDWOqt9CiN68C7tVIy',$,$,$,#16,(#32,#58));"])]
+{
+  match parseBimSpec(testSpecText()) {
+    Err(e) => [e],
+    Ok(s) => {
+      let data = ifcDataLines(s)
+      let pick = \p. match find(\l. startsWith(l, p), data) { Some(l) => l, None => "missing ${p}" }
+      map(pick, ["#21=", "#25=", "#26=", "#29=", "#30=", "#31=", "#32=", "#10=", "#6=", "#39=", "#40=", "#41=", "#42=", "#43=", "#44=", "#45=", "#58=", "#64="])
+    }
+  }
+}
+
+-- The census refuses each structural fault a hand-written IFC has shown.
+pure func censusOf(from: string, to: string) -> string
+  tests [
+    (("", ""), "ok"),
+    (("FILE_SCHEMA(('IFC4'))", "FILE_SCHEMA(('IFC2X3'))"), "schema: parser read IFC2X3"),
+    (("IFCBUILDING('1zQc3OYjhntd4du9xBGNQe'", "IFCBUILDING('1zQc3OYjhntd4du9xBGNQf'"), "GlobalId 5: spec gives \"1zQc3OYjhntd4du9xBGNQe\", the file has \"1zQc3OYjhntd4du9xBGNQf\""),
+    (("#32=IFCBUILDING('", "#32=IFCBUILDING('X"), "#32: GlobalId X1zQc3OYjhntd4du9xBGNQe is not 22 characters of IFC base64"),
+    (("IFCLOCALPLACEMENT(#15,#3);\n#22=", "IFCLOCALPLACEMENT(#15,#30);\n#22="), "#21 IFCLOCALPLACEMENT refers to an entity that is not written before it"),
+    ((",#21,#31,$,.ELEMENT.", ",#30,#31,$,.ELEMENT."), "building 'B1': ObjectPlacement is IFCSHAPEREPRESENTATION (#30), not IFCLOCALPLACEMENT"),
+    ((",#21,#31,$,.ELEMENT.", ",#21,#30,$,.ELEMENT."), "building 'B1': Representation is IFCSHAPEREPRESENTATION (#30), not IFCPRODUCTDEFINITIONSHAPE"),
+    (("IFCPOLYLINE((#22,#23,#24,#22))", "IFCPOLYLINE((#22,#23,#24))"), "building 'B1': polyline has 3 points, want 4 (the footprint, closed)"),
+    (("IFCPOLYLINE((#22,#23,#24,#22))", "IFCPOLYLINE((#22,#23,#24,#23))"), "building 'B1': polyline is not closed (first #22, last #23)"),
+    (("'Body','SweptSolid'", "'Body','Brep'"), "building 'B1': representation 'Body'/'Brep', not 'Body'/'SweptSolid'"),
+    (("IFCINTEGER(1)", "IFCREAL(1.0)"), "property set 1: spec gives \"IFCBUILDING 'B1': 'Id' {'Phase'=IFCINTEGER(1); 'Live'=IFCBOOLEAN(.T.)}\", the file has \"IFCBUILDING 'B1': 'Id' {'Phase'=IFCREAL(1.0); 'Live'=IFCBOOLEAN(.T.)}\""),
+    (("IFCUNITASSIGNMENT((#6,#7,#8,#9))", "IFCUNITASSIGNMENT((#6,#7,#8))"), "project: units [.LENGTHUNIT. $ .METRE., .AREAUNIT. $ .SQUARE_METRE., .VOLUMEUNIT. $ .CUBIC_METRE.], want [.LENGTHUNIT. $ .METRE., .AREAUNIT. $ .SQUARE_METRE., .VOLUMEUNIT. $ .CUBIC_METRE., .PLANEANGLEUNIT. $ .RADIAN.]"),
+    (("$,#16,(#32,", "$,#16,(#62,"), "aggregation 3: spec gives \"IFCSITE 'S' > IFCBUILDING 'B1', IFCBUILDING 'Owner''s \"B2\" caf\\X2\\00E9\\X0\\'\", the file has \"IFCSITE 'S' > IFCBUILDINGSTOREY 'G', IFCBUILDING 'Owner''s \"B2\" caf\\X2\\00E9\\X0\\'\""),
+    (("IFCLOCALPLACEMENT(#21,#38)", "IFCLOCALPLACEMENT(#15,#38)"), "storey 'L2': placed relative to #15, not its building's placement #21"),
+    (("IFCEXTRUDEDAREASOLID(#26,#28,#2,6.0)", "IFCEXTRUDEDAREASOLID(#26,#28,#2,0.0)"), "building 'B1': extrusion depth 0.0, spec gives 6.0")
+  ]
+{
+  match parseBimSpec(testSpecText()) {
+    Err(e) => e,
+    Ok(s) => {
+      let content = renderIfc(s)
+      let edited = if length(from) == 0 then content else replaceFirst(content, from, to)
+      match ifcReadBack(s, edited) {
+        Ok(_) => "ok",
+        Err(e) => e
+      }
+    }
+  }
+}
+
+-- The parser half of the read-back sees what the census does not: a spec
+-- that differs from the file in names, elevations, values or units.
+pure func testParserReadBack() -> [string]
+  tests [((), ["ok 64",
+               "spatial row 3: spec gives \"IFCBUILDINGSTOREY|L0|0.0\", parser read \"IFCBUILDINGSTOREY|L1|0.0\"",
+               "spatial row 4: spec gives \"IFCBUILDINGSTOREY|L2|3.5\", parser read \"IFCBUILDINGSTOREY|L2|3.0\"",
+               "property row 1: spec gives \"B1|Id|Phase|2\", parser read \"B1|Id|Phase|1\"",
+               "units: spec gives Length: millimeters; Area: square_metre; Volume: cubic_metre; Angle: radian, parser read Length: meter; Area: square_metre; Volume: cubic_metre; Angle: radian",
+               "entities: the file has 65, parser read 64",
+               "project: spec has Q, parser read P"])]
+{
+  match parseBimSpec(testSpecText()) {
+    Err(e) => [e],
+    Ok(s) => {
+      let content = renderIfc(s)
+      let show1 = \r. match r { Ok(n) => "ok ${show(n)}", Err(e) => e }
+      let b1 = match nth(s.buildings, 0) { Some(b) => b, None => {name: "", footprint: [], z0: 0.0, z1: 1.0, storeys: [], psets: []} }
+      let others = match s.buildings { _ :: rest => rest, [] => [] }
+      let withB1 = \b. {s | buildings: b :: others}
+      let renamed = withB1({b1 | storeys: map(\st. if st.name == "L1" then {st | name: "L0"} else st, b1.storeys)})
+      let raised = withB1({b1 | storeys: map(\st. if st.name == "L2" then {st | elevation: 3.5} else st, b1.storeys)})
+      let phase2 = withB1({b1 | psets: map(\ps. {ps | props: map(\pr. if pr.name == "Phase" then {pr | value: VInt(2)} else pr, ps.props)}, b1.psets)})
+      [show1(parserReadBack(s, content, 64)),
+       show1(parserReadBack(renamed, content, 64)),
+       show1(parserReadBack(raised, content, 64)),
+       show1(parserReadBack(phase2, content, 64)),
+       show1(parserReadBack({s | units: "mm"}, content, 64)),
+       show1(parserReadBack(s, content, 65)),
+       show1(parserReadBack({s | project: "Q"}, content, 64))]
+    }
+  }
+}
+
+-- Millimetre units and a rotated, offset site, as written.
+pure func testRotatedMmHead() -> [string]
+  tests [((), ["#6=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);",
+               "#12=IFCCARTESIANPOINT((250000.0,-120000.0,1500.0));",
+               "#13=IFCDIRECTION((0.866025404,0.5,0.0));",
+               "#14=IFCAXIS2PLACEMENT3D(#12,#2,#13);",
+               "#15=IFCLOCALPLACEMENT($,#14);",
+               "#18=IFCLOCALPLACEMENT(#15,#3);",
+               "#19=IFCCARTESIANPOINT((0.0,0.0));",
+               "#20=IFCCARTESIANPOINT((18000.0,0.0));",
+               "#22=IFCPOLYLINE((#19,#20,#21,#19));",
+               "#26=IFCEXTRUDEDAREASOLID(#23,#25,#2,6400.0);",
+               "ok"])]
+{
+  let text = "{\"format\":\"docparse-bim/v1\",\"units\":\"mm\",\"project\":{\"name\":\"R\"},\"site\":{\"name\":\"S\",\"origin\":[250000,-120000,1500],\"rotation\":30},\"buildings\":[{\"name\":\"P\",\"footprint\":[[0,0],[18000,0],[18000,9000]],\"z\":[0,6400],\"storeys\":[{\"name\":\"G\",\"elevation\":0}]}]}"
+  match parseBimSpec(text) {
+    Err(e) => [e],
+    Ok(s) => {
+      let data = ifcDataLines(s)
+      let pick = \p. match find(\l. startsWith(l, p), data) { Some(l) => l, None => "missing ${p}" }
+      map(pick, ["#6=", "#12=", "#13=", "#14=", "#15=", "#18=", "#19=", "#20=", "#22=", "#26="])
+        ++ [match ifcReadBack(s, renderIfc(s)) { Ok(_) => "ok", Err(e) => e }]
+    }
+  }
+}
+
+-- `s` with the first occurrence of `from` replaced by `to`.
+pure func replaceFirst(s: string, from: string, to: string) -> string {
+  let i = strFind(s, from)
+  if i < 0 then s else "${substring(s, 0, i)}${to}${substring(s, i + length(from), length(s))}"
+}
+
+-- =====================================================================
+-- Effectful shell
+-- =====================================================================
+
+-- True when the file is JSON whose `format` names a docparse-bim spec (any
+-- version: a wrong version is refused by parseBimSpec, with its name).
+export func isBimSpecFile(path: string) -> bool ! {FS} =
+  startsWith(bimSpecFormat(readFile(path)), "docparse-bim/")
+
+-- Validate the spec, write the IFC, read it back. A refused spec writes
+-- nothing; a file that does not read back as the spec is removed.
+export func writeIfcFromSpec(specPath: string, outPath: string) -> Result[string, string] ! {FS} =
+  match parseBimSpec(readFile(specPath)) {
+    Err(e) => Err(e),
+    Ok(spec) => {
+      writeFile(outPath, renderIfc(spec));
+      match ifcReadBack(spec, readFile(outPath)) {
+        Err(d) => {
+          removeFile(outPath);
+          Err("read-back of ${outPath} differs from the spec: ${d}")
+        },
+        Ok(n) => {
+          let storeys = listLength(flatMap(\b. b.storeys, spec.buildings))
+          let psets = listLength(spec.site.psets) + listLength(flatMap(\b. b.psets, spec.buildings))
+          Ok("Generated IFC: ${outPath} (IFC4, ${spec.units}, ${show(listLength(spec.buildings))} buildings, ${show(storeys)} storeys, ${show(psets)} property sets, ${show(n)} entities; read back: spatial tree, placements, bodies, GlobalIds and typed property values match)")
+        }
+      }
+    }
+  }

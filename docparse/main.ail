@@ -44,6 +44,7 @@ import docparse/services/odp_generator (generateOdpResult)
 import docparse/services/ods_generator (generateOdsResult)
 import docparse/services/qmd_generator (generateQmd)
 import docparse/services/dxf_writer (isCadSpecFile, writeDxfFromSpec)
+import docparse/services/ifc_writer (isBimSpecFile, writeIfcFromSpec)
 import docparse/services/ai_generator (aiGenerateBlocks)
 import docparse/services/xml_helpers (xmlEscape)
 import docparse/services/omml (renderOmml)
@@ -283,6 +284,11 @@ func parseOne(filepath: string, opts: ParseOptions, outDir: string, doSummarize:
   --   docparse plan.cad.json --convert plan.dxf
   else if getExtension(filepath) == "json" && isCadSpecFile(filepath) then
     runCadSpec(filepath, convertTarget)
+  -- A docparse-bim spec describes a site and its buildings: it converts to
+  -- .ifc only, through the IFC writer (validate, write, read back).
+  --   docparse model.bim.json --convert model.ifc
+  else if getExtension(filepath) == "json" && isBimSpecFile(filepath) then
+    runBimSpec(filepath, convertTarget)
   else if getExtension(filepath) == "json" && isBlocksDocument(filepath) then
     runBlocksInput(filepath, outDir, doSummarize, convertTarget, referenceDoc,
                    referenceSection, tableStyle, slideSize, refOpts)
@@ -335,6 +341,26 @@ func runCadSpec(filepath: string, convertTarget: string) -> bool ! {IO, FS} {
   else match writeDxfFromSpec(filepath, convertTarget) {
     Ok(msg) => { println(msg); true },
     Err(e) => { println("Error generating DXF: ${e}"); false }
+  }
+}
+
+-- Write a docparse-bim/v1 spec as IFC4. Refused specs write nothing; the
+-- writer reads its own output back and removes a file that differs.
+func runBimSpec(filepath: string, convertTarget: string) -> bool ! {IO, FS} {
+  println("File:     ${filepath}");
+  println("Format:   docparse-bim spec (json)");
+  println("");
+  if length(convertTarget) == 0 then {
+    println("Error: ${filepath} is a docparse-bim spec; convert it with --convert out.ifc");
+    false
+  }
+  else if getExtension(convertTarget) != "ifc" then {
+    println("Error: a docparse-bim spec converts to .ifc only (target is .${getExtension(convertTarget)})");
+    false
+  }
+  else match writeIfcFromSpec(filepath, convertTarget) {
+    Ok(msg) => { println(msg); true },
+    Err(e) => { println("Error generating IFC: ${e}"); false }
   }
 }
 
@@ -868,7 +894,11 @@ func writeOutputs(doc: ParsedDocument, result: ExtractionResult, outDir: string,
       println("Error: .dxf output is written from a docparse-cad/v1 JSON spec, not from a parsed document");
       exit(1)
     }
-    else println("Unsupported conversion format: ${convertExt} (supported: html, docx, pptx, xlsx, odt, odp, ods, md, qmd; dxf from a docparse-cad/v1 spec)")
+    else if convertExt == "ifc" then {
+      println("Error: .ifc output is written from a docparse-bim/v1 JSON spec, not from a parsed document");
+      exit(1)
+    }
+    else println("Unsupported conversion format: ${convertExt} (supported: html, docx, pptx, xlsx, odt, odp, ods, md, qmd; dxf from a docparse-cad/v1 spec; ifc from a docparse-bim/v1 spec)")
   }
   else ();
 
