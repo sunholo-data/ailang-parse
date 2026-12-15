@@ -9,6 +9,53 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.72.0](https://github.com/sunholo-data/ailang-parse/compare/v0.71.0...v0.72.0) — 2026-12-15
+
+**Requires AILANG >= 1.0.0** (unchanged). DXF and IFC parsers that a person (or an agent) can check engineering work with: per-entity DXF geometry, IFC output with nothing cut off, structural checks, and world placements; DXF writer `mtext`, Windows-1252 text, rotation and linetypes; IFC writer values derived from geometry. New exported modules: `docparse/services/dxf_entities`, `step_p21`, `ifc_frames`, `ifc_geometry`, `ifc_model`, `ifc_checks`.
+
+### DXF
+
+- **Per-entity geometry, opt-in** (`--dxf-entities` or `DOCPARSE_DXF_ENTITIES=1`): a "DXF Entities" table with handle, type, layer, points, closed, length, area, radius, height, rotation and text/block for every entity; polyline length and area include bulge arcs. On 48 real-world drawings, 4,748 rows agree with ezdxf with 0 differences (`benchmarks/check_dxf_entities_ezdxf.py`).
+- **Parser fixes:**
+  - TEXT is kept literally (backslashes, braces, leading spaces).
+  - `\U+XXXX` is decoded, and `%%c`/`%%d`/`%%p` decode to Ø/°/±.
+  - The 1e20 "Drawing Extents" sentinel is gone: unset header extents are replaced by the union of entity points, and labelled as such.
+  - Pre-R2007 files declared (or defaulting to) ANSI_1252 are decoded as Windows-1252.
+  - On those 48 drawings, 2,141 of 2,141 text strings now match ezdxf (29 did not before).
+- **Writer:**
+  - `mtext` entities, with line breaks, escaping and no length limit.
+  - Characters that Windows-1252 has are written as bytes under `$DWGCODEPAGE` ANSI_1252, so ezdxf reads °, ±, Ø, ², é and € back exactly. Others stay `\U+XXXX`.
+  - Optional TEXT `rotation`.
+  - Layer `linetype`: CONTINUOUS, DASHED or CENTER, using the acad.lin patterns.
+  - Read-back also checks MTEXT, the bytes on disk and each layer's linetype.
+
+### IFC
+
+- **Nothing is cut off.** The 500-row element and property caps, the 4-related-objects and 30-class caps are gone, in JSON and Markdown. A new linear STEP reader (`step_p21`) replaces the quadratic one: a 26 MB model went from 434 s to 45 s. More property kinds are read (enumerated, bounded, list, reference, complex, table values, quantities, and type-object psets).
+- **Structural checks as warnings** ("IFC check failed: ..."):
+  - duplicate or malformed GlobalIds;
+  - a `$` or non-IfcObjectPlacement ObjectPlacement;
+  - a Representation that is not an IfcProductDefinitionShape;
+  - spatial elements not aggregated under the project.
+
+  The spatial and element tables gain GlobalId, Parent and Entity columns, and the element table also gains ObjectType and PredefinedType. Consistency notes flag a property set that a spatial element lacks while its peers have it.
+- **World placements and body extents:**
+  - IfcLocalPlacement chains are composed.
+  - Bounding boxes are given for extrusions, face sets, faceted B-reps, swept disks and mapped items.
+  - Other bodies get a stated reason, never a wrong box.
+  - Checked against ifcopenshell on 8 models: every placement agrees, and every box agrees exactly or, for curved bodies, within 1%.
+- **Fixes:**
+  - IfcGridAxis and other non-products are no longer listed as products.
+  - IfcProject's LongName no longer shows a context reference.
+  - The mixed-frame 3D bounding box is replaced by the world box.
+- **Writer:** property values can be derived from geometry (`{"type": "IfcAreaMeasure", "derive": "gross_floor_area"}`, also `footprint_area` and `height`), so stated areas cannot disagree with the model. The read-back now fails on any structural check.
+
+### Checks
+
+`check_cad_bim_writers.sh` runs 67 checks (DXF and IFC writers, their refusals, and the parsers against ezdxf and ifcopenshell), on AILANG v1.0.0 and current. The full `--test` suite and the office structural benchmark (100%) pass, and the browser module budget holds (DXF parser at 94k of 100k type-check steps: split it before adding more).
+
+---
+
 ## [v0.71.0](https://github.com/sunholo-data/ailang-parse/compare/v0.70.0...v0.71.0) — 2026-12-15
 
 **Requires AILANG >= 1.0.0** (raised from 0.61.0). The writers below use the `?` operator and standard-library functions that AILANG 0.61.0 lacks (`std/string.padLeft`, `std/list.enumerate`, `find`, `groupBy`, `std/result.mapResult`). The CI floor check now builds AILANG v1.0.0. The browser Workbench is unaffected: it does not load the writer.
