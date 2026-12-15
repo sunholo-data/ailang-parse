@@ -1,0 +1,429 @@
+module docparse/services/dxf_entities
+
+-- Per-entity geometry for ASCII DXF, opt-in:
+--
+--   docparse drawing.dxf --dxf-entities
+--
+-- The default DXF parse (dxf_parser) summarises a drawing: per-layer counts,
+-- notes, one bounding box per layer. This adds one table row per entity of
+-- the ENTITIES section, in file order, with what a reviewer needs to check
+-- geometry against a requirement:
+--
+--   Handle | Type | Layer | Points | Closed | Length | Area | Radius |
+--   Height | Rotation | Text / Block
+--
+--   LINE        Points start; end.  Length.
+--   LWPOLYLINE  Points every vertex.  Closed yes/no.  Length is the
+--               perimeter (closing segment included when closed, bulge arcs
+--               as arcs).  Area when closed.
+--   CIRCLE      Points the centre.  Radius, Length (circumference), Area.
+--   ARC         Points the centre.  Radius (angles are not listed).
+--   TEXT        Points the insertion point.  Height, Rotation (degrees),
+--               Text (decoded as dxf_parser decodes notes, spaces kept).
+--   MTEXT       Same as TEXT; rotation from the direction vector (11/21)
+--               when present, else group 50; inline codes cleaned.
+--   INSERT      Points the insertion point.  Rotation; the block name in
+--               Text / Block.
+--   POINT       Points the point.
+--   any other   Handle, type and layer only.
+--
+-- Coordinates are the XY values as stored (Z and the extrusion direction are
+-- ignored, so an entity drawn in a mirrored OCS is reported in its own
+-- coordinates). Numbers are fixed-point to 1e-6 with trailing zeros dropped.
+-- ATTRIB, VERTEX and SEQEND are parts of the entity before them and get no
+-- row of their own; entities inside block definitions are not listed.
+--
+-- Not loaded by the browser build (it would not fit the per-module
+-- type-check budget alongside dxf_parser), and not a package export: the CLI
+-- (docparse/main.ail) appends the section when ParseOptions.dxfEntities is set.
+
+import std/string (length, trim, split, join, stringToInt, stringToFloat, endsWith, substring, padLeft)
+import std/list (map, foldl, reverse, length as listLength)
+import std/math (sqrt, atan, sin, absFloat, round, floatToInt, PI)
+import std/option (Option, Some, None)
+import docparse/types/document (Block, TableBlock, SectionBlock, TableCell, simpleCell, mkTableFull, mkHeading, mkPara, mkSection)
+import docparse/services/dxf_parser (dxfPlainText, cleanDxfText)
+
+-- =====================================================================
+-- Types
+-- =====================================================================
+
+-- A vertex and the bulge of the segment that starts at it (LWPOLYLINE
+-- group 42: tan(angle/4), positive counter-clockwise; 0 for a straight
+-- segment).
+export type DxfVertex = {x: float, y: float, bulge: float}
+
+export type DxfEntity = {
+  kind: string,
+  handle: string,
+  layer: string,
+  verts: [DxfVertex],  -- group 10/20 points in file order
+  flags: int,          -- group 70 (LWPOLYLINE: bit 0 = closed)
+  x2: float,           -- group 11/21 (LINE end, MTEXT direction)
+  y2: float,
+  hasEnd: bool,
+  radius: float,       -- group 40 on CIRCLE/ARC
+  height: float,       -- group 40 on TEXT/MTEXT
+  rotation: float,     -- group 50 on TEXT/MTEXT/INSERT
+  text: string,        -- group 1
+  chunks: [string],    -- group 3 (MTEXT text over 250 characters), reversed
+  name: string         -- group 2 (INSERT block name)
+}
+
+type GeoScan = {
+  expectVal: bool,
+  code: int,
+  section: string,
+  awaitName: bool,
+  cur: DxfEntity,
+  out: [DxfEntity]
+}
+
+pure func geoEmpty() -> DxfEntity = {
+  kind: "", handle: "", layer: "0", verts: [], flags: 0,
+  x2: 0.0, y2: 0.0, hasEnd: false, radius: 0.0, height: 0.0, rotation: 0.0,
+  text: "", chunks: [], name: ""
+}
+
+-- =====================================================================
+-- Scanning
+-- =====================================================================
+
+pure func geoFloat(s: string) -> float =
+  match stringToFloat(trim(s)) {
+    Some(f) => f,
+    None => 0.0
+  }
+
+-- Entities whose points are collected (others are listed without geometry).
+pure func geoTracksPoints(kind: string) -> bool =
+  kind == "LINE" || kind == "LWPOLYLINE" || kind == "CIRCLE" || kind == "ARC" ||
+  kind == "TEXT" || kind == "MTEXT" || kind == "INSERT" || kind == "POINT"
+
+-- Parts of the entity before them, not entities of their own.
+pure func geoIsPart(kind: string) -> bool =
+  kind == "ATTRIB" || kind == "VERTEX" || kind == "SEQEND"
+
+pure func geoSetY(verts: [DxfVertex], y: float) -> [DxfVertex] =
+  match verts {
+    [] => [],
+    v :: rest => { v | y: y } :: rest
+  }
+
+pure func geoSetBulge(verts: [DxfVertex], b: float) -> [DxfVertex] =
+  match verts {
+    [] => [],
+    v :: rest => { v | bulge: b } :: rest
+  }
+
+-- One group code/value pair applied to the entity being read. Vertices are
+-- kept newest first while scanning.
+pure func geoField(e: DxfEntity, code: int, val: string) -> DxfEntity =
+  if code == 5 then { e | handle: trim(val) }
+  else if code == 8 then { e | layer: trim(val) }
+  else if code == 1 then { e | text: val }
+  else if code == 3 then { e | chunks: val :: e.chunks }
+  else if code == 2 then { e | name: trim(val) }
+  else if not geoTracksPoints(e.kind) then e
+  else if code == 10 then { e | verts: {x: geoFloat(val), y: 0.0, bulge: 0.0} :: e.verts }
+  else if code == 20 then { e | verts: geoSetY(e.verts, geoFloat(val)) }
+  else if code == 42 && e.kind == "LWPOLYLINE" then { e | verts: geoSetBulge(e.verts, geoFloat(val)) }
+  else if code == 11 then { e | x2: geoFloat(val), hasEnd: true }
+  else if code == 21 then { e | y2: geoFloat(val) }
+  else if code == 40 && (e.kind == "CIRCLE" || e.kind == "ARC") then { e | radius: geoFloat(val) }
+  else if code == 40 && (e.kind == "TEXT" || e.kind == "MTEXT") then { e | height: geoFloat(val) }
+  else if code == 50 && e.kind != "ARC" then { e | rotation: geoFloat(val) }
+  else if code == 70 then { e | flags: match stringToInt(trim(val)) { Some(n) => n, None => 0 } }
+  else e
+
+pure func geoFlush(st: GeoScan) -> GeoScan {
+  let e = st.cur;
+  if length(e.kind) == 0 || geoIsPart(e.kind) then { st | cur: geoEmpty() }
+  else { st | cur: geoEmpty(), out: { e | verts: reverse(e.verts) } :: st.out }
+}
+
+pure func geoPair(st: GeoScan, code: int, val: string) -> GeoScan {
+  let tv = trim(val);
+  if code == 0 && tv == "SECTION" then { geoFlush(st) | awaitName: true, section: "" }
+  else if st.awaitName && code == 2 then { st | awaitName: false, section: tv }
+  else if st.section != "ENTITIES" then st
+  else if code == 0 then {
+    let st1 = geoFlush(st);
+    let blank = geoEmpty();
+    if tv == "ENDSEC" || tv == "EOF" then { st1 | section: "" }
+    else { st1 | cur: { blank | kind: tv } }
+  }
+  else if length(st.cur.kind) == 0 then st
+  else { st | cur: geoField(st.cur, code, val) }
+}
+
+pure func geoLine(st: GeoScan, raw: string) -> GeoScan {
+  let line = if endsWith(raw, "\r") then substring(raw, 0, length(raw) - 1) else raw;
+  if st.expectVal then geoPair({ st | expectVal: false }, st.code, line)
+  else match stringToInt(trim(line)) {
+    Some(c) => { st | expectVal: true, code: c },
+    None => st
+  }
+}
+
+-- Every entity of the ENTITIES section, in file order.
+export pure func dxfEntities(content: string) -> [DxfEntity] {
+  let init = { expectVal: false, code: 0, section: "", awaitName: false, cur: geoEmpty(), out: [] };
+  let st = foldl(geoLine, init, split(content, "\n"));
+  reverse(geoFlush(st).out)
+}
+
+-- =====================================================================
+-- Geometry
+-- =====================================================================
+
+pure func dist(a: DxfVertex, b: DxfVertex) -> float =
+  sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y))
+
+-- Length of the segment from a to b with a's bulge: the chord, or the arc
+-- of included angle 4 atan(bulge).
+export pure func segmentLength(a: DxfVertex, b: DxfVertex) -> float {
+  let c = dist(a, b);
+  if a.bulge == 0.0 || c == 0.0 then c
+  else {
+    let theta = absFloat(4.0 * atan(a.bulge));
+    theta * c / (2.0 * sin(theta / 2.0))
+  }
+}
+
+-- Signed area between the bulge arc and its chord: positive for a
+-- counter-clockwise arc (bulge > 0), which lies to the right of the chord.
+pure func segmentBulgeArea(a: DxfVertex, b: DxfVertex) -> float {
+  let c = dist(a, b);
+  if a.bulge == 0.0 || c == 0.0 then 0.0
+  else {
+    let theta = absFloat(4.0 * atan(a.bulge));
+    let r = c / (2.0 * sin(theta / 2.0));
+    let seg = r * r * (theta - sin(theta)) / 2.0;
+    if a.bulge > 0.0 then seg else 0.0 - seg
+  }
+}
+
+-- Consecutive vertex pairs, plus last-to-first when closed.
+pure func segments(verts: [DxfVertex], closed: bool) -> [(DxfVertex, DxfVertex)] =
+  match verts {
+    [] => [],
+    first :: _ => geoPairsFrom(verts, first, closed)
+  }
+
+pure func geoPairsFrom(verts: [DxfVertex], first: DxfVertex, closed: bool) -> [(DxfVertex, DxfVertex)] =
+  match verts {
+    [] => [],
+    a :: rest => match rest {
+      [] => if closed then [(a, first)] else [],
+      b :: _ => (a, b) :: geoPairsFrom(rest, first, closed)
+    }
+  }
+
+-- Polyline length: straight segments and bulge arcs, closing segment
+-- included when closed.
+export pure func polylineLength(verts: [DxfVertex], closed: bool) -> float =
+  foldl(\acc p. { let (a, b) = p; acc + segmentLength(a, b) }, 0.0, segments(verts, closed))
+
+-- Area of a closed polyline: the shoelace polygon plus the signed circular
+-- segment of every bulge.
+export pure func polylineArea(verts: [DxfVertex]) -> float {
+  let total = foldl(\acc p. {
+    let (a, b) = p;
+    acc + (a.x * b.y - b.x * a.y) / 2.0 + segmentBulgeArea(a, b)
+  }, 0.0, segments(verts, true));
+  absFloat(total)
+}
+
+-- atan2 in degrees, normalised to [0, 360).
+export pure func directionDegrees(dx: float, dy: float) -> float {
+  let rad = if dx > 0.0 then atan(dy / dx)
+    else if dx < 0.0 then atan(dy / dx) + PI()
+    else if dy > 0.0 then PI() / 2.0
+    else if dy < 0.0 then 0.0 - PI() / 2.0
+    else 0.0;
+  let deg = rad * 180.0 / PI();
+  if deg < 0.0 then deg + 360.0 else deg
+}
+
+-- =====================================================================
+-- Formatting
+-- =====================================================================
+
+pure func dropZeros(s: string) -> string =
+  if length(s) > 1 && endsWith(s, "0") then dropZeros(substring(s, 0, length(s) - 1)) else s
+
+-- Fixed point to 1e-6, trailing zeros dropped, no "-0".
+export pure func geoNum(v: float) -> string {
+  if absFloat(v) >= 1000000000000.0 then show(v)
+  else {
+    let scaled = floatToInt(round(absFloat(v) * 1000000.0));
+    let whole = scaled / 1000000;
+    let frac = scaled % 1000000;
+    let sign = if v < 0.0 && scaled > 0 then "-" else "";
+    if frac == 0 then "${sign}${show(whole)}"
+    else "${sign}${show(whole)}.${dropZeros(padLeft(show(frac), 6, "0"))}"
+  }
+}
+
+pure func geoPoint(v: DxfVertex) -> string = "${geoNum(v.x)},${geoNum(v.y)}"
+
+pure func geoFirst(e: DxfEntity) -> string =
+  match e.verts {
+    v :: _ => geoPoint(v),
+    [] => ""
+  }
+
+-- The cells after Handle, Type and Layer: Points, Closed, Length, Area,
+-- Radius, Height, Rotation, Text / Block.
+pure func geoCells(e: DxfEntity) -> [string] =
+  if e.kind == "LINE" then geoLineCells(e)
+  else if e.kind == "LWPOLYLINE" then geoPolyCells(e)
+  else if e.kind == "CIRCLE" then [geoFirst(e), "", geoNum(2.0 * PI() * e.radius), geoNum(PI() * e.radius * e.radius), geoNum(e.radius), "", "", ""]
+  else if e.kind == "ARC" then [geoFirst(e), "", "", "", geoNum(e.radius), "", "", ""]
+  else if e.kind == "TEXT" then [geoFirst(e), "", "", "", "", geoNum(e.height), geoNum(e.rotation), dxfPlainText(e.text)]
+  else if e.kind == "MTEXT" then geoMtextCells(e)
+  else if e.kind == "INSERT" then [geoFirst(e), "", "", "", "", "", geoNum(e.rotation), e.name]
+  else if e.kind == "POINT" then [geoFirst(e), "", "", "", "", "", "", ""]
+  else ["", "", "", "", "", "", "", ""]
+
+pure func geoLineCells(e: DxfEntity) -> [string] {
+  let a = match e.verts { v :: _ => v, [] => {x: 0.0, y: 0.0, bulge: 0.0} };
+  let b = {x: e.x2, y: e.y2, bulge: 0.0};
+  ["${geoPoint(a)}; ${geoPoint(b)}", "", geoNum(dist(a, b)), "", "", "", "", ""]
+}
+
+pure func geoPolyCells(e: DxfEntity) -> [string] {
+  let closed = e.flags % 2 == 1;
+  [
+    join("; ", map(geoPoint, e.verts)),
+    if closed then "yes" else "no",
+    geoNum(polylineLength(e.verts, closed)),
+    if closed then geoNum(polylineArea(e.verts)) else "",
+    "", "", "", ""
+  ]
+}
+
+pure func geoMtextCells(e: DxfEntity) -> [string] {
+  let rot = if e.hasEnd then directionDegrees(e.x2, e.y2) else e.rotation;
+  let txt = cleanDxfText("${join("", reverse(e.chunks))}${e.text}");
+  [geoFirst(e), "", "", "", "", geoNum(e.height), geoNum(rot), txt]
+}
+
+pure func geoRow(e: DxfEntity) -> [TableCell] =
+  map(simpleCell, e.handle :: e.kind :: e.layer :: geoCells(e))
+
+-- The "drawing-entities" section, or nothing when ENTITIES is empty.
+export pure func dxfEntityBlocks(content: string) -> [Block] {
+  let ents = dxfEntities(content);
+  match ents {
+    [] => [],
+    _ => {
+      let hdrs = map(simpleCell, ["Handle", "Type", "Layer", "Points", "Closed", "Length", "Area",
+                                  "Radius", "Height", "Rotation", "Text / Block"]);
+      [mkSection("drawing-entities", [
+        mkHeading("Entities", 2),
+        mkPara("${show(listLength(ents))} entities in file order. Points are X,Y pairs as stored (Z and extrusion ignored); lengths, areas and radii are in drawing units, rotations in degrees."),
+        mkTableFull(map(geoRow, ents), hdrs, "DXF Entities")
+      ])]
+    }
+  }
+}
+
+-- =====================================================================
+-- Tests
+-- =====================================================================
+
+pure func geoNumCase(v: float) -> string
+  tests [
+    (0.0, "0"), (40.0, "40"), (-2.25, "-2.25"), (0.0000004, "0"), (-0.0000004, "0"),
+    (1234567.125, "1234567.125"), (0.3333333, "0.333333"), (2.0000006, "2.000001")
+  ]
+{
+  geoNum(v)
+}
+
+pure func v(x: float, y: float, b: float) -> DxfVertex = {x: x, y: y, bulge: b}
+
+-- Rounded to 1e-6 for comparison.
+pure func r6(x: float) -> string = geoNum(x)
+
+-- Straight polygons, a bulged slot and a half-disc, against closed-form
+-- values: a 40 x 25 rectangle (perimeter 130, area 1000), the same drawn
+-- clockwise, an open L, and a 10 x 4 slot with semicircular ends
+-- (bulge 1 = half circle: perimeter 2*10 + 4*pi, area 40 + 4*pi).
+pure func testPolylineGeometry() -> bool
+  tests [((), true)]
+{
+  let rect = [v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0), v(40.0, 25.0, 0.0), v(0.0, 25.0, 0.0)];
+  let cw = reverse(rect);
+  let ell = [v(0.0, 0.0, 0.0), v(3.0, 0.0, 0.0), v(3.0, 4.0, 0.0)];
+  let slot = [v(0.0, 0.0, 0.0), v(10.0, 0.0, 1.0), v(10.0, 4.0, 0.0), v(0.0, 4.0, 1.0)];
+  let slotCw = [v(0.0, 4.0, 0.0), v(10.0, 4.0, 0.0 - 1.0), v(10.0, 0.0, 0.0), v(0.0, 0.0, 0.0 - 1.0)];
+  let halfDisc = [v(0.0 - 1.0, 0.0, 0.0), v(1.0, 0.0, 1.0)];
+  r6(polylineLength(rect, true)) == "130" && r6(polylineArea(rect)) == "1000"
+    && r6(polylineArea(cw)) == "1000"
+    && r6(polylineLength(ell, false)) == "7" && r6(polylineLength(ell, true)) == "12"
+    && r6(polylineLength(slot, true)) == r6(20.0 + 4.0 * PI())
+    && r6(polylineArea(slot)) == r6(40.0 + 4.0 * PI())
+    && r6(polylineArea(slotCw)) == r6(40.0 + 4.0 * PI())
+    && r6(polylineArea(halfDisc)) == r6(PI() / 2.0)
+    && r6(polylineLength(halfDisc, true)) == r6(2.0 + PI())
+}
+
+pure func testDirectionDegrees() -> bool
+  tests [((), true)]
+{
+  r6(directionDegrees(1.0, 0.0)) == "0" && r6(directionDegrees(0.0, 1.0)) == "90"
+    && r6(directionDegrees(0.0 - 1.0, 0.0)) == "180" && r6(directionDegrees(0.0, 0.0 - 1.0)) == "270"
+    && r6(directionDegrees(1.0, 1.0)) == "45" && r6(directionDegrees(0.0 - 1.0, 0.0 - 1.0)) == "225"
+}
+
+pure func entityCells(b: Block) -> [[string]] =
+  match b {
+    SectionBlock(s) => foldl(\acc x. match x {
+      TableBlock(t) => map(\row. map(\c. c.text, row), t.rows),
+      _ => acc
+    }, [], s.blocks),
+    _ => []
+  }
+
+-- One row per entity in file order; ATTRIB/SEQEND fold into their INSERT;
+-- BLOCKS content is not listed; TEXT keeps its backslash and spaces.
+pure func testEntityRows() -> bool
+  tests [((), true)]
+{
+  let sample = join("\n", [
+    "0", "SECTION", "2", "BLOCKS",
+    "0", "BLOCK", "2", "B1", "0", "LINE", "5", "90", "8", "0", "10", "0", "20", "0", "11", "1", "21", "1",
+    "0", "ENDBLK", "0", "ENDSEC",
+    "0", "SECTION", "2", "ENTITIES",
+    "0", "LINE", "5", "1A", "8", "WALLS", "10", "0.0", "20", "0.0", "30", "0.0", "11", "3.0", "21", "4.0", "31", "0.0",
+    "0", "LWPOLYLINE", "5", "1B", "8", "ZONES", "90", "4", "70", "129",
+    "10", "0.0", "20", "0.0", "10", "40.0", "20", "0.0", "10", "40.0", "20", "25.0", "10", "0.0", "20", "25.0",
+    "0", "LWPOLYLINE", "5", "2B", "8", "ZONES", "90", "3", "70", "128",
+    "10", "0.0", "20", "0.0", "10", "3.0", "20", "0.0", "10", "3.0", "20", "4.0",
+    "0", "CIRCLE", "5", "1C", "8", "COLS", "10", "5.0", "20", "6.0", "40", "1.5",
+    "0", "TEXT", "5", "1D", "8", "NOTES", "10", "1.0", "20", "2.0", "40", "0.25", "50", "90.0", "1", "  A\\B %%c50",
+    "0", "MTEXT", "5", "1E", "8", "NOTES", "10", "1.0", "20", "1.0", "40", "0.2", "11", "0.0", "21", "1.0",
+    "3", "{\\fArial;LINE 1\\P", "3", "LI", "1", "NE 2}",
+    "0", "INSERT", "5", "1F", "8", "0", "66", "1", "2", "TAG", "10", "7.0", "20", "8.0",
+    "0", "ATTRIB", "5", "20", "8", "0", "2", "T", "1", "V",
+    "0", "SEQEND", "5", "21", "8", "0",
+    "0", "HATCH", "5", "22", "8", "ZONES", "10", "0.0", "20", "0.0",
+    "0", "ENDSEC", "0", "EOF"
+  ]);
+  match dxfEntityBlocks(sample) {
+    [sec] => entityCells(sec) == [
+      ["1A", "LINE", "WALLS", "0,0; 3,4", "", "5", "", "", "", "", ""],
+      ["1B", "LWPOLYLINE", "ZONES", "0,0; 40,0; 40,25; 0,25", "yes", "130", "1000", "", "", "", ""],
+      ["2B", "LWPOLYLINE", "ZONES", "0,0; 3,0; 3,4", "no", "7", "", "", "", "", ""],
+      ["1C", "CIRCLE", "COLS", "5,6", "", geoNum(3.0 * PI()), geoNum(2.25 * PI()), "1.5", "", "", ""],
+      ["1D", "TEXT", "NOTES", "1,2", "", "", "", "", "0.25", "90", "  A\\B \u{d8}50"],
+      ["1E", "MTEXT", "NOTES", "1,1", "", "", "", "", "0.2", "90", "LINE 1\nLINE 2"],
+      ["1F", "INSERT", "0", "7,8", "", "", "", "", "", "0", "TAG"],
+      ["22", "HATCH", "ZONES", "", "", "", "", "", "", "", ""]
+    ],
+    _ => false
+  }
+}

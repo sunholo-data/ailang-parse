@@ -45,12 +45,12 @@
 
 module docparse/services/orchestrator
 
-import std/string (length, toLower, startsWith, endsWith, substring, join, contains, stringToInt)
+import std/string (length, toLower, toUpper, startsWith, endsWith, substring, join, contains, stringToInt, split, trim, find)
 import std/list (concat, map, filter, take, any, length as listLength)
 import std/env (getEnvOr)
 import std/fs (readFile, readFileBase64, fileExists, writeFileBytes, removeFile)
 import std/process (exec)
-import std/bytes (fromBase64)
+import std/bytes (fromBase64, toInts, fromString, fromInts, toString as bytesToString)
 import std/option (Some, None)
 import std/io (println)
 import std/result (Ok, Err)
@@ -81,7 +81,7 @@ import docparse/services/eml_parser (
 )
 
 import docparse/services/rtf_parser (parseRtf)
-import docparse/services/dxf_parser (parseDxf)
+import docparse/services/dxf_parser (parseDxf, dxfCodepointChar)
 import docparse/services/ply_parser (parsePly)
 import docparse/services/idf_parser (parseIdf)
 import docparse/services/step_ifc_parser (parseIfc, parseStep)
@@ -119,9 +119,13 @@ export type ParseOptions = {
   extractImages: bool,  -- extract embedded binary images (DOCX/PPTX)
   threaded: bool,       -- MBOX: group messages into conversation threads
   projectRoot: string,  -- root for Process shell-outs (PDF adapter)
-  noAttachmentData: bool -- EML: omit attachment-data/attachment-ext base64
+  noAttachmentData: bool, -- EML: omit attachment-data/attachment-ext base64
                           -- blocks from output; attachment-meta is kept. No-op
                           -- when `deep` already resolved (and dropped) them.
+  dxfEntities: bool       -- DXF: append the per-entity geometry section
+                          -- (docparse/services/dxf_entities). Applied by the
+                          -- CLI (docparse/main.ail): dxf_entities is not a
+                          -- package export, so parseDocument itself ignores it.
 }
 
 export pure func defaultParseOptions() -> ParseOptions = {
@@ -131,7 +135,8 @@ export pure func defaultParseOptions() -> ParseOptions = {
   extractImages: true,
   threaded: false,
   projectRoot: "",
-  noAttachmentData: false
+  noAttachmentData: false,
+  dxfEntities: false
 }
 
 -- A parsed document plus everything a caller might want to report.
@@ -736,13 +741,111 @@ func orchDxf(filepath: string) -> Result[ParseOutcome, string] ! {FS} = {
         Err("binary DXF is not supported; re-export as ASCII DXF")
       else if startsWith(b64, "QUMxM") then
         Err("DWG is a proprietary binary format; convert to ASCII DXF first")
-      else match parseDxf(readFile(filepath)) {
-        Ok(res) => Ok(mkOutcome("dxf", filepath, res.metadata, res.blocks,
-          ["Parsed DXF: ${show(countBlocks(res.blocks))} blocks"], res.warnings, 0)),
-        Err(msg) => Err("DXF parse failed: ${msg}")
+      else {
+        let (content, codeWarnings) = readDxfText(filepath);
+        match parseDxf(content) {
+          Ok(res) => Ok(mkOutcome("dxf", filepath, res.metadata, res.blocks,
+            ["Parsed DXF: ${show(countBlocks(res.blocks))} blocks"], concat(codeWarnings, res.warnings), 0)),
+          Err(msg) => Err("DXF parse failed: ${msg}")
+        }
       },
     Err(msg) => Err("DXF read failed: ${msg}")
   }
+}
+
+-- The text of an ASCII DXF as a CAD reader sees it, and any warning. R2007
+-- and later files are UTF-8; earlier ones are in the code page their header
+-- declares ($DWGCODEPAGE). readFile keeps bytes that are not UTF-8 as they
+-- are; a file that has some, is older than R2007 (AC1021) and declares
+-- ANSI_1252 or no code page (AutoCAD's default) is decoded as Windows-1252,
+-- the way the docparse DXF writer encodes it. Any other code page is left
+-- as it is (those bytes show as U+FFFD), with a warning.
+export func readDxfText(filepath: string) -> (string, [string]) ! {FS} {
+  let raw = readFile(filepath);
+  (dxfDecodeText(raw), dxfCodepageWarnings(raw))
+}
+
+-- True when the text holds bytes that are not UTF-8. readFile keeps such
+-- bytes, and contains(s, "\u{fffd}") does not see them; toUpper re-encodes
+-- each as U+FFFD, so it does.
+pure func dxfHasInvalidUtf8(s: string) -> bool = contains(toUpper(s), "\u{fffd}")
+
+pure func dxfIsCp1252File(s: string) -> bool {
+  let ver = dxfHeaderValue(s, "$ACADVER");
+  let cp = toUpper(dxfHeaderValue(s, "$DWGCODEPAGE"));
+  not (length(ver) > 0 && ver >= "AC1021") && (length(cp) == 0 || cp == "ANSI_1252")
+}
+
+export pure func dxfDecodeText(raw: string) -> string =
+  if dxfHasInvalidUtf8(raw) && dxfIsCp1252File(raw) then cp1252Text(toInts(fromString(raw))) else raw
+
+pure func dxfCodepageWarnings(raw: string) -> [string] {
+  let cp = toUpper(dxfHeaderValue(raw, "$DWGCODEPAGE"));
+  if dxfHasInvalidUtf8(raw) && not dxfIsCp1252File(raw) && length(cp) > 0 && cp != "ANSI_1252"
+  then ["DXF code page ${cp} is not decoded: characters outside ASCII are shown as U+FFFD"]
+  else []
+}
+
+-- A Windows-1252 R2000 file decodes; the same bytes in an R2007 file
+-- (UTF-8 by definition) or under another code page are left alone, and an
+-- ASCII or valid UTF-8 file is returned as read.
+pure func testDxfDecodeText() -> bool
+  tests [((), true)]
+{
+  let head = \ver cp. "  9\n$ACADVER\n  1\n${ver}\n${cp}  0\nENDSEC\n  1\nCWS 85"
+  let degree = bytesToString(fromInts([176]))
+  let r2000 = "${head("AC1015", "  9\n$DWGCODEPAGE\n  3\nANSI_1252\n")}${degree}F\n"
+  let nocp = "${head("AC1015", "")}${degree}F\n"
+  let r2007 = "${head("AC1021", "")}${degree}F\n"
+  let greek = "${head("AC1015", "  9\n$DWGCODEPAGE\n  3\nANSI_1253\n")}${degree}F\n"
+  let utf8 = "${head("AC1015", "")}\u{b0}F\n"
+  contains(dxfDecodeText(r2000), "CWS 85\u{b0}F") && contains(dxfDecodeText(nocp), "CWS 85\u{b0}F")
+    && dxfDecodeText(r2007) == r2007 && dxfDecodeText(greek) == greek
+    && dxfDecodeText(utf8) == utf8
+    && dxfCodepageWarnings(greek) == ["DXF code page ANSI_1253 is not decoded: characters outside ASCII are shown as U+FFFD"]
+    && dxfCodepageWarnings(r2000) == [] && dxfCodepageWarnings(utf8) == []
+}
+
+-- The value of a HEADER variable: the line two after its name; "" if absent.
+export pure func dxfHeaderValue(content: string, name: string) -> string
+  tests [
+    (("  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1015\n  9\n$DWGCODEPAGE\n  3\nANSI_1252\n", "$DWGCODEPAGE"), "ANSI_1252"),
+    (("9\r\n$ACADVER\r\n1\r\nAC1015\r\n", "$ACADVER"), "AC1015"),
+    (("  9\n$ACADVER\n  1\nAC1015\n", "$DWGCODEPAGE"), "")
+  ]
+{
+  let at = find(content, "${name}\n");
+  let at2 = if at >= 0 then at else find(content, "${name}\r\n");
+  if at2 < 0 then ""
+  else match split(substring(content, at2, at2 + length(name) + 128), "\n") {
+    _ :: _ :: v :: _ => trim(v),
+    _ => ""
+  }
+}
+
+-- Windows-1252 bytes as text (0x81, 0x8D, 0x8F, 0x90, 0x9D are unassigned:
+-- U+FFFD).
+export pure func cp1252Text(bs: [int]) -> string =
+  join("", map(cp1252Char, bs))
+
+pure func cp1252Char(b: int) -> string =
+  if b < 128 || b >= 160 then dxfCodepointChar(b)
+  else match take(1, filter(\p. { let (k, _) = p; k == b }, cp1252Table())) {
+    [(_, u)] => dxfCodepointChar(u),
+    _ => "\u{fffd}"
+  }
+
+pure func cp1252Table() -> [(int, int)] = [
+  (128, 8364), (130, 8218), (131, 402), (132, 8222), (133, 8230), (134, 8224), (135, 8225),
+  (136, 710), (137, 8240), (138, 352), (139, 8249), (140, 338), (142, 381), (145, 8216),
+  (146, 8217), (147, 8220), (148, 8221), (149, 8226), (150, 8211), (151, 8212), (152, 732),
+  (153, 8482), (154, 353), (155, 8250), (156, 339), (158, 382), (159, 376)
+]
+
+pure func testCp1252Text() -> bool
+  tests [((), true)]
+{
+  cp1252Text([65, 176, 177, 216, 178, 233, 128, 151, 129, 10]) == "A\u{b0}\u{b1}\u{d8}\u{b2}\u{e9}\u{20ac}\u{2014}\u{fffd}\n"
 }
 
 func orchPly(filepath: string) -> Result[ParseOutcome, string] ! {FS} =

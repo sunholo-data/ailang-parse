@@ -10,9 +10,17 @@ For each pair it requires:
   - the file's own LAYER table lists layer "0" (unless the spec declares it)
     then the spec's layers, in order; ezdxf's layer table has the same names
     and colours ("Defpoints" is ignored: ezdxf adds it on load when absent);
+  - every layer has the spec's linetype (CONTINUOUS by default), each
+    linetype a layer uses has its acad.lin pattern, and no other is written;
   - model space holds the spec's entities in order: same type, layer, points,
-    closed flag, text (\U+XXXX escapes decoded), height and radius
-    (coordinates to 1e-6);
+    closed flag, text, height, TEXT rotation, width and radius (coordinates to 1e-6). The
+    stored TEXT/MTEXT value (ezdxf decodes the file as $DWGCODEPAGE
+    ANSI_1252) holds every Windows-1252 character as itself, so °, ±, Ø, ²
+    and é read back exactly; only other characters are \U+XXXX. TEXT
+    is compared after ezdxf's own decoding (decode_dxf_unicode, caret_decode);
+    MTEXT by its plain text (ezdxf's plain_text after decode_dxf_unicode:
+    \P line breaks, \\ \{ \} escapes) and, separately, every group 1/3
+    value of every MTEXT in the file is at most 250 characters;
   - per layer, the count of each entity type equals the spec's.
 
 Prints one line per file and exits non-zero if any check fails.
@@ -25,6 +33,7 @@ from collections import Counter
 
 import ezdxf
 from ezdxf.lldxf.encoding import decode_dxf_unicode
+from ezdxf.tools.text import caret_decode
 
 UNITS = {"in": 1, "ft": 2, "mm": 4, "cm": 5, "m": 6}
 TOL = 1e-6
@@ -57,6 +66,28 @@ def file_key(e):
     return t
 
 
+LINETYPES = {"DASHED": [0.5, -0.25], "CENTER": [1.25, -0.25, 0.25, -0.25]}
+
+
+def encode_char(c):
+    """How the writer stores one character: itself when Windows-1252 has it
+    (the file is written in $DWGCODEPAGE ANSI_1252), else \\U+XXXX."""
+    try:
+        c.encode("cp1252")
+        return c
+    except UnicodeEncodeError:
+        return "\\U+%04X" % ord(c)
+
+
+def raw_text(t):
+    return "".join("^ " if c == "^" else encode_char(c) for c in t)
+
+
+def raw_mtext(t):
+    esc = {"\n": "\\P", "\\": "\\\\", "{": "\\{", "}": "\\}", "^": "^ "}
+    return "".join(esc.get(c) or encode_char(c) for c in t)
+
+
 def compare_entity(i, s, e):
     """First difference between spec entity s and DXF entity e, or None."""
     where = f"entities[{i}]"
@@ -77,13 +108,34 @@ def compare_entity(i, s, e):
         ):
             return f"{where}: points {s['points']} != {pts}"
     elif t == "text":
-        # R2000 strings carry non-ASCII as \U+XXXX; ezdxf leaves the escape in
-        # dxf.text (it writes the same escape) and decodes it on request.
-        text = decode_dxf_unicode(e.dxf.text)
+        # R2000 strings carry characters outside the code page as \U+XXXX;
+        # ezdxf leaves the escape in dxf.text (it writes the same escape) and
+        # decodes it on request. A literal caret is written "^ ".
+        # Characters Windows-1252 has must come back as themselves, not as
+        # escapes ezdxf would have to decode.
+        if e.dxf.text != raw_text(s["text"]):
+            return f"{where}: stored text {e.dxf.text!r}, want {raw_text(s['text'])!r}"
+        text = caret_decode(decode_dxf_unicode(e.dxf.text))
         if text != s["text"]:
             return f"{where}: text {s['text']!r} != {text!r}"
         if not close(e.dxf.height, s["height"]):
             return f"{where}: height {s['height']} != {e.dxf.height}"
+        if not (close(e.dxf.insert.x, s["at"][0]) and close(e.dxf.insert.y, s["at"][1])):
+            return f"{where}: at {s['at']} != {e.dxf.insert}"
+        if not close(e.dxf.rotation, s.get("rotation", 0)):
+            return f"{where}: rotation {s.get('rotation', 0)} != {e.dxf.rotation}"
+    elif t == "mtext":
+        if e.text != raw_mtext(s["text"]):
+            return f"{where}: stored mtext {e.text[:60]!r}, want {raw_mtext(s['text'])[:60]!r}"
+        copy = e.copy()
+        copy.text = decode_dxf_unicode(e.text)
+        text = copy.plain_text(split=False)
+        if text != s["text"]:
+            return f"{where}: mtext {s['text']!r} != {text!r}"
+        if not close(e.dxf.char_height, s["height"]):
+            return f"{where}: height {s['height']} != {e.dxf.char_height}"
+        if not close(e.dxf.get("width", 0.0), s.get("width", 0.0)):
+            return f"{where}: width {s.get('width', 0.0)} != {e.dxf.get('width')}"
         if not (close(e.dxf.insert.x, s["at"][0]) and close(e.dxf.insert.y, s["at"][1])):
             return f"{where}: at {s['at']} != {e.dxf.insert}"
     elif t == "circle":
@@ -99,7 +151,7 @@ def raw_layer_names(dxf_path):
 
     ezdxf creates a missing layer "0" (and "Defpoints") on load without a
     warning, so its layer table cannot show that the writer left one out."""
-    lines = open(dxf_path, encoding="ascii").read().split("\n")
+    lines = open(dxf_path, encoding="cp1252").read().split("\n")
     pairs = [(lines[i].strip(), lines[i + 1]) for i in range(0, len(lines) - 1, 2)]
     names, in_layer_table, in_record = [], False, False
     for i, (code, value) in enumerate(pairs):
@@ -112,6 +164,19 @@ def raw_layer_names(dxf_path):
         elif code == "2" and in_record:
             names.append(value)
     return names
+
+
+def long_mtext_values(dxf_path):
+    """Group 1/3 values longer than 250 characters inside MTEXT entities."""
+    lines = open(dxf_path, encoding="cp1252").read().split("\n")
+    pairs = [(lines[i].strip(), lines[i + 1]) for i in range(0, len(lines) - 1, 2)]
+    bad, in_mtext = [], False
+    for code, value in pairs:
+        if code == "0":
+            in_mtext = value == "MTEXT"
+        elif in_mtext and code in ("1", "3") and len(value) > 250:
+            bad.append(len(value))
+    return bad
 
 
 def check(spec_path, dxf_path):
@@ -142,12 +207,33 @@ def check(spec_path, dxf_path):
     if got_layers != want_layers:
         problems.append(f"layers: spec {sorted(want_layers.items())}, file {sorted(got_layers.items())}")
 
+    # Linetypes: each layer's, and the pattern of every one a layer uses
+    # (acad.lin, simple dashes: dash > 0, gap < 0).
+    want_lt = {l["name"]: l.get("linetype", "CONTINUOUS").upper() for l in spec["layers"]}
+    want_lt.setdefault("0", "CONTINUOUS")
+    got_lt = {l.dxf.name: l.dxf.linetype.upper() for l in doc.layers if l.dxf.name in want_lt}
+    if got_lt != want_lt:
+        problems.append(f"layer linetypes: spec {sorted(want_lt.items())}, file {sorted(got_lt.items())}")
+    for name in sorted(set(want_lt.values()) - {"CONTINUOUS"}):
+        lt = doc.linetypes.get(name) if doc.linetypes.has_entry(name) else None
+        tags = [(t.code, t.value) for t in lt.pattern_tags.tags] if lt is not None and lt.pattern_tags else None
+        want = LINETYPES[name]
+        want_tags = [(72, 65), (73, len(want)), (40, sum(abs(x) for x in want))] + [p for x in want for p in ((49, x), (74, 0))]
+        if tags != want_tags:
+            problems.append(f"linetype {name}: pattern {tags}, want {want_tags}")
+    extra_lt = {lt.dxf.name.upper() for lt in doc.linetypes} - {"BYBLOCK", "BYLAYER", "CONTINUOUS"} - set(want_lt.values())
+    if extra_lt:
+        problems.append(f"linetypes no layer uses: {sorted(extra_lt)}")
+
     want_raw = [l["name"] for l in spec["layers"]]
     if "0" not in want_raw:
         want_raw = ["0"] + want_raw
     raw = raw_layer_names(dxf_path)
     if raw != want_raw:
         problems.append(f"LAYER table in the file: {raw}, want {want_raw}")
+
+    for n in long_mtext_values(dxf_path):
+        problems.append(f"MTEXT group value of {n} characters (limit 250)")
 
     ents = list(doc.modelspace())
     want_counts = Counter((s["layer"], kind_key(s)) for s in spec["entities"])

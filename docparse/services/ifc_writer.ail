@@ -23,6 +23,22 @@ module docparse/services/ifc_writer
 -- IfcIdentifier, IfcInteger, IfcReal, IfcBoolean, IfcLengthMeasure,
 -- IfcAreaMeasure), so the writer never guesses one.
 --
+-- A building's numeric property can be derived from its geometry instead of
+-- given: {"type": "IfcAreaMeasure", "derive": "gross_floor_area"}.
+--   footprint_area    the footprint's area (shoelace), in square metres
+--                     (an "mm" spec's mm^2 divided by 10^6);
+--   gross_floor_area  footprint_area x the number of floors: the storeys
+--                     below the building's top z[1] (a storey at z[1] is a
+--                     roof), or 1 when the building has no storeys. Every
+--                     floor is taken to have the footprint's area; a
+--                     building whose floors differ gives its area as a
+--                     value instead;
+--   height            z[1] - z[0], in the spec's length unit.
+-- Areas take IfcAreaMeasure or IfcReal, height IfcLengthMeasure or IfcReal;
+-- an IfcReal carries the same number in the same unit. `derive` and `value`
+-- together, an unknown derivation, a type that does not fit it, and
+-- `derive` on the site (it has no footprint) are refused.
+--
 -- Refuse rather than repair: every problem is an error naming its spec path
 -- (`buildings[1].footprint[4]: ...`), and nothing is written. Unknown and
 -- repeated keys are refused too.
@@ -53,7 +69,7 @@ module docparse/services/ifc_writer
 -- GlobalIds, placements, body chain, aggregation, typed property sets). Any
 -- difference fails the conversion and the file is removed.
 
-import std/string (length, join, chars, charCode, padLeft, toUpper, trim, substring, startsWith, endsWith, split, stringToInt, find as strFind)
+import std/string (length, join, chars, charCode, padLeft, toUpper, trim, substring, startsWith, endsWith, split, replace, stringToInt, find as strFind)
 import std/list (map, flatMap, mapAccumL, enumerate, foldl, filter, any, all, find, findIndex, nth, reverse, range, take, zip, length as listLength)
 import std/json (Json, decode, get, keys, asArray, asNumber, asString, asObject, getString, JInt, JBool, JString, JNumber, JNull, JArray, JObject)
 import std/math (round, floatToInt, absFloat, sin, cos, PI)
@@ -85,6 +101,9 @@ export type BimBuilding = {name: string, footprint: [BimPt], z0: float, z1: floa
 export type BimSite = {name: string, ox: float, oy: float, oz: float, rotation: float, psets: [BimPset]}
 
 export type BimSpec = {units: string, project: string, site: BimSite, buildings: [BimBuilding]}
+
+-- What a building's derived property values are computed from.
+export type DeriveGeom = {units: string, footprint: [BimPt], z0: float, z1: float, storeys: [BimStorey]}
 
 -- =====================================================================
 -- Pure helpers: numbers, strings, GlobalIds
@@ -449,25 +468,88 @@ pure func parseValue(t: string, v: Json, path: string) -> Result[BimValue, strin
 pure func keyAt(entries: [{key: string, value: Json}], i: int) -> string =
   match nth(entries, i) { Some(e) => e.key, None => "" }
 
-pure func parseProp(e: {key: string, value: Json}, path: string) -> Result[BimProp, string] {
+pure func parseProp(e: {key: string, value: Json}, path: string, geom: Option[DeriveGeom]) -> Result[BimProp, string] {
   let p = "${path}.${e.key}"
   let nErr = nameError(e.key)
   let j = e.value
   if length(nErr) > 0 then Err("${p}: property name ${nErr}")
   else {
     let _o = needObject(j, p)?
-    let _k = checkKeys(j, ["type", "value"], p)?
+    let _k = checkKeys(j, ["type", "value", "derive"], p)?
     let t = needString(j, "type", p)?
-    let v = needField(j, "value", p)?
     if length(valueKind(t)) == 0 then Err("${p}.type: unknown value type \"${t}\" (allowed: ${join(", ", valueTypes())})")
-    else {
-      let val = parseValue(t, v, "${p}.value")?
-      Ok({name: e.key, ifcType: t, value: val})
+    else match get(j, "derive") {
+      Some(d) => match get(j, "value") {
+        Some(_) => Err("${p}: give either value or derive, not both"),
+        None => {
+          let x = deriveValue(t, d, geom, p)?
+          Ok({name: e.key, ifcType: t, value: VNum(x)})
+        }
+      },
+      None => {
+        let v = needField(j, "value", p)?
+        let val = parseValue(t, v, "${p}.value")?
+        Ok({name: e.key, ifcType: t, value: val})
+      }
     }
   }
 }
 
-pure func parsePset(e: {key: string, value: Json}, path: string) -> Result[BimPset, string] {
+-- ---------------------------------------------------------------------
+-- Derived values
+-- ---------------------------------------------------------------------
+
+pure func derivations() -> [string] = ["footprint_area", "gross_floor_area", "height"]
+
+-- A footprint's area in square metres.
+export pure func footprintArea(g: DeriveGeom) -> float
+  tests [
+    ({units: "m", footprint: [{x: 0.0, y: 0.0}, {x: 50.0, y: 0.0}, {x: 50.0, y: 30.0}, {x: 0.0, y: 30.0}], z0: 0.0, z1: 12.0, storeys: []}, 1500.0),
+    ({units: "m", footprint: [{x: 0.0, y: 0.0}, {x: 0.0, y: 30.0}, {x: 50.0, y: 30.0}, {x: 50.0, y: 0.0}], z0: 0.0, z1: 12.0, storeys: []}, 1500.0),
+    ({units: "mm", footprint: [{x: 0.0, y: 0.0}, {x: 4000.0, y: 0.0}, {x: 4000.0, y: 2500.0}], z0: 0.0, z1: 3000.0, storeys: []}, 5.0),
+    ({units: "m", footprint: [{x: 0.0, y: 0.0}, {x: 2.0, y: 0.0}, {x: 2.0, y: 2.0}, {x: 4.0, y: 2.0}, {x: 4.0, y: 4.0}, {x: 0.0, y: 4.0}], z0: 0.0, z1: 1.0, storeys: []}, 12.0)
+  ]
+{
+  let a = absFloat(signedArea2(g.footprint)) / 2.0
+  if g.units == "mm" then a / 1000000.0 else a
+}
+
+-- The floors gross floor area counts: storeys below the top, else 1.
+export pure func floorCount(g: DeriveGeom) -> int
+  tests [
+    ({units: "m", footprint: [], z0: 0.0, z1: 12.0, storeys: []}, 1),
+    ({units: "m", footprint: [], z0: 0.0, z1: 12.0, storeys: [{name: "L1", elevation: 0.0}, {name: "L2", elevation: 4.0}, {name: "L3", elevation: 8.0}]}, 3),
+    ({units: "m", footprint: [], z0: -3.0, z1: 4.2, storeys: [{name: "B", elevation: -3.0}, {name: "Roof", elevation: 4.2}]}, 1),
+    ({units: "m", footprint: [], z0: 0.0, z1: 4.0, storeys: [{name: "Roof", elevation: 4.0}]}, 0)
+  ]
+{
+  if listLength(g.storeys) == 0 then 1 else listLength(filter(\st. st.elevation < g.z1, g.storeys))
+}
+
+-- The value of `derive` for a property of type `t` at path `p`.
+pure func deriveValue(t: string, d: Json, geom: Option[DeriveGeom], p: string) -> Result[float, string] =
+  match d {
+    JString(name) =>
+      if not any(\x. x == name, derivations()) then Err("${p}.derive: unknown derivation \"${name}\" (allowed: ${join(", ", derivations())})")
+      else match geom {
+        None => Err("${p}.derive: only a building's property sets derive values (the site has no footprint or height)"),
+        Some(g) => {
+          let isLength = name == "height"
+          let fits = t == "IfcReal" || (isLength && t == "IfcLengthMeasure") || (not isLength && t == "IfcAreaMeasure")
+          let floors = floorCount(g)
+          let x = if name == "height" then g.z1 - g.z0
+            else if name == "footprint_area" then footprintArea(g)
+            else footprintArea(g) * intToFloat(floors)
+          if not fits then Err("${p}.type: \"${name}\" is ${if isLength then "a length; use IfcLengthMeasure" else "an area; use IfcAreaMeasure"} or IfcReal (got ${t})")
+          else if floors == 0 then Err("${p}.derive: gross_floor_area needs a storey below the building's top (its only storey is at z[1])")
+          else if not inRange(x) then Err("${p}.derive: the derived value ${show(x)} is outside +-1e9")
+          else Ok(x)
+        }
+      },
+    _ => Err("${p}.derive: must be a string (got ${jsonKind(d)})")
+  }
+
+pure func parsePset(e: {key: string, value: Json}, path: string, geom: Option[DeriveGeom]) -> Result[BimPset, string] {
   let p = "${path}.${e.key}"
   let nErr = nameError(e.key)
   if length(nErr) > 0 then Err("${p}: property set name ${nErr}")
@@ -478,7 +560,7 @@ pure func parsePset(e: {key: string, value: Json}, path: string) -> Result[BimPs
       else match repeatAt(map(\x. x.key, entries)) {
         Some((_, i)) => Err("${p}: property \"${keyAt(entries, i)}\" appears more than once"),
         None => {
-          let props = mapResult(\x. parseProp(x, p), entries)?
+          let props = mapResult(\x. parseProp(x, p, geom), entries)?
           Ok({name: e.key, props: props})
         }
       }
@@ -487,14 +569,14 @@ pure func parsePset(e: {key: string, value: Json}, path: string) -> Result[BimPs
 
 -- `psets` of an object: {"SetName": {"PropName": {"type": ..., "value": ...}}}.
 @allow_empty_ok("psets are optional: an absent key means no property sets")
-pure func parsePsets(j: Json, path: string) -> Result[[BimPset], string] =
+pure func parsePsets(j: Json, path: string, geom: Option[DeriveGeom]) -> Result[[BimPset], string] =
   match get(j, "psets") {
     None => Ok([]),
     Some(v) => match asObject(v) {
       None => Err("${path}.psets: must be an object of property sets"),
       Some(entries) => match repeatAt(map(\x. x.key, entries)) {
         Some((_, i)) => Err("${path}.psets: property set \"${keyAt(entries, i)}\" appears more than once"),
-        None => mapResult(\x. parsePset(x, "${path}.psets"), entries)
+        None => mapResult(\x. parsePset(x, "${path}.psets", geom), entries)
       }
     }
   }
@@ -659,7 +741,7 @@ pure func storeyRepeat(ss: [BimStorey]) -> Option[string] =
   }
 
 @allow_empty_ok("storeys are optional: an absent key means a building without storeys")
-pure func parseBuilding(q: (int, Json)) -> Result[BimBuilding, string] {
+pure func parseBuilding(q: (int, Json), units: string) -> Result[BimBuilding, string] {
   let (i, j) = q
   let path = "buildings[${show(i)}]"
   let _o = needObject(j, path)?
@@ -677,7 +759,7 @@ pure func parseBuilding(q: (int, Json)) -> Result[BimBuilding, string] {
   }
   let rs = rawStoreys?
   let storeys = mapResult(\s. parseStorey(s, path, z0, z1), enumerate(rs))?
-  let psets = parsePsets(j, path)?
+  let psets = parsePsets(j, path, Some({units: units, footprint: fp, z0: z0, z1: z1, storeys: storeys}))?
   match storeyRepeat(storeys) {
     Some(msg) => Err("${path}.${msg}"),
     None => Ok({name: name, footprint: fp, z0: z0, z1: z1, storeys: storeys, psets: psets})
@@ -713,7 +795,7 @@ pure func parseSite(root: Json) -> Result[BimSite, string] {
     Some(_) => needNumber(j, "rotation", "site")
   }
   let r = rotation?
-  let psets = parsePsets(j, "site")?
+  let psets = parsePsets(j, "site", None)?
   if r < 0.0 - 360.0 || r > 360.0 then Err("site.rotation: must be degrees within [-360, 360] (got ${stepReal(r)})")
   else Ok({name: name, ox: ox, oy: oy, oz: oz, rotation: r, psets: psets})
 }
@@ -752,7 +834,7 @@ export pure func parseBimSpec(text: string) -> Result[BimSpec, string] {
       let raw = needArray(root, "buildings", "")?
       if listLength(raw) == 0 then Err("buildings: a model needs at least one building")
       else {
-        let bs = mapResult(parseBuilding, enumerate(raw))?
+        let bs = mapResult(\q. parseBuilding(q, units), enumerate(raw))?
         match repeatAt(map(\b. b.name, bs)) {
           Some((k, i)) => Err("buildings[${show(i)}].name: \"${buildingNameAt(bs, i)}\" repeats buildings[${show(k)}]"),
           None => Ok({units: units, project: pname, site: site, buildings: bs})
@@ -786,12 +868,21 @@ export pure func bimSpecError(text: string) -> string
     ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"n\":{\"type\":\"IfcInteger\",\"value\":1.5}}}}]}", "buildings[0].psets.A.n.value: an IfcInteger needs an integer (got a number)"),
     ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"n\":{\"type\":\"IfcLabel\",\"value\":3}}}}]}", "buildings[0].psets.A.n.value: an IfcLabel needs a string (got an integer)"),
     ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"n\":{\"type\":\"IfcBoolean\",\"value\":\"yes\"}}}}]}", "buildings[0].psets.A.n.value: an IfcBoolean needs true or false (got a string)"),
-    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"n\":{\"type\":\"IfcReal\",\"value\":1,\"unit\":\"m\"}}}}]}", "buildings[0].psets.A.n.unit: unknown key (allowed: type, value)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"n\":{\"type\":\"IfcReal\",\"value\":1,\"unit\":\"m\"}}}}]}", "buildings[0].psets.A.n.unit: unknown key (allowed: type, value, derive)"),
     ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\",\"psets\":{\"A\":{}}},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3]}]}", "site.psets.A: a property set needs at least one property"),
     ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"\"},\"site\":{\"name\":\"S\"},\"buildings\":[]}", "project.name: must not be empty"),
     ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\",\"rotation\":400},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3]}]}", "site.rotation: must be degrees within [-360, 360] (got 400.0)"),
     ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\",\"origin\":[1]},\"buildings\":[]}", "site.origin: must be [x, y] or [x, y, z]"),
     ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"buildings\":[]}", "site: required"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"x\":{\"type\":\"IfcAreaMeasure\",\"derive\":\"gross_floor_area\"},\"h\":{\"type\":\"IfcReal\",\"derive\":\"height\"}}}}]}", "ok"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"x\":{\"type\":\"IfcAreaMeasure\",\"derive\":\"gross_floor_area\",\"value\":6}}}}]}", "buildings[0].psets.A.x: give either value or derive, not both"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"x\":{\"type\":\"IfcReal\",\"derive\":\"volume\"}}}}]}", "buildings[0].psets.A.x.derive: unknown derivation \"volume\" (allowed: footprint_area, gross_floor_area, height)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"x\":{\"type\":\"IfcLengthMeasure\",\"derive\":\"footprint_area\"}}}}]}", "buildings[0].psets.A.x.type: \"footprint_area\" is an area; use IfcAreaMeasure or IfcReal (got IfcLengthMeasure)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"x\":{\"type\":\"IfcAreaMeasure\",\"derive\":\"height\"}}}}]}", "buildings[0].psets.A.x.type: \"height\" is a length; use IfcLengthMeasure or IfcReal (got IfcAreaMeasure)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"x\":{\"type\":\"IfcInteger\",\"derive\":\"height\"}}}}]}", "buildings[0].psets.A.x.type: \"height\" is a length; use IfcLengthMeasure or IfcReal (got IfcInteger)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"psets\":{\"A\":{\"x\":{\"type\":\"IfcReal\",\"derive\":3}}}}]}", "buildings[0].psets.A.x.derive: must be a string (got an integer)"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3],\"storeys\":[{\"name\":\"Roof\",\"elevation\":3}],\"psets\":{\"A\":{\"x\":{\"type\":\"IfcReal\",\"derive\":\"gross_floor_area\"}}}}]}", "buildings[0].psets.A.x.derive: gross_floor_area needs a storey below the building's top (its only storey is at z[1])"),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\",\"psets\":{\"A\":{\"x\":{\"type\":\"IfcAreaMeasure\",\"derive\":\"footprint_area\"}}}},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[4,0],[4,3]],\"z\":[0,3]}]}", "site.psets.A.x.derive: only a building's property sets derive values (the site has no footprint or height)"),
     ("[1,2]", "spec: must be a JSON object")
   ]
 {
@@ -1022,9 +1113,12 @@ export pure func parserReadBack(spec: BimSpec, content: string, entities: int) -
       else if total != show(entities) then Err("entities: the file has ${show(entities)}, parser read ${total}")
       else match firstDiff("spatial row", expectedSpatial(spec), spatial, "parser read") {
         Some(d) => Err(d),
-        None => match firstDiff("property row", take(500, expectedProps(spec)), props, "parser read") {
+        None => match firstDiff("property row", expectedProps(spec), props, "parser read") {
           Some(d) => Err(d),
-          None => Ok(entities)
+          None => match filter(\w. startsWith(w, "IFC check failed"), res.warnings) {
+            [] => Ok(entities),
+            w :: _ => Err("the IFC parser finds a structural fault: ${w}")
+          }
         }
       }
     }
@@ -1495,7 +1589,9 @@ pure func testParserReadBack() -> [string]
                "property row 1: spec gives \"B1|Id|Phase|2\", parser read \"B1|Id|Phase|1\"",
                "units: spec gives Length: millimeters; Area: square_metre; Volume: cubic_metre; Angle: radian, parser read Length: meter; Area: square_metre; Volume: cubic_metre; Angle: radian",
                "entities: the file has 65, parser read 64",
-               "project: spec has Q, parser read P"])]
+               "project: spec has Q, parser read P",
+               "the IFC parser finds a structural fault|IFC check failed|GlobalIds are unique|1 problem",
+               "property row 2: spec gives \"B1|Id|Live|false\", parser read \"B1|Id|Live|true\""])]
 {
   match parseBimSpec(testSpecText()) {
     Err(e) => [e],
@@ -1508,13 +1604,16 @@ pure func testParserReadBack() -> [string]
       let renamed = withB1({b1 | storeys: map(\st. if st.name == "L1" then {st | name: "L0"} else st, b1.storeys)})
       let raised = withB1({b1 | storeys: map(\st. if st.name == "L2" then {st | elevation: 3.5} else st, b1.storeys)})
       let phase2 = withB1({b1 | psets: map(\ps. {ps | props: map(\pr. if pr.name == "Phase" then {pr | value: VInt(2)} else pr, ps.props)}, b1.psets)})
+      let dead = withB1({b1 | psets: map(\ps. {ps | props: map(\pr. if pr.name == "Live" then {pr | value: VBool(false)} else pr, ps.props)}, b1.psets)})
       [show1(parserReadBack(s, content, 64)),
        show1(parserReadBack(renamed, content, 64)),
        show1(parserReadBack(raised, content, 64)),
        show1(parserReadBack(phase2, content, 64)),
        show1(parserReadBack({s | units: "mm"}, content, 64)),
        show1(parserReadBack(s, content, 65)),
-       show1(parserReadBack({s | project: "Q"}, content, 64))]
+       show1(parserReadBack({s | project: "Q"}, content, 64)),
+       join("|", take(4, split(show1(parserReadBack(s, replace(content, ifcGlobalId(s.project, "buildings[0]"), ifcGlobalId(s.project, "site")), 64)), ": "))),
+       show1(parserReadBack(dead, content, 64))]
     }
   }
 }
