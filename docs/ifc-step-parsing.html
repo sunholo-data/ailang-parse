@@ -7,7 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="img/docparse-logo.svg">
 <meta name="description" content="Parse ISO-10303-21 BIM (.ifc) and 3D mechanical CAD (.step/.stp) files deterministically in pure AILANG: spatial hierarchies, storeys, elements, property sets, assemblies, and 3D bounding boxes.">
 <meta property="og:title" content="IFC BIM &amp; STEP CAD Parsing — AILANG Parse">
-<meta property="og:description" content="Shared pure-AILANG ISO-10303-21 parser for .ifc BIM models and .step/.stp 3D CAD assemblies. Zero AI, O(1) memory bounding boxes, runs offline and in WebAssembly.">
+<meta property="og:description" content="Shared pure-AILANG ISO-10303-21 parser for .ifc BIM models and .step/.stp 3D CAD assemblies. Zero AI, world placements and body extents, structural checks, runs offline and in WebAssembly.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://www.sunholo.com/ailang-parse/ifc-step-parsing.html">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -52,12 +52,15 @@
       <ul class="dp-list">
         <li><strong>Metadata &amp; Units:</strong> Schema (<code>IFC2X3</code>, <code>IFC4</code>, <code>IFC4X3</code>), project name, authoring tool, decoded SI/imperial units (<code>IFCSIUNIT</code> prefixes &amp; <code>IFCCONVERSIONBASEDUNIT</code>).</li>
         <li><strong>Spatial Hierarchy:</strong> <code>IfcProject</code> &rarr; <code>IfcSite</code> &rarr; <code>IfcBuilding</code> &rarr; <code>IfcBuildingStorey</code> (with elevation) &amp; <code>IfcSpace</code>.</li>
-        <li><strong>Elements, Materials &amp; Property Sets:</strong> Resolves <code>IFCRELCONTAINEDINSPATIALSTRUCTURE</code>, <code>IFCRELASSOCIATESMATERIAL</code>, and <code>IFCRELDEFINESBYPROPERTIES</code> (unwrapping typed values like <code>IFCLABEL('W14X30')</code> and <code>IFCQUANTITYLENGTH</code>).</li>
+        <li><strong>Elements, Materials &amp; Property Sets:</strong> Resolves <code>IFCRELCONTAINEDINSPATIALSTRUCTURE</code>, <code>IFCRELASSOCIATESMATERIAL</code>, and <code>IFCRELDEFINESBYPROPERTIES</code> (unwrapping typed values like <code>IFCLABEL('W14X30')</code> and <code>IFCQUANTITYLENGTH</code>; enumerated, bounded, list and complex properties; type objects' property sets). Every GlobalId, parent, ObjectType and PredefinedType is listed.</li>
+        <li><strong>Placement &amp; Body Extents:</strong> each product's world position (its <code>IfcLocalPlacement</code> chain composed) and the world bounding box of its <code>Body</code> representation: extrusions of polyline, indexed-polycurve and parametric profiles, face sets, faceted B-reps, swept disks and mapped items. Checked against IfcOpenShell in CI.</li>
+        <li><strong>Structural Checks:</strong> duplicate or malformed GlobalIds, missing or wrong-kind <code>ObjectPlacement</code> and <code>Representation</code>, and spatial elements not aggregated under the project are reported as warnings naming the entities.</li>
+        <li><strong>Nothing dropped:</strong> every element, property value and entity class is in the output, however large the model.</li>
       </ul>
       <h2 id="step">STEP 3D CAD Extraction (<code>.step</code> / <code>.stp</code>)</h2>
       <ul class="dp-list">
         <li><strong>Products &amp; Assembly BOM:</strong> Extracts <code>PRODUCT</code> records and resolves <code>NEXT_ASSEMBLY_USAGE_OCCURRENCE</code> parent&rarr;child component trees.</li>
-        <li><strong>O(1)-Memory 3D Bounding Box:</strong> Streams <code>CARTESIAN_POINT</code> coordinates to compute exact 3D extents and <code>&Delta;X &times; &Delta;Y &times; &Delta;Z</code> span without retaining millions of vertices in memory.</li>
+        <li><strong>3D Bounding Box:</strong> the extents of every <code>CARTESIAN_POINT</code> and the <code>&Delta;X &times; &Delta;Y &times; &Delta;Z</code> span, in the file's coordinates.</li>
       </ul>
       <h2 id="usage">CLI &amp; Offline Usage</h2>
       <pre><code class="language-bash">docparse model.ifc --convert model.md

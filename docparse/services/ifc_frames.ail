@@ -1,0 +1,165 @@
+module docparse/services/ifc_frames
+
+-- Vectors, frames and IFC placements, for ifc_geometry.
+--
+-- Placement: an IfcLocalPlacement chain composed from the root down, each
+-- step an IfcAxis2Placement3D (Location, Axis, RefDirection, the axes built
+-- as IFC's IfcBuildAxes does) or IfcAxis2Placement2D. A frame is affine
+-- (IfcCartesianTransformationOperator scales are kept), world = o + x * ax
+-- + y * ay + z * az.
+
+import std/string (trim, split, replace, stringToFloat)
+import std/list (map, filterMap, nth, length as listLength)
+import std/math (sqrt, absFloat, round, floatToInt)
+import std/option (Option, Some, None)
+import std/map (lookup as mapLookup)
+import docparse/services/step_p21 (P21File, P21Ent, p21Args, parseRefId, nthStr)
+
+export type Vec3 = {x: float, y: float, z: float}
+
+-- An affine frame: world = o + x * ax + y * ay + z * az.
+export type Frame = {o: Vec3, ax: Vec3, ay: Vec3, az: Vec3}
+
+-- =====================================================================
+-- Vectors and frames
+-- =====================================================================
+
+export pure func vec(x: float, y: float, z: float) -> Vec3 = {x: x, y: y, z: z}
+
+export pure func add(a: Vec3, b: Vec3) -> Vec3 = {x: a.x + b.x, y: a.y + b.y, z: a.z + b.z}
+
+export pure func sub(a: Vec3, b: Vec3) -> Vec3 = {x: a.x - b.x, y: a.y - b.y, z: a.z - b.z}
+
+export pure func scale(k: float, a: Vec3) -> Vec3 = {x: k * a.x, y: k * a.y, z: k * a.z}
+
+export pure func dot(a: Vec3, b: Vec3) -> float = a.x * b.x + a.y * b.y + a.z * b.z
+
+pure func cross(a: Vec3, b: Vec3) -> Vec3 =
+  {x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x}
+
+export pure func norm(a: Vec3) -> Vec3 {
+  let l = sqrt(dot(a, a))
+  if l > 0.0 then scale(1.0 / l, a) else a
+}
+
+export pure func identityFrame() -> Frame =
+  {o: vec(0.0, 0.0, 0.0), ax: vec(1.0, 0.0, 0.0), ay: vec(0.0, 1.0, 0.0), az: vec(0.0, 0.0, 1.0)}
+
+-- The linear part of a frame applied to a vector.
+export pure func turn(f: Frame, v: Vec3) -> Vec3 = add(add(scale(v.x, f.ax), scale(v.y, f.ay)), scale(v.z, f.az))
+
+export pure func applyFrame(f: Frame, p: Vec3) -> Vec3 = add(f.o, turn(f, p))
+
+-- `inner` expressed in `outer`'s parent: outer after inner.
+export pure func compose(outer: Frame, inner: Frame) -> Frame =
+  {o: applyFrame(outer, inner.o), ax: turn(outer, inner.ax), ay: turn(outer, inner.ay), az: turn(outer, inner.az)}
+
+-- IfcFirstProjAxis: the x axis from z and an optional reference direction.
+-- IFC defaults the reference to (1, 0, 0), or (0, 0, 1) when z is (1, 0, 0);
+-- a reference parallel to z (z = (-1, 0, 0) with no reference, say) has no
+-- projection, so it falls back the same way, as IfcOpenShell does.
+export pure func firstProjAxis(z: Vec3, ref: Option[Vec3]) -> Vec3 {
+  let alongX = absFloat(absFloat(z.x) - 1.0) < 0.000000001 && absFloat(z.y) < 0.000000001 && absFloat(z.z) < 0.000000001
+  let fallback = if alongX then vec(0.0, 0.0, 1.0) else vec(1.0, 0.0, 0.0)
+  let v = match ref { Some(r) => r, None => fallback }
+  let p = sub(v, scale(dot(v, z), z))
+  if dot(p, p) > 0.000000000001 then norm(p) else norm(sub(fallback, scale(dot(fallback, z), z)))
+}
+
+-- IfcBuildAxes: (x, y, z) from an optional axis and reference direction.
+export pure func buildAxes(axis: Option[Vec3], ref: Option[Vec3]) -> Frame {
+  let z = match axis { Some(a) => norm(a), None => vec(0.0, 0.0, 1.0) }
+  let x = firstProjAxis(z, ref)
+  {o: vec(0.0, 0.0, 0.0), ax: x, ay: cross(z, x), az: z}
+}
+
+-- =====================================================================
+-- Reading geometric entities
+-- =====================================================================
+
+-- The numbers of a coordinate list "(1.,2.,3.)" or "((1.,2.),(3.,4.))".
+export pure func numbersIn(raw: string) -> [float] =
+  filterMap(\s. stringToFloat(trim(s)), split(replace(replace(raw, "(", ""), ")", ""), ","))
+
+export pure func numAt(xs: [float], i: int) -> float = match nth(xs, i) { Some(v) => v, None => 0.0 }
+
+export pure func ent(f: P21File, tok: string) -> Option[P21Ent] =
+  match parseRefId(tok) {
+    Some(id) => mapLookup(f.byId, id),
+    None => None
+  }
+
+export pure func vecOf(xs: [float]) -> Option[Vec3] =
+  if listLength(xs) >= 2 then Some(vec(numAt(xs, 0), numAt(xs, 1), numAt(xs, 2))) else None
+
+-- An IfcCartesianPoint or IfcDirection by reference.
+export pure func pointRef(f: P21File, tok: string, kind: string) -> Option[Vec3] =
+  match ent(f, tok) {
+    Some(e) => if e.kind == kind then vecOf(numbersIn(e.raw)) else None,
+    None => None
+  }
+
+export pure func dirRef(f: P21File, tok: string) -> Option[Vec3] = pointRef(f, tok, "IFCDIRECTION")
+
+-- An IfcAxis2Placement3D / 2D as a frame; None for anything else.
+export pure func axisPlacement(f: P21File, tok: string) -> Option[Frame] =
+  match ent(f, tok) {
+    None => None,
+    Some(e) => {
+      let a = p21Args(e)
+      if e.kind == "IFCAXIS2PLACEMENT3D" then match pointRef(f, nthStr(a, 0), "IFCCARTESIANPOINT") {
+        Some(o) => Some({buildAxes(dirRef(f, nthStr(a, 1)), dirRef(f, nthStr(a, 2))) | o: o}),
+        None => None
+      }
+      else if e.kind == "IFCAXIS2PLACEMENT2D" then match pointRef(f, nthStr(a, 0), "IFCCARTESIANPOINT") {
+        Some(o) => Some({buildAxes(None, dirRef(f, nthStr(a, 1))) | o: o}),
+        None => None
+      }
+      else None
+    }
+  }
+
+-- An optional placement: `$` is the identity.
+export pure func optPlacement(f: P21File, tok: string) -> Option[Frame] =
+  if trim(tok) == "$" then Some(identityFrame()) else axisPlacement(f, tok)
+
+-- The world frame of an IfcLocalPlacement (its PlacementRelTo chain
+-- composed); None when the chain leaves IfcLocalPlacement or loops.
+export pure func worldPlacement(f: P21File, tok: string) -> Option[Frame] = placementAt(f, tok, 0)
+
+pure func placementAt(f: P21File, tok: string, depth: int) -> Option[Frame] =
+  if depth > 64 then None
+  else match ent(f, tok) {
+    None => None,
+    Some(e) =>
+      if e.kind != "IFCLOCALPLACEMENT" then None
+      else {
+        let a = p21Args(e)
+        let parent = if trim(nthStr(a, 0)) == "$" then Some(identityFrame()) else placementAt(f, nthStr(a, 0), depth + 1)
+        match (parent, axisPlacement(f, nthStr(a, 1))) {
+          (Some(p), Some(rel)) => Some(compose(p, rel)),
+          _ => None
+        }
+      }
+  }
+
+-- =====================================================================
+-- Tests
+-- =====================================================================
+
+-- A number in thousandths, rounded: 8.0 -> "8000".
+export pure func milli(v: float) -> string = show(floatToInt(round(v * 1000.0)))
+
+export pure func vecText(v: Vec3) -> string = "${milli(v.x)},${milli(v.y)},${milli(v.z)}"
+
+export pure func testBuildAxes() -> [string]
+  tests [((), ["1000,0,0|0,1000,0", "0,1000,0|-1000,0,0", "0,0,1000|0,-1000,0", "0,0,1000|1000,0,0", "0,0,1000|0,1000,0", "1000,0,0|0,0,1000"])]
+{
+  let a = buildAxes(None, None)
+  let b = buildAxes(None, Some(vec(0.0, 3.0, 0.0)))
+  let c = buildAxes(Some(vec(1.0, 0.0, 0.0)), None)
+  let d = buildAxes(Some(vec(0.0, 1.0, 0.0)), Some(vec(0.0, 0.0, 2.0)))
+  let e = buildAxes(Some(vec(-5.0, 0.0, 0.0)), None)
+  let g = buildAxes(Some(vec(0.0, -1.0, 0.0)), Some(vec(0.0, 2.0, 0.0)))
+  map(\fr. "${vecText(fr.ax)}|${vecText(fr.ay)}", [a, b, c, d, e, g])
+}

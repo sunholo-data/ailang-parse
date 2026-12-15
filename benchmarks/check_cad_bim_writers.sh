@@ -17,7 +17,10 @@
 # tessellate every building body and compare it, the spatial tree, GlobalIds
 # and property sets with the spec (benchmarks/check_ifc_ifcopenshell.py).
 # Each refusal under data/test_files/bim/refusals/ must name the exact spec
-# path listed in bim_refusal_path below.
+# path listed in bim_refusal_path below. Each written IFC, and each
+# hand-written parser fixture under data/test_files/ifc/, is also parsed by
+# docparse: it must give no warnings, and its placement and body-extent table
+# must agree with ifcopenshell (check_ifc_ifcopenshell.py --compare-parse).
 #
 # ezdxf and ifcopenshell are test-time dependencies only, run in ephemeral uv
 # environments (ifcopenshell pinned: its validator and geometry kernel change
@@ -101,11 +104,41 @@ for spec in "$ROOT"/data/test_files/bim/*.bim.json; do
   fi
 done
 
+echo "IFC: the parser reads each written file (and data/test_files/ifc/*.ifc) with no warnings"
+parsed=()
+ifcs=()
+for ((i = 0; i < ${#pairs[@]}; i += 2)); do ifcs+=("${pairs[i + 1]}"); done
+for ifc in "$ROOT"/data/test_files/ifc/*.ifc; do ifcs+=("$ifc"); done
+for ifc in "${ifcs[@]}"; do
+  name="$(basename "$ifc" .ifc)"
+  if log=$("$ROOT/bin/docparse" "$ifc" --output-dir "$OUT/parsed-$name" 2>&1) && [ -f "$OUT/parsed-$name/$name.ifc.json" ]; then
+    warnings=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["warnings"]))' "$OUT/parsed-$name/$name.ifc.json")
+    if [ "$warnings" = "0" ]; then
+      ok "$name: parsed, 0 warnings"
+      parsed+=("$ifc" "$OUT/parsed-$name/$name.ifc.json")
+    else
+      bad "$name: the parser warns ($warnings)" "$(python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["warnings"]))' "$OUT/parsed-$name/$name.ifc.json")"
+    fi
+  else
+    bad "$name: the parser failed" "$log"
+  fi
+done
+
 echo "IFC: ifcopenshell open + validate + tessellate"
 if [ ${#pairs[@]} -gt 0 ]; then
   if (cd "$ROOT" && uv run --quiet --no-project --with ifcopenshell==0.9.0.post1 --with pytest \
         python -I benchmarks/check_ifc_ifcopenshell.py "${pairs[@]}"); then
     pass=$((pass + ${#pairs[@]} / 2))
+  else
+    fail=$((fail + 1))
+  fi
+fi
+
+echo "IFC: the parser's placements and body boxes against ifcopenshell"
+if [ ${#parsed[@]} -gt 0 ]; then
+  if (cd "$ROOT" && uv run --quiet --no-project --with ifcopenshell==0.9.0.post1 --with pytest \
+        python -I benchmarks/check_ifc_ifcopenshell.py --compare-parse "${parsed[@]}"); then
+    pass=$((pass + ${#parsed[@]} / 2))
   else
     fail=$((fail + 1))
   fi

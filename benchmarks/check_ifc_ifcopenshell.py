@@ -3,6 +3,7 @@ r"""Check docparse-written IFC files against their specs with ifcopenshell (test
 Usage (from check_cad_bim_writers.sh):
     uv run --no-project --with ifcopenshell==0.9.0.post1 --with pytest \
         python -I benchmarks/check_ifc_ifcopenshell.py SPEC IFC [SPEC IFC ...]
+    ... check_ifc_ifcopenshell.py --compare-parse IFC PARSED_JSON [IFC PARSED_JSON ...]
 
 (pytest is what ifcopenshell's EXPRESS rule executor imports; nothing here
 runs under pytest.)
@@ -30,6 +31,20 @@ For each pair it requires:
   - each storey placed relative to its building's placement;
   - each property set attached (once) to the object the spec puts it on,
     with each property's value and IFC value type.
+
+--compare-parse checks the parser's "ifc-geometry" table (`docparse
+model.ifc --output-dir DIR` writes DIR/model.ifc.json) against ifcopenshell,
+for any IFC file, written by docparse or not:
+  - X, Y, Z: the translation of ifcopenshell.util.placement.
+    get_local_placement(ObjectPlacement), in file units;
+  - Min/Max X, Y, Z: the bounding box of ifcopenshell.geom.create_shape in
+    world coordinates, divided by the unit scale. Bodies must agree to 1e-6
+    (relative), except that where the representation has curves (circles,
+    ellipses, swept disks, fillets, arc segments) the parser bounds the true
+    curve and the tessellation is inscribed in it, so there a parser box that
+    contains ifcopenshell's and is within 1% of its size counts as "curved".
+It prints the counts and the largest differences, and fails on any
+disagreement.
 
 Prints one line per file and exits non-zero if any check fails.
 """
@@ -308,12 +323,127 @@ def report(ifc_path, problems, rooted, bodies, nbuildings=0):
     return True
 
 
+def geometry_rows(json_path):
+    doc = json.load(open(json_path, encoding="utf-8"))
+    blocks = doc.get("document", doc).get("blocks", [])
+    for b in blocks:
+        if b.get("kind") == "ifc-geometry":
+            for t in b.get("blocks", []):
+                if t.get("type") == "table":
+                    return t["headers"], t["rows"]
+    return None, []
+
+
+def num(cell):
+    return float(cell) if cell != "" else None
+
+
+CURVED = ("IfcCircle", "IfcEllipse", "IfcCircleProfileDef", "IfcEllipseProfileDef",
+          "IfcRoundedRectangleProfileDef", "IfcSweptDiskSolid", "IfcIndexedPolyCurve")
+
+
+def has_curves(f, rep):
+    """Whether a representation's tessellation can be inscribed in its true shape."""
+    for e in f.traverse(rep):
+        if e.is_a() in CURVED or any(e.is_a(c) for c in CURVED):
+            if e.is_a("IfcIndexedPolyCurve") and not e.Segments:
+                continue
+            if e.is_a("IfcIndexedPolyCurve") and not any(s.is_a("IfcArcIndex") for s in e.Segments):
+                continue
+            return True
+        if e.is_a("IfcProfileDef") and any(getattr(e, a, None) for a in ("FilletRadius", "InnerFilletRadius", "EdgeRadius", "OuterFilletRadius")):
+            return True
+    return False
+
+
+def compare_parse(ifc_path, json_path):
+    """The parser's placements and body boxes against ifcopenshell's."""
+    name = ifc_path.rsplit("/", 1)[-1]
+    f = ifcopenshell.open(ifc_path)
+    scale = ifcopenshell.util.unit.calculate_unit_scale(f)
+    headers, rows = geometry_rows(json_path)
+    if headers is None:
+        print(f"  FAIL {name}: the parser wrote no ifc-geometry table")
+        return False
+    want_headers = ["Entity", "IFC Class", "Name", "X", "Y", "Z",
+                    "Min X", "Min Y", "Min Z", "Max X", "Max Y", "Max Z", "Body"]
+    if headers != want_headers:
+        print(f"  FAIL {name}: geometry headers {headers}")
+        return False
+    problems = []
+    n = {"placements": 0, "placements_ok": 0, "boxes": 0, "boxes_exact": 0, "boxes_curved": 0,
+         "parser_only": 0, "ios_only": 0, "neither": 0, "ios_failed": 0}
+    worst_place = worst_box = 0.0
+    for row in rows:
+        ent = f.by_id(int(row[0].lstrip("#")))
+        where = f"{row[0]} {row[1]} {row[2]!r}"
+        if ent.is_a().upper() != row[1]:
+            problems.append(f"{where}: ifcopenshell reads {ent.is_a()}")
+            continue
+        xyz = [num(c) for c in row[3:6]]
+        if xyz[0] is not None and ent.ObjectPlacement is not None:
+            n["placements"] += 1
+            m = ifcopenshell.util.placement.get_local_placement(ent.ObjectPlacement)
+            dev = max(abs(m[i][3] - xyz[i]) for i in range(3))
+            tol = 1e-6 * max(1.0, max(abs(m[i][3]) for i in range(3)))
+            worst_place = max(worst_place, dev)
+            if dev <= tol:
+                n["placements_ok"] += 1
+            else:
+                problems.append(f"{where}: placement {xyz}, ifcopenshell {[m[i][3] for i in range(3)]}")
+        box = [num(c) for c in row[6:12]]
+        ios = None
+        if ent.Representation is not None:
+            try:
+                shape = ifcopenshell.geom.create_shape(settings(True), ent)
+                v = shape.geometry.verts
+                if len(v) >= 3:
+                    ios = [min(v[a::3]) / scale for a in range(3)] + [max(v[a::3]) / scale for a in range(3)]
+            except Exception:  # noqa: BLE001 - ifcopenshell cannot build every body
+                n["ios_failed"] += 1
+        if box[0] is None and ios is None:
+            n["neither"] += 1
+            continue
+        if box[0] is None:
+            n["ios_only"] += 1
+            continue
+        if ios is None:
+            n["parser_only"] += 1
+            continue
+        n["boxes"] += 1
+        size = max(1.0, max(ios[a + 3] - ios[a] for a in range(3)))
+        dev = max(abs(box[i] - ios[i]) for i in range(6))
+        worst_box = max(worst_box, dev)
+        tol = 1e-6 * max(1.0, max(abs(c) for c in ios))
+        contains = all(box[a] <= ios[a] + tol and box[a + 3] >= ios[a + 3] - tol for a in range(3))
+        if dev <= tol:
+            n["boxes_exact"] += 1
+        elif contains and dev <= 0.01 * size and has_curves(f, ent.Representation):
+            n["boxes_curved"] += 1
+        else:
+            problems.append(f"{where}: box {box}, ifcopenshell {[round(c, 6) for c in ios]} ({row[12]})")
+    summary = (f"placements {n['placements_ok']}/{n['placements']} agree (max |d| {worst_place:.3g}); "
+               f"boxes {n['boxes_exact']} exact + {n['boxes_curved']} curved of {n['boxes']} "
+               f"(max |d| {worst_box:.3g} file units); parser only {n['parser_only']}, "
+               f"ifcopenshell only {n['ios_only']}, neither {n['neither']}, ifcopenshell failed {n['ios_failed']}")
+    if problems:
+        print(f"  FAIL {name}: {summary}")
+        for p in problems[:10]:
+            print(f"       {p}")
+        return False
+    print(f"  ok   {name}: {summary}")
+    return True
+
+
 def main(argv):
-    if len(argv) < 2 or len(argv) % 2:
+    logging.getLogger("ifcopenshell").setLevel(logging.ERROR)
+    compare = argv[:1] == ["--compare-parse"]
+    pairs = argv[1:] if compare else argv
+    if len(pairs) < 2 or len(pairs) % 2:
         print(__doc__)
         return 2
-    logging.getLogger("ifcopenshell").setLevel(logging.ERROR)
-    results = [check(argv[i], argv[i + 1]) for i in range(0, len(argv), 2)]
+    run = compare_parse if compare else check
+    results = [run(pairs[i], pairs[i + 1]) for i in range(0, len(pairs), 2)]
     return 0 if all(results) else 1
 
 

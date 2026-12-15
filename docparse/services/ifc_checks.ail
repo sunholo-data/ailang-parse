@@ -1,0 +1,266 @@
+module docparse/services/ifc_checks
+
+-- Structural checks on an IFC file, each reported as a row of the
+-- "Structural Checks" table and, when it finds problems, as one warning
+-- that names the entities:
+--
+--   GlobalIds are unique
+--   GlobalIds are well formed (22 characters of IFC base64, the first 0-3)
+--   products have an ObjectPlacement (spatial elements, and anything with a
+--     Representation: IFC needs a placement to locate a shape)
+--   ObjectPlacement is an IfcObjectPlacement
+--   Representation is an IfcProductDefinitionShape
+--   spatial elements are reached from the project through IfcRelAggregates
+-- and two consistency checks, which a valid file can fail (their warnings
+-- say "IFC consistency", the others "IFC check failed"):
+--   no spatial element lacks property sets that others of its class have
+--   a property (set name + property name) has one value type
+--
+-- Pure and linear apart from sorting GlobalIds when some repeat.
+
+import std/string (length, substring, trim, join, find, chars, compare, startsWith)
+import std/list (map, filter, filterMap, flatMap, foldl, all, any, sortBy, enumerate, length as listLength, nth, reverse)
+import std/map (fromList as mapFromList, lookup as mapLookup, toList as mapToList, size as mapSize)
+import std/option (Option, Some, None)
+import docparse/types/document (Block, TableCell, simpleCell, mkHeading, mkTable, mkSection)
+import docparse/services/step_p21 (nthStr, parseRefId, parseRefList, decodeStepString)
+import docparse/services/ifc_model (IfcIndex, IfcObj, isProduct, isSpatialKind, objLabel, idLabel, setMembers)
+
+-- One check: its name, whether failing it makes the file wrong (else it
+-- is a consistency note), and what it found (each item names entities).
+export type Check = {name: string, structural: bool, problems: [string], entities: [int]}
+
+pure func guidAlphabet() -> string = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$"
+
+-- What is wrong with a GlobalId; "" when it is 22 characters of the IFC
+-- base64 alphabet with the first 0-3.
+export pure func guidProblem(g: string) -> string
+  tests [("3a0Xv6oaF6Uy1clFSfq87l", ""), ("0000000000000000000000", ""), ("4000000000000000000000", "first character 4, not 0-3"),
+         ("3a0Xv6oaF6Uy1clFSfq87", "21 characters, not 22"), ("3a0Xv6oaF6Uy1clFSfq8-l", "character '-' is not IFC base64")]
+{
+  let cs = chars(g)
+  let n = listLength(cs)
+  let bad = filter(\c. find(guidAlphabet(), c) < 0, cs)
+  let first = match cs { c :: _ => c, [] => "" }
+  if n != 22 then "${show(n)} characters, not 22"
+  else match bad {
+    c :: _ => "character '${c}' is not IFC base64",
+    [] => if find("0123", first) < 0 then "first character ${first}, not 0-3" else ""
+  }
+}
+
+pure func gidOf(o: IfcObj) -> string = decodeStepString(nthStr(o.args, 0))
+
+pure func check(name: string, problems: [string], entities: [int]) -> Check =
+  {name: name, structural: true, problems: problems, entities: entities}
+
+pure func note(name: string, problems: [string], entities: [int]) -> Check =
+  {name: name, structural: false, problems: problems, entities: entities}
+
+-- ---------------------------------------------------------------------
+-- GlobalIds
+-- ---------------------------------------------------------------------
+
+-- Each GlobalId used more than once, with every entity that uses it.
+pure func duplicateGuids(ix: IfcIndex) -> Check {
+  let pairs = map(\o. (gidOf(o), o.id), ix.roots)
+  let name = "GlobalIds are unique"
+  if mapSize(mapFromList(pairs)) == listLength(pairs) then check(name, [], [])
+  else {
+    let sorted = sortBy(\a b. { let (ga, _) = a; let (gb, _) = b; compare(ga, gb) }, pairs)
+    let n = listLength(sorted)
+    let gAt = \i. match nth(sorted, i) { Some((g, _)) => g, None => "" }
+    let dup = filterMap(\q. {
+      let (i, p) = q
+      let (g, _) = p
+      if (i > 0 && gAt(i - 1) == g) || (i + 1 < n && gAt(i + 1) == g) then Some(p) else None
+    }, enumerate(sorted))
+    let gids = map(\q. { let (g, _) = q; g }, mapToList(mapFromList(dup)))
+    let problems = map(\g. {
+      let ids = filterMap(\q. { let (h, id) = q; if h == g then Some(id) else None }, dup)
+      "'${g}' is used by ${show(listLength(ids))} entities: ${join(", ", map(\i. idLabel(ix, i), ids))}"
+    }, gids)
+    check(name, problems, map(\q. { let (_, id) = q; id }, dup))
+  }
+}
+
+pure func badGuids(ix: IfcIndex) -> Check {
+  let bad = filterMap(\o. {
+    let why = guidProblem(gidOf(o))
+    if length(why) > 0 then Some((o, why)) else None
+  }, ix.roots)
+  check("GlobalIds are 22 characters of IFC base64, the first 0-3",
+    map(\q. { let (o, why) = q; "${objLabel(o)} '${gidOf(o)}' (${why})" }, bad),
+    map(\q. { let (o, _) = q; o.id }, bad))
+}
+
+-- ---------------------------------------------------------------------
+-- Placement and representation
+-- ---------------------------------------------------------------------
+
+pure func products(ix: IfcIndex) -> [IfcObj] = filter(isProduct, ix.roots)
+
+pure func refKind(ix: IfcIndex, tok: string) -> string =
+  match parseRefId(tok) {
+    Some(id) => match mapLookup(ix.file.byId, id) {
+      Some(e) => e.kind,
+      None => "missing"
+    },
+    None => ""
+  }
+
+pure func isObjectPlacementKind(k: string) -> bool =
+  k == "IFCLOCALPLACEMENT" || k == "IFCGRIDPLACEMENT" || k == "IFCLINEARPLACEMENT" || k == "IFCOBJECTPLACEMENT"
+
+pure func missingPlacement(ix: IfcIndex) -> Check {
+  let bad = filter(\o. trim(nthStr(o.args, 5)) == "$", products(ix))
+  check("Products have an ObjectPlacement (spatial elements, and anything with a Representation)",
+    map(\o. "${objLabel(o)}: ObjectPlacement is $${if startsWith(trim(nthStr(o.args, 6)), "#") then " but it has a Representation" else ""}", bad),
+    map(\o. o.id, bad))
+}
+
+-- Products whose reference at `at` resolves to a kind `ok` rejects.
+pure func wrongRef(ix: IfcIndex, name: string, attr: string, at: int, ok: string -> bool) -> Check {
+  let bad = filterMap(\o. {
+    let tok = trim(nthStr(o.args, at))
+    let k = refKind(ix, tok)
+    if startsWith(tok, "#") && not ok(k) then Some((o, tok, k)) else None
+  }, products(ix))
+  check(name,
+    map(\q. { let (o, tok, k) = q; "${objLabel(o)}: ${attr} ${tok} is ${if k == "missing" then "not in the file" else k}" }, bad),
+    map(\q. { let (o, _, _) = q; o.id }, bad))
+}
+
+-- ---------------------------------------------------------------------
+-- Spatial structure
+-- ---------------------------------------------------------------------
+
+pure func spatialChild(k: string) -> bool = isSpatialKind(k) && k != "IFCPROJECT"
+
+-- Why `id` is not reached from a project through aggregation; "" if it is.
+pure func unreachedWhy(ix: IfcIndex, id: int, depth: int) -> string =
+  if depth > 32 then "its aggregation chain loops"
+  else match mapLookup(ix.parentOf, id) {
+    None => "no IfcRelAggregates relates it to a parent",
+    Some(p) => match mapLookup(ix.byId, p) {
+      None => "its parent #${show(p)} is not in the file",
+      Some(po) =>
+        if po.kind == "IFCPROJECT" then ""
+        else if length(unreachedWhy(ix, p, depth + 1)) == 0 then ""
+        else "its parent ${objLabel(po)} is not reached"
+    }
+  }
+
+pure func unreached(ix: IfcIndex) -> Check {
+  let bad = filterMap(\o. {
+    let why = unreachedWhy(ix, o.id, 0)
+    if length(why) > 0 then Some((o, why)) else None
+  }, filter(\o. spatialChild(o.kind), ix.roots))
+  check("Spatial elements are reached from the project through IfcRelAggregates",
+    map(\q. { let (o, why) = q; "${objLabel(o)}: ${why}" }, bad),
+    map(\q. { let (o, _) = q; o.id }, bad))
+}
+
+-- ---------------------------------------------------------------------
+-- Property sets
+-- ---------------------------------------------------------------------
+
+-- Spatial elements of one class without any property set, when others of
+-- the class have some.
+pure func psetGaps(ix: IfcIndex) -> Check {
+  let owners = mapFromList(flatMap(\o. if o.kind == "IFCRELDEFINESBYPROPERTIES" then map(\c. (c, true), parseRefList(nthStr(o.args, 4))) else [], ix.objs))
+  let has = \o. match mapLookup(owners, o.id) { Some(_) => true, None => false }
+  let perKind = map(\k. {
+    let all1 = filter(\o. o.kind == k, ix.roots)
+    let without = filter(\o. not has(o), all1)
+    (k, listLength(all1), without)
+  }, ["IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY", "IFCSPACE"])
+  let gaps = filter(\q. { let (_, n, w) = q; listLength(w) > 0 && listLength(w) < n }, perKind)
+  note("No spatial element lacks property sets that others of its class have",
+    map(\q. { let (k, n, w) = q; "${show(n - listLength(w))} of ${show(n)} ${k} have property sets; these have none: ${join(", ", map(objLabel, w))}" }, gaps),
+    flatMap(\q. { let (_, _, w) = q; map(\o. o.id, w) }, gaps))
+}
+
+-- (set.property, value type, property id) for every single value.
+pure func typedValues(ix: IfcIndex) -> [(string, string, int)] =
+  flatMap(\rel. if rel.kind != "IFCRELDEFINESBYPROPERTIES" then [] else match parseRefId(nthStr(rel.args, 5)) {
+    None => [],
+    Some(sid) => match mapLookup(ix.byId, sid) {
+      None => [],
+      Some(s) => filterMap(\m. match mapLookup(ix.byId, m) {
+        Some(p) => if p.kind == "IFCPROPERTYSINGLEVALUE" then {
+            let raw = trim(nthStr(p.args, 2))
+            let lp = find(raw, "(")
+            if lp > 0 then Some(("${decodeStepString(nthStr(s.args, 2))}.${decodeStepString(nthStr(p.args, 0))}", substring(raw, 0, lp), p.id)) else None
+          } else None,
+        None => None
+      }, setMembers(s))
+    }
+  }, ix.objs)
+
+-- Names (set.property) that occur with more than one value type. The
+-- distinct "name|type" keys come sorted, so one name's keys are adjacent.
+pure func mixedNames(tv: [(string, string, int)]) -> [string] {
+  let distinct = map(\q. { let (k, _) = q; k }, mapToList(mapFromList(map(\q. { let (n, t, _) = q; ("${n}|${t}", true) }, tv))))
+  let names = map(\k. substring(k, 0, lastBar(k)), distinct)
+  let at = \i. match nth(names, i) { Some(n) => n, None => "" }
+  let n = listLength(names)
+  let flagged = filterMap(\q. { let (i, nm) = q; if (i > 0 && at(i - 1) == nm) || (i + 1 < n && at(i + 1) == nm) then Some((nm, true)) else None }, enumerate(names))
+  map(\q. { let (k, _) = q; k }, mapToList(mapFromList(flagged)))
+}
+
+pure func mixedTypes(ix: IfcIndex) -> Check {
+  let tv = typedValues(ix)
+  let mixed = mixedNames(tv)
+  let isMixed = mapFromList(map(\n. (n, true), mixed))
+  let hits = filter(\q. { let (m, _, _) = q; match mapLookup(isMixed, m) { Some(_) => true, None => false } }, tv)
+  let detail = \n. {
+    let mine = filter(\q. { let (m, _, _) = q; m == n }, hits)
+    let ts = map(\q. { let (k, _) = q; k }, mapToList(mapFromList(map(\q. { let (_, t, _) = q; (t, true) }, mine))))
+    let per = map(\t. "${t} (${join(", ", filterMap(\q. { let (_, t2, id) = q; if t2 == t then Some("#${show(id)}") else None }, mine))})", ts)
+    "${n}: ${join(", ", per)}"
+  }
+  note("A property (set and name) has one value type", map(detail, mixed), map(\q. { let (_, _, id) = q; id }, hits))
+}
+
+pure func lastBar(s: string) -> int = lastBarFrom(s, find(s, "|"))
+
+pure func lastBarFrom(s: string, i: int) -> int {
+  let rest = substring(s, i + 1, length(s))
+  let j = find(rest, "|")
+  if j < 0 then i else lastBarFrom(s, i + 1 + j)
+}
+
+-- ---------------------------------------------------------------------
+-- All checks
+-- ---------------------------------------------------------------------
+
+export pure func ifcChecks(ix: IfcIndex) -> [Check] =
+  [duplicateGuids(ix), badGuids(ix), missingPlacement(ix),
+   wrongRef(ix, "ObjectPlacement is an IfcObjectPlacement", "ObjectPlacement", 5, isObjectPlacementKind),
+   wrongRef(ix, "Representation is an IfcProductDefinitionShape", "Representation", 6, \k. k == "IFCPRODUCTDEFINITIONSHAPE"),
+   unreached(ix), psetGaps(ix), mixedTypes(ix)]
+
+-- "2 problems", or "1 note" for a consistency check.
+pure func countText(c: Check) -> string {
+  let n = listLength(c.problems)
+  let word = if c.structural then "problem" else "note"
+  "${show(n)} ${word}${if n == 1 then "" else "s"}"
+}
+
+-- One warning per check that found problems.
+export pure func checkWarnings(cs: [Check]) -> [string] =
+  filterMap(\c. match c.problems {
+    [] => None,
+    ps => Some("${if c.structural then "IFC check failed" else "IFC consistency"}: ${c.name}: ${countText(c)}: ${join("; ", ps)}")
+  }, cs)
+
+export pure func checksBlock(cs: [Check]) -> Block =
+  mkSection("ifc-checks", [
+    mkHeading("Structural Checks", 2),
+    mkTable(map(\c. map(simpleCell, [c.name,
+        match c.problems { [] => "ok", _ => countText(c) },
+        join(", ", map(\i. "#${show(i)}", c.entities)),
+        join("; ", c.problems)]), cs),
+      map(simpleCell, ["Check", "Result", "Entities", "Detail"]))
+  ])

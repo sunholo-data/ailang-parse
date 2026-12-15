@@ -1,0 +1,523 @@
+module docparse/services/ifc_model
+
+-- The semantic side of an IFC file: which entities are objects, how they
+-- are related, and the tables the parser writes (spatial structure,
+-- elements, placements and body extents, property sets, inventory).
+--
+-- Nothing is capped: every object, property value and entity class is in
+-- the tables. Everything is built in linear passes (map / flatMap /
+-- fromList), never by growing a list or map one element at a time.
+
+import std/string (length, substring, trim, split, join, find, startsWith, endsWith, toUpper, toLower, replace, stringToFloat)
+import std/list (map, filter, filterMap, flatMap, foldl, any, enumerate, length as listLength, nth)
+import std/map (fromList as mapFromList, lookup as mapLookup)
+import std/math (round, floatToInt, absInt, absFloat)
+import std/option (Option, Some, None)
+import docparse/types/document (Block, TableCell, simpleCell, mkHeading, mkTable, mkSection)
+import docparse/services/step_p21 (P21File, P21Ent, p21Args, p21SplitArgs, decodeStepString, stripParens, nthStr, parseRefId, parseRefList)
+import docparse/services/ifc_frames (Frame, worldPlacement)
+import docparse/services/ifc_geometry (Box, BodyBox, bodyBox, boxUnion)
+
+-- An entity with its arguments split.
+export type IfcObj = {id: int, kind: string, args: [string]}
+
+-- A product's place: its world frame (when its placement resolves) and body.
+export type Placed = {obj: IfcObj, frame: Option[Frame], body: BodyBox}
+
+-- Everything the tables and checks read, built once.
+export type IfcIndex = {
+  file: P21File,
+  objs: [IfcObj],
+  byId: Map[int, IfcObj],
+  roots: [IfcObj],
+  parentOf: Map[int, int],
+  containerOf: Map[int, int],
+  materialOf: Map[int, string],
+  placed: [Placed]
+}
+
+-- =====================================================================
+-- Which entities are objects
+-- =====================================================================
+
+-- Kinds read with their arguments split: relations, property definitions,
+-- units, and the spatial structure.
+pure func readKind(k: string) -> bool =
+  startsWith(k, "IFCREL") || startsWith(k, "IFCPROPERTY") || startsWith(k, "IFCQUANTITY") ||
+  startsWith(k, "IFCELEMENTQUANTITY") || startsWith(k, "IFCCOMPLEXPROPERTY") || startsWith(k, "IFCPHYSICALCOMPLEXQUANTITY") ||
+  startsWith(k, "IFCMATERIAL") || k == "IFCSIUNIT" || k == "IFCCONVERSIONBASEDUNIT" || k == "IFCDERIVEDUNIT" ||
+  k == "IFCMONETARYUNIT" || k == "IFCUNITASSIGNMENT" || k == "IFCPROJECT"
+
+pure func quoted(s: string) -> bool = startsWith(trim(s), "'")
+
+pure func refOrNull(s: string) -> bool {
+  let t = trim(s)
+  t == "$" || startsWith(t, "#")
+}
+
+pure func textOrNull(s: string) -> bool {
+  let t = trim(s)
+  t == "$" || startsWith(t, "'")
+}
+
+-- Kinds whose instances can look like IfcRoot (a string, then $ or a
+-- reference, then strings) but are not: properties, quantities, people,
+-- references, classifications, schedules' times, coordinate systems.
+pure func notRootKind(k: string) -> bool =
+  (startsWith(k, "IFCPROPERTY") && k != "IFCPROPERTYSET" && k != "IFCPROPERTYSETTEMPLATE") ||
+  startsWith(k, "IFCQUANTITY") || startsWith(k, "IFCMATERIAL") || k == "IFCCOMPLEXPROPERTY" ||
+  k == "IFCPHYSICALCOMPLEXQUANTITY" || k == "IFCPERSON" || k == "IFCORGANIZATION" ||
+  startsWith(k, "IFCCLASSIFICATION") || endsWith(k, "REFERENCE") || endsWith(k, "INFORMATION") ||
+  k == "IFCAPPROVAL" || k == "IFCAPPLIEDVALUE" || k == "IFCCOSTVALUE" || endsWith(k, "TIMESERIES") ||
+  endsWith(k, "TIME") || k == "IFCTABLECOLUMN" || endsWith(k, "CRS") || k == "IFCCOORDINATEREFERENCESYSTEM"
+
+-- An IfcRoot instance: GlobalId (a string), OwnerHistory ($ or a
+-- reference), Name and Description (strings or $). IfcGridAxis('1', #c, .T.)
+-- and IfcPropertySingleValue('Name', $, ...) are not.
+export pure func isRoot(o: IfcObj) -> bool
+  tests [({id: 1, kind: "IFCWALL", args: ["'0W'", "$", "'W1'", "$", "$", "#2", "$", "$"]}, true),
+         ({id: 2, kind: "IFCGRIDAXIS", args: ["'1'", "#3", ".T."]}, false),
+         ({id: 3, kind: "IFCPROPERTYSINGLEVALUE", args: ["'Name'", "$", "IFCLABEL('x')", "$"]}, false),
+         ({id: 4, kind: "IFCPROPERTYSET", args: ["'0P'", "#9", "'Pset'", "$", "(#5)"]}, true),
+         ({id: 5, kind: "IFCPERSON", args: ["'id'", "$", "'Given'", "$", "$"]}, false),
+         ({id: 6, kind: "IFCWALL", args: ["'0W'", ".T.", "'W1'", "$", "$"]}, false),
+         ({id: 7, kind: "IFCSTYLEDITEM", args: ["'x'", "$", "'y'"]}, false)]
+{
+  listLength(o.args) >= 4 && quoted(nthStr(o.args, 0)) && refOrNull(nthStr(o.args, 1)) &&
+  textOrNull(nthStr(o.args, 2)) && textOrNull(nthStr(o.args, 3)) && not notRootKind(o.kind)
+}
+
+export pure func isSpatialKind(k: string) -> bool =
+  k == "IFCPROJECT" || k == "IFCSITE" || k == "IFCBUILDING" || k == "IFCBUILDINGSTOREY" || k == "IFCSPACE"
+
+-- Not an element: the spatial structure, relations, property definitions.
+pure func notElementKind(k: string) -> bool =
+  isSpatialKind(k) || startsWith(k, "IFCREL") || k == "IFCPROPERTYSET" || k == "IFCELEMENTQUANTITY" ||
+  endsWith(k, "TEMPLATE") || k == "IFCPROJECTLIBRARY"
+
+-- A type object (IfcWallType, IfcDoorStyle, ...): no placement.
+pure func isTypeKind(k: string) -> bool = endsWith(k, "TYPE") || endsWith(k, "STYLE")
+
+-- An object that can be placed: ObjectPlacement and Representation are each
+-- $ or a reference, and at least one is a reference (or it is spatial).
+-- (Relations are never products: IfcRelAssignsToGroup's 6th and 7th
+-- attributes are $ and a reference too.)
+export pure func isProduct(o: IfcObj) -> bool
+  tests [({id: 1, kind: "IFCWALL", args: ["'g'", "$", "'n'", "$", "$", "#2", "#3", "$"]}, true),
+         ({id: 2, kind: "IFCSITE", args: ["'g'", "$", "'n'", "$", "$", "$", "$", "$"]}, true),
+         ({id: 3, kind: "IFCWALL", args: ["'g'", "$", "'n'", "$", "$", "$", "$", "$"]}, false),
+         ({id: 4, kind: "IFCRELASSIGNSTOGROUP", args: ["'g'", "$", "$", "$", "(#5)", "$", "#6"]}, false),
+         ({id: 5, kind: "IFCWALLTYPE", args: ["'g'", "$", "'n'", "$", "$", "#2", "#3", "$"]}, false),
+         ({id: 6, kind: "IFCPROJECT", args: ["'g'", "$", "'n'", "$", "$", "$", "$", "(#4)", "#5"]}, false)]
+{
+  let k = o.kind
+  let candidate = k != "IFCPROJECT" && not isTypeKind(k) && (isSpatialKind(k) || not notElementKind(k))
+  candidate && listLength(o.args) >= 7 &&
+    refOrNull(nthStr(o.args, 5)) && refOrNull(nthStr(o.args, 6)) &&
+    (isSpatialKind(k) || startsWith(trim(nthStr(o.args, 5)), "#") || startsWith(trim(nthStr(o.args, 6)), "#"))
+}
+
+pure func splitObj(e: P21Ent) -> IfcObj = {id: e.id, kind: e.kind, args: p21Args(e)}
+
+-- Entities worth splitting: the kinds above, and anything whose first
+-- argument is a string (every IfcRoot).
+pure func wanted(e: P21Ent) -> bool =
+  startsWith(e.kind, "IFC") && (readKind(e.kind) || startsWith(trim(e.raw), "'"))
+
+-- =====================================================================
+-- Relations
+-- =====================================================================
+
+-- (related, relating) pairs of every relation of `kind` with the related
+-- list at `relatedAt` and the relating object at `relatingAt`.
+pure func relPairs(objs: [IfcObj], kind: string, relatedAt: int, relatingAt: int) -> [(int, int)] =
+  flatMap(\o. if o.kind != kind then [] else match parseRefId(nthStr(o.args, relatingAt)) {
+    Some(p) => map(\c. (c, p), parseRefList(nthStr(o.args, relatedAt))),
+    None => []
+  }, objs)
+
+pure func materialName(byId: Map[int, IfcObj], tok: string) -> string =
+  match parseRefId(tok) {
+    Some(mid) => match mapLookup(byId, mid) {
+      Some(m) => decodeStepString(nthStr(m.args, 0)),
+      None => "#${show(mid)}"
+    },
+    None => ""
+  }
+
+-- Build the index: objects, relations, and every product's placement and
+-- body.
+export pure func ifcIndex(f: P21File) -> IfcIndex {
+  let objs = map(splitObj, filter(wanted, f.ents))
+  let byId = mapFromList(map(\o. (o.id, o), objs))
+  let roots = filter(isRoot, objs)
+  let mats = flatMap(\o. if o.kind != "IFCRELASSOCIATESMATERIAL" then [] else {
+      let name = materialName(byId, nthStr(o.args, 5))
+      map(\c. (c, name), parseRefList(nthStr(o.args, 4)))
+    }, objs)
+  {file: f, objs: objs, byId: byId, roots: roots,
+   parentOf: mapFromList(relPairs(objs, "IFCRELAGGREGATES", 5, 4)),
+   containerOf: mapFromList(relPairs(objs, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5)),
+   materialOf: mapFromList(mats),
+   placed: map(\o. placeOf(f, o), filter(isProduct, roots))}
+}
+
+pure func placeOf(f: P21File, o: IfcObj) -> Placed {
+  let frame = if startsWith(trim(nthStr(o.args, 5)), "#") then worldPlacement(f, nthStr(o.args, 5)) else None
+  let body = match frame {
+    Some(fr) => bodyBox(f, nthStr(o.args, 6), fr),
+    None => {box: None, items: 0, note:
+      if startsWith(trim(nthStr(o.args, 5)), "#") then "ObjectPlacement does not resolve to an IfcLocalPlacement chain"
+      else if trim(nthStr(o.args, 6)) == "$" then "" else "no ObjectPlacement"}
+  }
+  {obj: o, frame: frame, body: body}
+}
+
+-- =====================================================================
+-- Labels and numbers
+-- =====================================================================
+
+export pure func objName(o: IfcObj) -> string = decodeStepString(nthStr(o.args, 2))
+
+-- "IFCBUILDING #20 RET" (the name left out when there is none).
+export pure func objLabel(o: IfcObj) -> string {
+  let n = objName(o)
+  if length(n) > 0 then "${o.kind} #${show(o.id)} ${n}" else "${o.kind} #${show(o.id)}"
+}
+
+export pure func idLabel(ix: IfcIndex, id: int) -> string =
+  match mapLookup(ix.byId, id) {
+    Some(o) => objLabel(o),
+    None => "#${show(id)}"
+  }
+
+-- A coordinate: at most six decimals, trailing zeros dropped.
+export pure func fmtCoord(v: float) -> string
+  tests [(0.0, "0"), (12.5, "12.5"), (-0.0000001, "0"), (1500.0, "1500"), (0.8660254037844386, "0.866025"), (-2.25, "-2.25")]
+{
+  if absFloat(v) > 1000000000000.0 then show(v)
+  else {
+    let scaled = floatToInt(round(absFloat(v) * 1000000.0))
+    let whole = scaled / 1000000
+    let frac = scaled % 1000000
+    let sign = if v < 0.0 && scaled > 0 then "-" else ""
+    if frac == 0 then "${sign}${show(whole)}"
+    else "${sign}${show(whole)}.${dropZeros(padFrac(show(frac)))}"
+  }
+}
+
+pure func padFrac(s: string) -> string = if length(s) >= 6 then s else padFrac("0${s}")
+
+pure func dropZeros(s: string) -> string =
+  if length(s) > 1 && endsWith(s, "0") then dropZeros(substring(s, 0, length(s) - 1)) else s
+
+-- =====================================================================
+-- Units: the project's unit assignment
+-- =====================================================================
+
+pure func capital(s: string) -> string =
+  if length(s) == 0 then s else "${toUpper(substring(s, 0, 1))}${toLower(substring(s, 1, length(s)))}"
+
+-- ".LENGTHUNIT." -> "Length", ".THERMODYNAMICTEMPERATUREUNIT." -> "Temp".
+pure func unitTypeLabel(t: string) -> string {
+  let u = trim(t)
+  if u == ".LENGTHUNIT." then "Length" else if u == ".AREAUNIT." then "Area"
+  else if u == ".VOLUMEUNIT." then "Volume" else if u == ".PLANEANGLEUNIT." then "Angle"
+  else if u == ".MASSUNIT." then "Mass" else if u == ".POWERUNIT." then "Power"
+  else if u == ".THERMODYNAMICTEMPERATUREUNIT." then "Temp"
+  else {
+    let bare = replace(u, ".", "")
+    capital(if endsWith(bare, "UNIT") then substring(bare, 0, length(bare) - 4) else bare)
+  }
+}
+
+pure func siPrefix(p: string) -> string {
+  let t = trim(p)
+  if t == "$" || length(t) == 0 then "" else toLower(replace(t, ".", ""))
+}
+
+-- IFCSIUNIT(*, .LENGTHUNIT., .MILLI., .METRE.) -> "Length: millimeters".
+export pure func unitText(o: IfcObj) -> string =
+  if o.kind == "IFCSIUNIT" then {
+    let prefix = siPrefix(nthStr(o.args, 2))
+    let baseRaw = toLower(replace(trim(nthStr(o.args, 3)), ".", ""))
+    let base = if baseRaw == "metre" then "meter" else baseRaw
+    let name = if length(prefix) > 0 && base == "meter" then "${prefix}meters" else "${prefix}${base}"
+    "${unitTypeLabel(nthStr(o.args, 1))}: ${name}"
+  }
+  else if o.kind == "IFCCONVERSIONBASEDUNIT" then "${unitTypeLabel(nthStr(o.args, 1))}: ${decodeStepString(nthStr(o.args, 2))}"
+  else if o.kind == "IFCDERIVEDUNIT" then "${unitTypeLabel(nthStr(o.args, 1))}: derived"
+  else if o.kind == "IFCMONETARYUNIT" then "Currency: ${decodeStepString(nthStr(o.args, 0))}"
+  else ""
+
+export pure func firstOfKind(ix: IfcIndex, kind: string) -> Option[IfcObj] =
+  match filter(\o. o.kind == kind, ix.objs) {
+    o :: _ => Some(o),
+    [] => None
+  }
+
+-- The units the project assigns, in its order; every SI unit in the file
+-- when there is no project assignment.
+export pure func projectUnits(ix: IfcIndex) -> [IfcObj] {
+  let assigned = match firstOfKind(ix, "IFCPROJECT") {
+    Some(p) => match parseRefId(nthStr(p.args, 8)) {
+      Some(ua) => match mapLookup(ix.byId, ua) {
+        Some(u) => filterMap(\r. mapLookup(ix.byId, r), parseRefList(nthStr(u.args, 0))),
+        None => []
+      },
+      None => []
+    },
+    None => []
+  }
+  if listLength(assigned) > 0 then assigned else filter(\o. o.kind == "IFCSIUNIT", ix.objs)
+}
+
+export pure func unitsText(ix: IfcIndex) -> string =
+  match filter(\s. length(s) > 0, map(unitText, projectUnits(ix))) {
+    [] => "unspecified",
+    xs => join("; ", xs)
+  }
+
+-- The length unit's name, for headings ("millimeters").
+pure func lengthUnit(ix: IfcIndex) -> string =
+  match filter(\s. startsWith(s, "Length: "), map(unitText, projectUnits(ix))) {
+    s :: _ => substring(s, 8, length(s)),
+    [] => "file units"
+  }
+
+-- =====================================================================
+-- Tables
+-- =====================================================================
+
+pure func cells(xs: [string]) -> [TableCell] = map(simpleCell, xs)
+
+-- The LongName of a spatial object: IfcProject's is its 6th attribute,
+-- every spatial structure element's its 8th.
+pure func longName(o: IfcObj) -> string =
+  decodeStepString(nthStr(o.args, if o.kind == "IFCPROJECT" then 5 else 7))
+
+pure func parentLabel(ix: IfcIndex, id: int) -> string =
+  match mapLookup(ix.parentOf, id) {
+    Some(p) => idLabel(ix, p),
+    None => match mapLookup(ix.containerOf, id) {
+      Some(c) => idLabel(ix, c),
+      None => ""
+    }
+  }
+
+pure func spatialRow(ix: IfcIndex, o: IfcObj) -> [TableCell] {
+  let elev = if o.kind == "IFCBUILDINGSTOREY" then trim(nthStr(o.args, 9)) else ""
+  cells([o.kind, objName(o), longName(o), if elev == "$" then "" else elev,
+         decodeStepString(nthStr(o.args, 0)), parentLabel(ix, o.id), "#${show(o.id)}"])
+}
+
+export pure func spatialBlocks(ix: IfcIndex) -> [Block] =
+  match filter(\o. isSpatialKind(o.kind), ix.objs) {
+    [] => [],
+    sp => [mkSection("ifc-spatial", [
+      mkHeading("Spatial Hierarchy & Storeys", 2),
+      mkTable(map(\o. spatialRow(ix, o), sp),
+        cells(["IFC Class", "Name", "LongName", "Elevation", "GlobalId", "Parent", "Entity"]))
+    ])]
+  }
+
+-- PredefinedType: the 9th attribute of most elements, the 10th of a type
+-- object, IfcSpace and IfcElementAssembly, the 11th of IfcDoor, IfcWindow
+-- and IfcGrid. Shown only when it is an enumeration value.
+export pure func predefinedType(o: IfcObj) -> string
+  tests [({id: 1, kind: "IFCWALL", args: ["'g'", "$", "'n'", "$", "$", "#2", "$", "$", ".SOLIDWALL."]}, "SOLIDWALL"),
+         ({id: 2, kind: "IFCDOOR", args: ["'g'", "$", "'n'", "$", "$", "#2", "$", "$", "2.1", "0.9", ".DOOR."]}, "DOOR"),
+         ({id: 3, kind: "IFCSPACE", args: ["'g'", "$", "'n'", "$", "$", "#2", "$", "$", ".ELEMENT.", ".INTERNAL."]}, "INTERNAL"),
+         ({id: 4, kind: "IFCBUILDING", args: ["'g'", "$", "'n'", "$", "$", "#2", "$", "$", ".ELEMENT."]}, ""),
+         ({id: 5, kind: "IFCBEAMTYPE", args: ["'g'", "$", "'n'", "$", "$", "$", "$", "$", "$", ".JOIST."]}, "JOIST"),
+         ({id: 6, kind: "IFCWALL", args: ["'g'", "$", "'n'", "$", "$", "#2", "$", "'TAG'"]}, "")]
+{
+  let k = o.kind
+  let at = if k == "IFCDOOR" || k == "IFCWINDOW" || k == "IFCGRID" then 10
+    else if k == "IFCSPACE" || k == "IFCELEMENTASSEMBLY" || isTypeKind(k) then 9
+    else if k == "IFCSITE" || k == "IFCBUILDING" || k == "IFCBUILDINGSTOREY" then 0 - 1
+    else 8
+  let v = trim(nthStr(o.args, at))
+  if at >= 0 && length(v) > 2 && startsWith(v, ".") && endsWith(v, ".") then substring(v, 1, length(v) - 1) else ""
+}
+
+pure func containerName(ix: IfcIndex, id: int) -> string =
+  match mapLookup(ix.containerOf, id) {
+    Some(c) => match mapLookup(ix.byId, c) {
+      Some(ce) => objName(ce),
+      None => "#${show(c)}"
+    },
+    None => ""
+  }
+
+pure func elementRow(ix: IfcIndex, o: IfcObj) -> [TableCell] =
+  cells([containerName(ix, o.id), o.kind, decodeStepString(nthStr(o.args, 0)), objName(o),
+         decodeStepString(nthStr(o.args, 4)),
+         match mapLookup(ix.materialOf, o.id) { Some(m) => m, None => "" },
+         predefinedType(o),
+         match mapLookup(ix.parentOf, o.id) { Some(p) => idLabel(ix, p), None => "" },
+         "#${show(o.id)}"])
+
+export pure func elementBlocks(ix: IfcIndex) -> [Block] =
+  match filter(\o. not notElementKind(o.kind), ix.roots) {
+    [] => [],
+    els => [mkSection("ifc-elements", [
+      mkHeading("Building & MEP Elements", 2),
+      mkTable(map(\o. elementRow(ix, o), els), cells([
+        "Storey / Container", "IFC Class", "GlobalId", "Name", "ObjectType", "Material",
+        "PredefinedType", "Parent", "Entity"]))
+    ])]
+  }
+
+pure func xyz(v: {x: float, y: float, z: float}) -> [string] = [fmtCoord(v.x), fmtCoord(v.y), fmtCoord(v.z)]
+
+pure func placedRow(p: Placed) -> [TableCell] {
+  let at = match p.frame { Some(fr) => xyz(fr.o), None => ["", "", ""] }
+  let ext = match p.body.box { Some(b) => xyz(b.lo) ++ xyz(b.hi), None => ["", "", "", "", "", ""] }
+  cells(["#${show(p.obj.id)}", p.obj.kind, objName(p.obj)] ++ at ++ ext ++ [p.body.note])
+}
+
+export pure func geometryBlocks(ix: IfcIndex) -> [Block] =
+  match ix.placed {
+    [] => [],
+    ps => [mkSection("ifc-geometry", [
+      mkHeading("Placement & Body Extents (world, ${lengthUnit(ix)})", 2),
+      mkTable(map(placedRow, ps), cells([
+        "Entity", "IFC Class", "Name", "X", "Y", "Z",
+        "Min X", "Min Y", "Min Z", "Max X", "Max Y", "Max Z", "Body"]))
+    ])]
+  }
+
+-- ---------------------------------------------------------------------
+-- Property sets and quantities
+-- ---------------------------------------------------------------------
+
+-- IFCREAL(350.) -> "350.", IFCLABEL('W14X30') -> "W14X30", .T. -> "true".
+export pure func unwrapValue(raw: string) -> string
+  tests [("IFCREAL(350.)", "350."), ("IFCLABEL('W14X30')", "W14X30"), ("IFCBOOLEAN(.T.)", "true"), ("IFCLOGICAL(.F.)", "false"),
+         ("$", ""), ("'plain'", "plain"), (".ELEMENT.", ".ELEMENT."), ("IFCTEXT('a (b), c')", "a (b), c")]
+{
+  let t = trim(raw)
+  if t == "$" || t == "*" || length(t) == 0 then ""
+  else {
+    let lp = find(t, "(")
+    if lp > 0 && endsWith(t, ")") then {
+      let inner = trim(substring(t, lp + 1, length(t) - 1))
+      if startsWith(inner, "'") then decodeStepString(inner)
+      else if inner == ".T." then "true"
+      else if inner == ".F." then "false"
+      else inner
+    }
+    else if startsWith(t, "'") then decodeStepString(t)
+    else t
+  }
+}
+
+-- IFCREAL(350.) -> "IFCREAL"; "" when the value carries no type.
+export pure func valueType(raw: string) -> string
+  tests [("IFCREAL(350.)", "IFCREAL"), (" ifclabel('x') ", "IFCLABEL"), ("$", ""), ("'x'", ""), ("(1,2)", "")]
+{
+  let t = trim(raw)
+  let lp = find(t, "(")
+  if lp > 0 && endsWith(t, ")") then toUpper(trim(substring(t, 0, lp))) else ""
+}
+
+-- One property row's text: (property name, value, value type).
+type PropText = {name: string, value: string, vtype: string}
+
+pure func listValues(raw: string) -> [string] = map(unwrapValue, p21SplitArgs(stripParens(raw)))
+
+pure func firstType(raw: string) -> string = valueType(nthStr(p21SplitArgs(stripParens(raw)), 0))
+
+-- The rows a property or quantity gives: one, or one per member of a
+-- complex property (named "Complex.Member"). Kinds not read still give a
+-- row, with the kind as its type and no value.
+pure func propTexts(ix: IfcIndex, id: int, prefix: string, depth: int) -> [PropText] =
+  match mapLookup(ix.byId, id) {
+    None => [{name: "${prefix}#${show(id)}", value: "", vtype: "missing"}],
+    Some(p) => {
+      let a = p.args
+      let name = "${prefix}${decodeStepString(nthStr(a, 0))}"
+      let k = p.kind
+      if k == "IFCPROPERTYSINGLEVALUE" then [{name: name, value: unwrapValue(nthStr(a, 2)), vtype: valueType(nthStr(a, 2))}]
+      else if k == "IFCPROPERTYENUMERATEDVALUE" || k == "IFCPROPERTYLISTVALUE" then [{name: name, value: join(", ", listValues(nthStr(a, 2))), vtype: firstType(nthStr(a, 2))}]
+      else if k == "IFCPROPERTYBOUNDEDVALUE" then [{name: name, value: "${unwrapValue(nthStr(a, 3))}..${unwrapValue(nthStr(a, 2))}", vtype: if valueType(nthStr(a, 2)) == "" then valueType(nthStr(a, 3)) else valueType(nthStr(a, 2))}]
+      else if k == "IFCPROPERTYREFERENCEVALUE" then [{name: name, value: trim(nthStr(a, 3)), vtype: "reference"}]
+      else if startsWith(k, "IFCQUANTITY") then [{name: name, value: unwrapValue(nthStr(a, 3)), vtype: k}]
+      else if (k == "IFCCOMPLEXPROPERTY" || k == "IFCPHYSICALCOMPLEXQUANTITY") && depth < 8 then
+        flatMap(\c. propTexts(ix, c, "${name}.", depth + 1), parseRefList(nthStr(a, if k == "IFCCOMPLEXPROPERTY" then 3 else 2)))
+      else [{name: name, value: "", vtype: k}]
+    }
+  }
+
+-- The members of a property set (4th... 5th attribute) or quantity set (6th).
+export pure func setMembers(s: IfcObj) -> [int] =
+  if s.kind == "IFCELEMENTQUANTITY" then parseRefList(nthStr(s.args, 5))
+  else if s.kind == "IFCPROPERTYSET" then parseRefList(nthStr(s.args, 4))
+  else []
+
+pure func ownerLabel(ix: IfcIndex, id: int) -> string =
+  match mapLookup(ix.byId, id) {
+    Some(o) => {
+      let n = objName(o)
+      if length(n) > 0 then n else "${o.kind}#${show(id)}"
+    },
+    None => "#${show(id)}"
+  }
+
+-- Rows for one property set on the objects `owners`.
+pure func setRows(ix: IfcIndex, owners: [int], setTok: string) -> [[TableCell]] =
+  match parseRefId(setTok) {
+    None => [],
+    Some(sid) => match mapLookup(ix.byId, sid) {
+      None => [],
+      Some(s) => {
+        let label = join(", ", map(\i. ownerLabel(ix, i), owners))
+        let ents = join(", ", map(\i. "#${show(i)}", owners))
+        let setName = decodeStepString(nthStr(s.args, 2))
+        flatMap(\m. map(\t. cells([label, setName, t.name, t.value, t.vtype, ents]), propTexts(ix, m, "", 0)), setMembers(s))
+      }
+    }
+  }
+
+-- Every property row: each IfcRelDefinesByProperties (all its objects), then
+-- each type object's HasPropertySets.
+export pure func propRows(ix: IfcIndex) -> [[TableCell]] =
+  flatMap(\o.
+    if o.kind == "IFCRELDEFINESBYPROPERTIES" then setRows(ix, parseRefList(nthStr(o.args, 4)), nthStr(o.args, 5))
+    else if isTypeKind(o.kind) && isRoot(o) then flatMap(\r. setRows(ix, [o.id], "#${show(r)}"), parseRefList(nthStr(o.args, 5)))
+    else [], ix.objs)
+
+export pure func propBlocks(ix: IfcIndex) -> [Block] =
+  match propRows(ix) {
+    [] => [],
+    rows => [mkSection("ifc-properties", [
+      mkHeading("Property Sets & Quantities", 2),
+      mkTable(rows, cells(["Element", "Property / Quantity Set", "Property", "Value", "Value Type", "Entity"]))
+    ])]
+  }
+
+-- ---------------------------------------------------------------------
+-- Inventory
+-- ---------------------------------------------------------------------
+
+pure func boxText(b: Box) -> string =
+  "X[${fmtCoord(b.lo.x)}..${fmtCoord(b.hi.x)}], Y[${fmtCoord(b.lo.y)}..${fmtCoord(b.hi.y)}], Z[${fmtCoord(b.lo.z)}..${fmtCoord(b.hi.z)}]"
+
+-- The model's world box: every product body that has one.
+export pure func modelBoxRow(ix: IfcIndex) -> [TableCell] {
+  let boxes = filterMap(\p. p.body.box, ix.placed)
+  let withShape = listLength(filter(\p. p.body.items > 0, ix.placed))
+  let text = match boxUnion(boxes) {
+    Some(b) => "${boxText(b)} (${lengthUnit(ix)}; ${show(listLength(boxes))} of ${show(withShape)} product bodies)",
+    None => "none (${show(withShape)} product bodies, none of a supported kind)"
+  }
+  cells(["World Bounding Box", text])
+}
+
+export pure func inventoryBlock(ix: IfcIndex) -> Block =
+  mkSection("ifc-inventory", [
+    mkHeading("Entity Class Inventory & Extents", 2),
+    mkTable([modelBoxRow(ix)] ++ map(\q. { let (k, n) = q; cells([k, show(n)]) }, ix.file.kinds),
+      cells(["Entity Class / Metric", "Count / Value"]))
+  ])
