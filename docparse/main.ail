@@ -43,6 +43,7 @@ import docparse/services/odt_generator (generateOdtWithReferenceResult)
 import docparse/services/odp_generator (generateOdpResult)
 import docparse/services/ods_generator (generateOdsResult)
 import docparse/services/qmd_generator (generateQmd)
+import docparse/services/dxf_writer (isCadSpecFile, writeDxfFromSpec)
 import docparse/services/ai_generator (aiGenerateBlocks)
 import docparse/services/xml_helpers (xmlEscape)
 import docparse/services/omml (renderOmml)
@@ -277,6 +278,11 @@ func parseOne(filepath: string, opts: ParseOptions, outDir: string, doSummarize:
   -- makes track changes and comments authorable from the CLI:
   --   docparse contract.json --convert contract.docx
   -- Any other .json (no block list) keeps the plain text parse.
+  -- A docparse-cad spec is a drawing description, not a block list: it
+  -- converts to .dxf only, through the DXF writer (validate, write, read back).
+  --   docparse plan.cad.json --convert plan.dxf
+  else if getExtension(filepath) == "json" && isCadSpecFile(filepath) then
+    runCadSpec(filepath, convertTarget)
   else if getExtension(filepath) == "json" && isBlocksDocument(filepath) then
     runBlocksInput(filepath, outDir, doSummarize, convertTarget, referenceDoc,
                    referenceSection, tableStyle, slideSize, refOpts)
@@ -309,6 +315,26 @@ func parseOne(filepath: string, opts: ParseOptions, outDir: string, doSummarize:
     else println("AI:       disabled (pass 'describe' or 'summarize' arg to enable)");
     println("");
     runParse(filepath, opts, outDir, doSummarize, convertTarget, referenceDoc, referenceSection, tableStyle, slideSize, refOpts)
+  }
+}
+
+-- Write a docparse-cad/v1 spec as DXF. Refused specs write nothing; the
+-- writer reads its own output back and removes a file that differs.
+func runCadSpec(filepath: string, convertTarget: string) -> bool ! {IO, FS} {
+  println("File:     ${filepath}");
+  println("Format:   docparse-cad spec (json)");
+  println("");
+  if length(convertTarget) == 0 then {
+    println("Error: ${filepath} is a docparse-cad spec; convert it with --convert out.dxf");
+    false
+  }
+  else if getExtension(convertTarget) != "dxf" then {
+    println("Error: a docparse-cad spec converts to .dxf only (target is .${getExtension(convertTarget)})");
+    false
+  }
+  else match writeDxfFromSpec(filepath, convertTarget) {
+    Ok(msg) => { println(msg); true },
+    Err(e) => { println("Error generating DXF: ${e}"); false }
   }
 }
 
@@ -838,7 +864,11 @@ func writeOutputs(doc: ParsedDocument, result: ExtractionResult, outDir: string,
       writeFile(convertTarget, qmd);
       println("Converted to Quarto Markdown: ${convertTarget}")
     }
-    else println("Unsupported conversion format: ${convertExt} (supported: html, docx, pptx, xlsx, odt, odp, ods, md, qmd)")
+    else if convertExt == "dxf" then {
+      println("Error: .dxf output is written from a docparse-cad/v1 JSON spec, not from a parsed document");
+      exit(1)
+    }
+    else println("Unsupported conversion format: ${convertExt} (supported: html, docx, pptx, xlsx, odt, odp, ods, md, qmd; dxf from a docparse-cad/v1 spec)")
   }
   else ();
 
