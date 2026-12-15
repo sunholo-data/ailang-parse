@@ -1,0 +1,91 @@
+module docparse/services/dxf_parser_tests
+
+-- Inline tests for dxf_parser that parse whole drawings. They live in their
+-- own module so dxf_parser stays under the browser's per-module type-check
+-- budget (tests/browser/module-budget.spec.ts, 100k steps); this module is not
+-- loaded by the browser.
+
+import std/string (contains, join)
+import std/list (map, foldl, reverse, concat, length as listLength)
+import std/result (Ok, Err)
+import docparse/types/document (Block, TextBlock, TableBlock, SectionBlock)
+import docparse/services/dxf_parser (parseDxf)
+
+pure func testDxfRejectsBinaryAndEmpty() -> bool
+  tests [((), true)]
+{
+  let rEmpty = match parseDxf("") { Err(_) => true, Ok(_) => false };
+  let rBin = match parseDxf("AutoCAD Binary DXF\r\n\u{001A}\u{0000}garbage") {
+    Err(m) => contains(m, "binary DXF"),
+    Ok(_) => false
+  };
+  let rBad = match parseDxf("not a dxf file at all\nhello\n") {
+    Err(m) => contains(m, "SECTION"),
+    Ok(_) => false
+  };
+  rEmpty && rBin && rBad
+}
+
+pure func testDxfMinimalParse() -> bool
+  tests [((), true)]
+{
+  let sample = join("\n", [
+    "0", "SECTION", "2", "HEADER",
+    "9", "$ACADVER", "1", "AC1027",
+    "9", "$INSUNITS", "70", "4",
+    "0", "ENDSEC",
+    "0", "SECTION", "2", "ENTITIES",
+    "0", "TEXT", "8", "A-ANNO", "10", "10.0", "20", "20.0", "1", "%%c100 PIPE",
+    "0", "DIMENSION", "8", "A-DIM", "10", "5.0", "20", "5.0", "1", "<> TYP.", "42", "12.5",
+    "0", "ENDSEC",
+    "0", "EOF"
+  ]);
+  match parseDxf(sample) {
+    Ok(res) => listLength(res.blocks) >= 3 && res.metadata.pageCount == 1,
+    Err(_) => false
+  }
+}
+
+-- The blocks of the first section of a kind.
+pure func dxfTestSection(blocks: [Block], kind: string) -> [Block] =
+  match blocks {
+    [] => [],
+    b :: rest => match b {
+      SectionBlock(sec) => if sec.kind == kind then sec.blocks else dxfTestSection(rest, kind),
+      _ => dxfTestSection(rest, kind)
+    }
+  }
+
+-- Paragraph texts, and table cells joined by "|" per row.
+pure func dxfTestLines(blocks: [Block]) -> [string] =
+  reverse(foldl(\acc b. match b {
+    TextBlock(t) => t.text :: acc,
+    TableBlock(t) => concat(reverse(map(\r. join("|", map(\c. c.text, r)), t.rows)), acc),
+    _ => acc
+  }, [], blocks))
+
+-- TEXT comes through literally (backslash, braces, leading spaces), with
+-- \U+XXXX and %% codes decoded; the unset-header sentinel is not printed as
+-- the drawing's extents.
+pure func testDxfPlainTextAndExtents() -> bool
+  tests [((), true)]
+{
+  let sample = join("\n", [
+    "0", "SECTION", "2", "HEADER",
+    "9", "$EXTMIN", "10", "1.0E+20", "20", "1.0E+20",
+    "9", "$EXTMAX", "10", "-1.0E+20", "20", "-1.0E+20",
+    "0", "ENDSEC",
+    "0", "SECTION", "2", "ENTITIES",
+    "0", "TEXT", "8", "T", "10", "1.0", "20", "9.0", "1", "back\\slash {brace}",
+    "0", "TEXT", "8", "T", "10", "1.0", "20", "8.0", "1", "  lead 85\\U+00B0F 50%%c",
+    "0", "MTEXT", "8", "T", "10", "1.0", "20", "7.0", "1", "{\\fArial;A\\PB}",
+    "0", "LINE", "8", "T", "10", "0.0", "20", "0.0", "11", "40.0", "21", "25.0",
+    "0", "ENDSEC", "0", "EOF"
+  ]);
+  match parseDxf(sample) {
+    Err(_) => false,
+    Ok(res) => dxfTestLines(dxfTestSection(res.blocks, "drawing-annotations")) == ["back\\slash {brace}", "  lead 85\u{b0}F 50\u{d8}", "A\nB"]
+      && contains(join("\n", dxfTestLines(dxfTestSection(res.blocks, "drawing-header"))),
+                  "Drawing Extents|(0, 0) .. (40, 25) (from entity points; header extents not set)")
+  }
+}
