@@ -9,6 +9,20 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## Unreleased (v0.71.0)
+
+**Requires AILANG >= 1.0.0** (raised from 0.61.0). The writers below use the `?` operator and standard-library functions that AILANG 0.61.0 lacks (`std/string.padLeft`, `std/list.enumerate`, `find`, `groupBy`, `std/result.mapResult`). The CI floor check now builds AILANG v1.0.0. The browser Workbench is unaffected: it does not load the writer.
+
+### Added
+
+- **DXF writer** (`docparse/services/dxf_writer.ail`): `docparse drawing.json --convert drawing.dxf` writes a DXF R2000 (AC1015) ASCII file from a `docparse-cad/v1` spec: layers, lines, open and closed light-weight polylines, text and circles, in inches, feet, millimetres, centimetres or metres. Design: `design_docs/planned/v0_71_0/v0_71_0_dxf_ifc_writers.md`.
+  - The spec is checked before anything is written. Each refusal names its spec path (`entities[0].layer: layer "GIRD" is not declared in layers`): unknown format, unit, entity type or key; an undeclared or duplicate layer; a polyline with too few or repeated points; a zero-length line; a non-positive text height or circle radius; a colour outside 1–255.
+  - Output is a pure function of the spec, so the same spec gives the same bytes. Handles come from one counter (`dxfPlan`, Z3-verified), and every entity is owned by the model-space block record.
+  - After writing, the file is read back through `parseDxf` and a group-code census. Any difference from the spec in layers, units or per-layer entity counts fails the command and removes the file.
+  - `benchmarks/check_cad_bim_writers.sh` loads each fixture in ezdxf 1.4.5 (test-time only): 0 audit errors, 0 fixes, every entity matches the spec, and two runs are byte-identical. 88 inline tests.
+
+---
+
 ## [v0.70.0](https://github.com/sunholo-data/ailang-parse/compare/v0.69.0...v0.70.0) — 2026-12-14
 
 **Requires AILANG >= 0.61.0** (unchanged; checked on v0.64.1 and v1.0.0). New format: Akoma Ntoso (OASIS LegalDocML 3.0), the XML that Swiss federal law (Fedlex), EU and UK legislation and many parliaments publish in. New exported module: `docparse/services/akn_parser`.
