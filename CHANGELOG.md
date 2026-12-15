@@ -9,7 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
-## Unreleased (v0.71.0)
+## [v0.71.0](https://github.com/sunholo-data/ailang-parse/compare/v0.70.0...v0.71.0) — 2026-12-15
 
 **Requires AILANG >= 1.0.0** (raised from 0.61.0). The writers below use the `?` operator and standard-library functions that AILANG 0.61.0 lacks (`std/string.padLeft`, `std/list.enumerate`, `find`, `groupBy`, `std/result.mapResult`). The CI floor check now builds AILANG v1.0.0. The browser Workbench is unaffected: it does not load the writer.
 
