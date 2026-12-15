@@ -1,0 +1,281 @@
+module docparse/services/ifc_geometry
+
+-- Where an IFC product is, and what space its body takes, in world
+-- coordinates (the file's length unit).
+--
+-- Placement: an IfcLocalPlacement chain composed from the root down
+-- (ifc_frames).
+--
+-- Body extents: the axis-aligned box of the product's 'Body' shape
+-- representations, for these items:
+--   - IfcExtrudedAreaSolid of an IfcArbitraryClosedProfileDef (or ...WithVoids)
+--     on an IfcPolyline, an IfcIndexedPolyCurve over an IfcCartesianPointList2D
+--     (arc segments are bounded by their three points), or an IfcCircle; or of
+--     a rectangle (plain, hollow, rounded), circle (plain, hollow), ellipse,
+--     I, L, T, U or C profile (parametric profiles are centred on their
+--     bounding box at the profile's Position, as IFC defines them);
+--   - IfcPolygonalFaceSet / IfcTriangulatedFaceSet (all their coordinates);
+--   - IfcFacetedBrep (...WithVoids: its outer shell), IfcFaceBasedSurfaceModel
+--     and IfcShellBasedSurfaceModel whose faces are IfcPolyLoops;
+--   - IfcSweptDiskSolid along an IfcPolyline or IfcIndexedPolyCurve (the
+--     discs square to each segment at its ends);
+--   - IfcMappedItem of any of these (MappingTarget after MappingOrigin, as
+--     IfcOpenShell composes them).
+-- Circles and ellipses are bounded exactly (centre +- r * |axis component|),
+-- polygons by their vertices. A body with any other item (a boolean
+-- result, an advanced B-rep, a swept surface...) has no box; the reason
+-- names the item.
+
+import std/string (length, trim, stringToFloat, startsWith)
+import std/list (map, flatMap, filterMap, foldl, any, filter, range, length as listLength)
+import std/math (sqrt)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/map (lookup as mapLookup)
+import std/array (fromList as arrayFromList, get as arrayGet)
+import docparse/services/step_p21 (P21File, P21Ent, p21Args, parseRefList, nthStr, decodeStepString)
+import docparse/services/ifc_frames (Vec3, Frame, vec, add, sub, scale, dot, norm, turn, identityFrame, applyFrame, compose, firstProjAxis, buildAxes, numbersIn, ent, pointRef, dirRef, axisPlacement, optPlacement, worldPlacement, shellPoints, operatorFrame, coordList)
+
+export type Box = {lo: Vec3, hi: Vec3}
+
+-- A product's body: its box when every item is supported, the number of
+-- items, and what was used or why there is no box.
+export type BodyBox = {box: Option[Box], items: int, note: string}
+
+-- An ellipse c + cos t * u + sin t * v (a circle when u, v are orthogonal
+-- and equally long).
+type Disc = {c: Vec3, u: Vec3, v: Vec3}
+
+-- What bounds an item: vertices and ellipses.
+type Hull = {pts: [Vec3], discs: [Disc]}
+
+-- =====================================================================
+-- Profiles (2D, z = 0, in the profile's own coordinates)
+-- =====================================================================
+
+pure func hullOf(pts: [Vec3]) -> Hull = {pts: pts, discs: []}
+
+pure func noHull() -> Hull = {pts: [], discs: []}
+
+-- A w x h rectangle centred on the origin.
+pure func rect(w: float, h: float) -> Hull {
+  let a = w / 2.0
+  let b = h / 2.0
+  hullOf([vec(0.0 - a, 0.0 - b, 0.0), vec(a, 0.0 - b, 0.0), vec(a, b, 0.0), vec(0.0 - a, b, 0.0)])
+}
+
+pure func ellipse(a: float, b: float) -> Hull =
+  {pts: [], discs: [{c: vec(0.0, 0.0, 0.0), u: vec(a, 0.0, 0.0), v: vec(0.0, b, 0.0)}]}
+
+pure func hullIn(fr: Frame, h: Hull) -> Hull =
+  {pts: map(\p. applyFrame(fr, p), h.pts),
+   discs: map(\d. {c: applyFrame(fr, d.c), u: turn(fr, d.u), v: turn(fr, d.v)}, h.discs)}
+
+pure func hullPlus(a: Hull, b: Hull) -> Hull = {pts: a.pts ++ b.pts, discs: a.discs ++ b.discs}
+
+-- What bounds a profile's outer curve; Err names what is not understood.
+pure func curveHull(f: P21File, tok: string) -> Result[Hull, string] =
+  match ent(f, tok) {
+    None => Err("curve ${trim(tok)} not found"),
+    Some(e) => {
+      let a = p21Args(e)
+      if e.kind == "IFCPOLYLINE" then {
+        let refs = parseRefList(nthStr(a, 0))
+        let pts = filterMap(\r. pointRef(f, "#${show(r)}", "IFCCARTESIANPOINT"), refs)
+        if listLength(pts) > 0 && listLength(pts) == listLength(refs) then Ok(hullOf(pts)) else Err("IFCPOLYLINE #${show(e.id)} points")
+      }
+      else if e.kind == "IFCINDEXEDPOLYCURVE" then match ent(f, nthStr(a, 0)) {
+        Some(pl) => if pl.kind == "IFCCARTESIANPOINTLIST2D" || pl.kind == "IFCCARTESIANPOINTLIST3D" then Ok(hullOf(coordList(pl))) else Err(pl.kind),
+        None => Err("IFCINDEXEDPOLYCURVE #${show(e.id)} points")
+      }
+      else if e.kind == "IFCCIRCLE" then match (axisPlacement(f, nthStr(a, 0)), stringToFloat(trim(nthStr(a, 1)))) {
+        (Some(fr), Some(r)) => Ok(hullIn(fr, ellipse(r, r))),
+        _ => Err("IFCCIRCLE #${show(e.id)}")
+      }
+      else Err(e.kind)
+    }
+  }
+
+pure func numArg(a: [string], i: int) -> float = match stringToFloat(trim(nthStr(a, i))) { Some(v) => v, None => 0.0 }
+
+-- The width (x) and height (y) of a parametric profile's bounding box, by
+-- the attribute positions of each profile kind; None for other kinds.
+pure func paramSize(kind: string, a: [string]) -> Option[(float, float)] =
+  if kind == "IFCRECTANGLEPROFILEDEF" || kind == "IFCRECTANGLEHOLLOWPROFILEDEF" || kind == "IFCROUNDEDRECTANGLEPROFILEDEF" || kind == "IFCISHAPEPROFILEDEF" || kind == "IFCASYMMETRICISHAPEPROFILEDEF" then Some((numArg(a, 3), numArg(a, 4)))
+  else if kind == "IFCLSHAPEPROFILEDEF" then Some((if trim(nthStr(a, 4)) == "$" then numArg(a, 3) else numArg(a, 4), numArg(a, 3)))
+  else if kind == "IFCTSHAPEPROFILEDEF" || kind == "IFCUSHAPEPROFILEDEF" || kind == "IFCCSHAPEPROFILEDEF" then Some((numArg(a, 4), numArg(a, 3)))
+  else None
+
+-- A profile's hull in its own coordinates (its Position applied).
+pure func profileHull(f: P21File, tok: string) -> Result[Hull, string] =
+  match ent(f, tok) {
+    None => Err("profile ${trim(tok)} not found"),
+    Some(e) => {
+      let a = p21Args(e)
+      if e.kind == "IFCARBITRARYCLOSEDPROFILEDEF" || e.kind == "IFCARBITRARYPROFILEDEFWITHVOIDS" then curveHull(f, nthStr(a, 2))
+      else match optPlacement(f, nthStr(a, 2)) {
+        None => Err("${e.kind} #${show(e.id)} position"),
+        Some(pos) =>
+          if e.kind == "IFCCIRCLEPROFILEDEF" || e.kind == "IFCCIRCLEHOLLOWPROFILEDEF" then Ok(hullIn(pos, ellipse(numArg(a, 3), numArg(a, 3))))
+          else if e.kind == "IFCELLIPSEPROFILEDEF" then Ok(hullIn(pos, ellipse(numArg(a, 3), numArg(a, 4))))
+          else match paramSize(e.kind, a) {
+            Some((w, h)) => Ok(hullIn(pos, rect(w, h))),
+            None => Err(e.kind)
+          }
+      }
+    }
+  }
+
+-- =====================================================================
+-- Representation items
+-- =====================================================================
+
+-- IfcExtrudedAreaSolid(SweptArea, Position, ExtrudedDirection, Depth): the
+-- profile at z = 0 and moved by Depth along the direction, in Position.
+pure func extrusionHull(f: P21File, a: [string]) -> Result[Hull, string] {
+  let base = profileHull(f, nthStr(a, 0))?
+  match (optPlacement(f, nthStr(a, 1)), dirRef(f, nthStr(a, 2)), stringToFloat(trim(nthStr(a, 3)))) {
+    (Some(pos), Some(d), Some(depth)) => {
+      let shift = {identityFrame() | o: scale(depth, norm(d))}
+      Ok(hullIn(pos, hullPlus(base, hullIn(shift, base))))
+    },
+    _ => Err("IFCEXTRUDEDAREASOLID position, direction or depth")
+  }
+}
+
+-- The hull of one representation item; depth guards mapped-item cycles.
+pure func itemHull(f: P21File, tok: string, depth: int) -> Result[Hull, string] =
+  if depth > 8 then Err("IFCMAPPEDITEM nesting")
+  else match ent(f, tok) {
+    None => Err("item ${trim(tok)} not found"),
+    Some(e) => {
+      let a = p21Args(e)
+      if e.kind == "IFCEXTRUDEDAREASOLID" then extrusionHull(f, a)
+      else if e.kind == "IFCPOLYGONALFACESET" || e.kind == "IFCTRIANGULATEDFACESET" || e.kind == "IFCTRIANGULATEDIRREGULARNETWORK" then match ent(f, nthStr(a, 0)) {
+        Some(pl) => if pl.kind == "IFCCARTESIANPOINTLIST3D" then Ok(hullOf(coordList(pl))) else Err(pl.kind),
+        None => Err("${e.kind} #${show(e.id)} coordinates")
+      }
+      else if e.kind == "IFCMAPPEDITEM" then mappedHull(f, a, depth)
+      else if e.kind == "IFCSWEPTDISKSOLID" then sweptDiskHull(f, a)
+      else if e.kind == "IFCFACETEDBREP" || e.kind == "IFCFACETEDBREPWITHVOIDS" then shellsHull(f, [nthStr(a, 0)], e.kind)
+      else if e.kind == "IFCFACEBASEDSURFACEMODEL" || e.kind == "IFCSHELLBASEDSURFACEMODEL" then shellsHull(f, map(\r. "#${show(r)}", parseRefList(nthStr(a, 0))), e.kind)
+      else Err(e.kind)
+    }
+  }
+
+-- IfcSweptDiskSolid(Directrix, Radius, ...) along a polyline: at both ends
+-- of each segment, the disc of the radius square to the segment.
+pure func sweptDiskHull(f: P21File, a: [string]) -> Result[Hull, string] {
+  let path = curveHull(f, nthStr(a, 0))?
+  let r = numArg(a, 1)
+  let pts = arrayFromList(path.pts)
+  let n = listLength(path.pts)
+  let discs = flatMap(\i. {
+    let p = arrayGet(pts, i)
+    let q = arrayGet(pts, i + 1)
+    let ax = buildAxes(Some(sub(q, p)), None)
+    [{c: p, u: scale(r, ax.ax), v: scale(r, ax.ay)}, {c: q, u: scale(r, ax.ax), v: scale(r, ax.ay)}]
+  }, range(0, n - 1))
+  if n < 2 || listLength(path.discs) > 0 then Err("IFCSWEPTDISKSOLID directrix") else Ok({pts: [], discs: discs})
+}
+
+-- The vertices of face sets whose faces are IfcPolyLoops (ifc_frames).
+pure func shellsHull(f: P21File, shells: [string], kind: string) -> Result[Hull, string] =
+  match shellPoints(f, shells) {
+    Some(pts) => Ok(hullOf(pts)),
+    None => Err("${kind} faces")
+  }
+
+-- IfcMappedItem(MappingSource, MappingTarget): the mapped representation's
+-- items, placed by MappingOrigin and then MappingTarget.
+pure func mappedHull(f: P21File, a: [string], depth: int) -> Result[Hull, string] =
+  match (ent(f, nthStr(a, 0)), operatorFrame(f, nthStr(a, 1))) {
+    (Some(src), Some(target)) =>
+      if src.kind != "IFCREPRESENTATIONMAP" then Err(src.kind)
+      else {
+        let sa = p21Args(src)
+        match (axisPlacement(f, nthStr(sa, 0)), ent(f, nthStr(sa, 1))) {
+          (Some(origin), Some(rep)) => {
+            let h = itemsHull(f, parseRefList(nthStr(p21Args(rep), 3)), depth + 1)?
+            Ok(hullIn(compose(target, origin), h))
+          },
+          _ => Err("IFCREPRESENTATIONMAP #${show(src.id)}")
+        }
+      },
+    _ => Err("IFCMAPPEDITEM source or target")
+  }
+
+pure func itemsHull(f: P21File, ids: [int], depth: int) -> Result[Hull, string] =
+  foldl(\acc id. match acc {
+    Err(e) => Err(e),
+    Ok(h) => match itemHull(f, "#${show(id)}", depth) {
+      Ok(h2) => Ok(hullPlus(h, h2)),
+      Err(e) => Err(e)
+    }
+  }, Ok(noHull()), ids)
+
+-- =====================================================================
+-- Boxes
+-- =====================================================================
+
+pure func minF(a: float, b: float) -> float = if a < b then a else b
+
+pure func maxF(a: float, b: float) -> float = if a > b then a else b
+
+pure func boxPlus(a: Box, b: Box) -> Box =
+  {lo: vec(minF(a.lo.x, b.lo.x), minF(a.lo.y, b.lo.y), minF(a.lo.z, b.lo.z)),
+   hi: vec(maxF(a.hi.x, b.hi.x), maxF(a.hi.y, b.hi.y), maxF(a.hi.z, b.hi.z))}
+
+pure func pointBox(p: Vec3) -> Box = {lo: p, hi: p}
+
+-- An ellipse's box: centre +- the length of each axis's row.
+pure func discBox(d: Disc) -> Box {
+  let r = vec(sqrt(d.u.x * d.u.x + d.v.x * d.v.x), sqrt(d.u.y * d.u.y + d.v.y * d.v.y), sqrt(d.u.z * d.u.z + d.v.z * d.v.z))
+  {lo: sub(d.c, r), hi: add(d.c, r)}
+}
+
+-- Boxes of a list, joined; None for an empty list.
+export pure func boxUnion(bs: [Box]) -> Option[Box] =
+  foldl(\acc b. match acc { Some(a) => Some(boxPlus(a, b)), None => Some(b) }, None, bs)
+
+pure func hullBox(h: Hull) -> Option[Box] = boxUnion(map(pointBox, h.pts) ++ map(discBox, h.discs))
+
+-- The 'Body' representations of an IfcProductDefinitionShape: their item ids.
+pure func bodyItems(f: P21File, reprTok: string) -> Option[[int]] =
+  match ent(f, reprTok) {
+    None => None,
+    Some(pds) =>
+      if pds.kind != "IFCPRODUCTDEFINITIONSHAPE" then None
+      else {
+        let reps = filterMap(\r. mapLookup(f.byId, r), parseRefList(nthStr(p21Args(pds), 2)))
+        let body = filter(\r. r.kind == "IFCSHAPEREPRESENTATION" && decodeStepString(nthStr(p21Args(r), 1)) == "Body", reps)
+        Some(flatMap(\r. parseRefList(nthStr(p21Args(r), 3)), body))
+      }
+  }
+
+-- A product's body box in world coordinates, given its world frame.
+export pure func bodyBox(f: P21File, reprTok: string, world: Frame) -> BodyBox =
+  match bodyItems(f, reprTok) {
+    None => {box: None, items: 0, note: if trim(reprTok) == "$" then "" else "no shape"},
+    Some([]) => {box: None, items: 0, note: "no Body representation"},
+    Some(ids) => match itemsHull(f, ids, 0) {
+      Err(why) => {box: None, items: listLength(ids), note: "unsupported: ${why}"},
+      Ok(h) => {box: hullBox(hullIn(world, h)), items: listLength(ids), note: itemKinds(f, ids)}
+    }
+  }
+
+-- "IFCEXTRUDEDAREASOLID x2, IFCMAPPEDITEM" for the items used.
+pure func itemKinds(f: P21File, ids: [int]) -> string {
+  let kinds = map(\id. match mapLookup(f.byId, id) { Some(e) => e.kind, None => "?" }, ids)
+  let distinct = foldl(\acc k. if any(\x. x == k, acc) then acc else acc ++ [k], [], kinds)
+  joinWith(", ", map(\k. {
+    let n = listLength(filter(\x. x == k, kinds))
+    if n == 1 then k else "${k} x${show(n)}"
+  }, distinct))
+}
+
+pure func joinWith(sep: string, xs: [string]) -> string =
+  match xs {
+    [] => "",
+    x :: rest => foldl(\acc y. "${acc}${sep}${y}", x, rest)
+  }

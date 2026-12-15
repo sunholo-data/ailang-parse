@@ -1,0 +1,312 @@
+module docparse/services/step_p21
+
+-- ISO 10303-21 (STEP physical file) reading shared by the STEP/IFC parser
+-- (step_ifc_parser) and the IFC model (ifc_model): statements, arguments,
+-- strings, and an index of every entity instance.
+--
+-- Linear time. In this runtime a list grows by copying (`x :: xs` is O(n)),
+-- so nothing here accumulates a list one element per step: statements and
+-- arguments are cut with the native `split`, walked once with map /
+-- mapAccumL, and entities are indexed once with fromList. The character
+-- by character lexer only runs on the rare piece that needs it (a comment,
+-- a ';' or newline inside a string). Before this, a 26 MB IFC took 434 s and
+-- 2.8 GB; a 0.9 MB one 11 s, 7.4 s of it in per-character folds.
+--
+-- Entities keep their argument text unsplit (`raw`); a reader splits the
+-- arguments of the entities it looks at (p21Args).
+
+import std/string (length, substring, trim, split, join, find, contains, startsWith, endsWith, toUpper, replace, stringToInt, foldChars)
+import std/list (map, filter, filterMap, foldl, mapAccumL, enumerate, zip, range, reverse, sortBy, flatMap, length as listLength, nth)
+import std/array (fromList as arrayFromList, get as arrayGet, make as arrayMake, accumulate as arrayAccumulate, toList as arrayToList)
+import std/map (fromList as mapFromList, lookup as mapLookup, toList as mapToList)
+import std/option (Option, Some, None)
+
+-- One entity instance: `#id=KIND(raw)`.
+export type P21Ent = {id: int, kind: string, raw: string} deriving (Eq)
+
+-- What the HEADER section says.
+export type P21Header = {fileDesc: string, fileName: string, timestamp: string, author: string, org: string, app: string, schema: string}
+
+-- A whole file: header, entities in file order, the same by id, and how many
+-- of each kind (in order of first appearance).
+export type P21File = {header: P21Header, ents: [P21Ent], byId: Map[int, P21Ent], kinds: [(string, int)]}
+
+-- =====================================================================
+-- Strings and small argument helpers
+-- =====================================================================
+
+export pure func decodeStepString(raw: string) -> string
+  tests [
+    ("'Level 1'", "Level 1"),
+    ("'Owner''s Suite'", "Owner's Suite"),
+    ("'45\\X\\B0 bend \\X\\D8250'", "45° bend Ø250"),
+    ("$", "")
+  ]
+{
+  let t = trim(raw)
+  if t == "$" || t == "*" || length(t) == 0 then ""
+  else {
+    let inner = if length(t) >= 2 && startsWith(t, "'") && endsWith(t, "'") then substring(t, 1, length(t) - 1) else t
+    let unq = replace(inner, "''", "'")
+    let u1 = replace(unq, "\\X\\B0", "°")
+    let u2 = replace(u1, "\\X\\b0", "°")
+    let u3 = replace(u2, "\\X\\D8", "Ø")
+    let u4 = replace(u3, "\\X\\d8", "Ø")
+    let u5 = replace(u4, "\\X\\B1", "±")
+    let u6 = replace(u5, "\\X\\B2", "²")
+    let u7 = replace(u6, "\\X\\B3", "³")
+    replace(u7, "\\\\", "\\")
+  }
+}
+
+export pure func stripParens(s: string) -> string {
+  let t = trim(s)
+  if length(t) >= 2 && startsWith(t, "(") && endsWith(t, ")") then substring(t, 1, length(t) - 1) else t
+}
+
+export pure func nthStr(xs: [string], idx: int) -> string =
+  match nth(xs, idx) { Some(s) => s, None => "" }
+
+-- "#123" -> Some(123)
+export pure func parseRefId(tok: string) -> Option[int] {
+  let t = trim(tok)
+  if startsWith(t, "#") then stringToInt(substring(t, 1, length(t))) else None
+}
+
+-- "(#1, #2, #3)" -> [1, 2, 3]
+export pure func parseRefList(tok: string) -> [int] =
+  filterMap(parseRefId, p21SplitArgs(stripParens(tok)))
+
+-- How often `needle` occurs in `s`.
+pure func countOf(s: string, needle: string) -> int = listLength(split(s, needle)) - 1
+
+-- =====================================================================
+-- Arguments: top-level commas, respecting '...' and (...)
+-- =====================================================================
+
+type ArgSt = {inStr: bool, depth: int}
+
+pure func argChar(st: ArgSt, c: string) -> ArgSt =
+  if st.inStr then (if c == "'" then {st | inStr: false} else st)
+  else if c == "'" then {st | inStr: true}
+  else if c == "(" then {st | depth: st.depth + 1}
+  else if c == ")" then {st | depth: if st.depth > 0 then st.depth - 1 else 0}
+  else st
+
+pure func nonNeg(n: int) -> int = if n < 0 then 0 else n
+
+-- The string/paren state after one comma-free piece. Only a piece with both
+-- a quote and a parenthesis is walked character by character.
+pure func argPiece(st: ArgSt, p: string) -> ArgSt {
+  let hasQ = contains(p, "'")
+  let hasP = contains(p, "(") || contains(p, ")")
+  if not hasQ && not hasP then st
+  else if not hasP then (if countOf(p, "'") % 2 == 1 then {st | inStr: not st.inStr} else st)
+  else if not hasQ then (if st.inStr then st else {st | depth: nonNeg(st.depth + countOf(p, "(") - countOf(p, ")"))})
+  else foldChars(argChar, st, p)
+}
+
+-- The pieces from..to (inclusive) of `arr`, joined back with commas.
+pure func joinPieces(arr: Array[string], from: int, to: int) -> string =
+  trim(join(",", map(\i. arrayGet(arr, i), range(from, to + 1))))
+
+-- Top-level comma-separated arguments: `'a,b'` and `(x,y)` stay whole, each
+-- argument trimmed.
+export pure func p21SplitArgs(argStr: string) -> [string]
+  tests [
+    ("#1,$,'a,b',(#2,#3),.T.", ["#1", "$", "'a,b'", "(#2,#3)", ".T."]),
+    ("'it''s (x', 3", ["'it''s (x'", "3"]),
+    ("IFCLABEL('a,(b'),(1.,2.),'c)'", ["IFCLABEL('a,(b')", "(1.,2.)", "'c)'"]),
+    ("((1.,2.),(3.,4.)), 5", ["((1.,2.),(3.,4.))", "5"]),
+    ("'a,(,b',c", ["'a,(,b'", "c"]),
+    (" a , b ", ["a", "b"]),
+    ("", [])
+  ]
+{
+  let t = trim(argStr)
+  if length(t) == 0 then []
+  else if not contains(t, "'") && not contains(t, "(") then map(trim, split(t, ","))
+  else {
+    let pieces = split(t, ",")
+    let n = listLength(pieces)
+    let (flags, _) = mapAccumL(\st p. {
+      let st2 = argPiece(st, p)
+      (st2.depth == 0 && not st2.inStr, st2)
+    }, {inStr: false, depth: 0}, pieces)
+    let ends = filterMap(\q. { let (i, f) = q; if f || i == n - 1 then Some(i) else None }, enumerate(flags))
+    let starts = 0 :: map(\e. e + 1, ends)
+    let arr = arrayFromList(pieces)
+    map(\q. { let (s, e) = q; joinPieces(arr, s, e) }, zip(starts, ends))
+  }
+}
+
+-- The arguments of an entity.
+export pure func p21Args(e: P21Ent) -> [string] = p21SplitArgs(e.raw)
+
+-- =====================================================================
+-- Statements: `;`-terminated, ignoring /* comments */ outside strings
+-- =====================================================================
+
+type LexSt = {inStr: bool, commentDepth: int, prev: string, buf: [string], stmts: [string]}
+
+pure func stepLexChar(st: LexSt, c: string) -> LexSt =
+  if st.commentDepth > 0 then
+    if st.prev == "*" && c == "/" then { st | commentDepth: st.commentDepth - 1, prev: "" }
+    else if st.prev == "/" && c == "*" then { st | commentDepth: st.commentDepth + 1, prev: "" }
+    else { st | prev: c }
+  else if st.inStr then
+    if c == "'" then { st | inStr: false, prev: c, buf: c :: st.buf }
+    else { st | prev: c, buf: c :: st.buf }
+  else if st.prev == "/" && c == "*" then {
+    let buf2 = match st.buf { _ :: r => r, [] => [] }
+    { st | commentDepth: 1, prev: "", buf: buf2 }
+  }
+  else if c == "'" then { st | inStr: true, prev: c, buf: c :: st.buf }
+  else if c == ";" then {
+    let s = trim(join("", reverse(st.buf)))
+    let nextStmts = if length(s) > 0 then s :: st.stmts else st.stmts
+    { st | prev: "", buf: [], stmts: nextStmts }
+  }
+  else if c == "\r" || c == "\n" then { st | prev: " ", buf: " " :: st.buf }
+  else { st | prev: c, buf: c :: st.buf }
+
+pure func lexClean(st: LexSt) -> bool = not st.inStr && st.commentDepth == 0 && st.buf == []
+
+pure func spaced(s: string) -> string = replace(replace(s, "\r", " "), "\n", " ")
+
+-- One piece between two ';' (or after the last). A clean piece with no
+-- comment, and either no quote or balanced quotes and no line break, is the
+-- statement itself; anything else goes through the character lexer, with
+-- its ';' put back.
+pure func lexPiece(st: LexSt, piece: string, last: bool) -> ([string], LexSt) {
+  let t = trim(piece)
+  let fast = lexClean(st) && not contains(piece, "/*")
+    && (not contains(t, "'") || (countOf(t, "'") % 2 == 0 && not contains(t, "\n") && not contains(t, "\r")))
+  if fast then (if last || length(t) == 0 then ([], st) else ([trim(spaced(t))], st))
+  else {
+    let fin = foldChars(stepLexChar, {st | stmts: []}, if last then piece else "${piece};")
+    (reverse(fin.stmts), {fin | stmts: []})
+  }
+}
+
+export pure func p21Statements(content: string) -> [string]
+  tests [
+    ("A;B(1);", ["A", "B(1)"]),
+    ("#1=X('a;b');\n#2=Y(/* c; */1);", ["#1=X('a;b')", "#2=Y(1)"]),
+    ("/* head */ A ;\n#3=Z('x\ny');tail", ["A", "#3=Z('x\ny')"]),
+    ("#1=X('it''s');#2=W(\n 1,\n 2);", ["#1=X('it''s')", "#2=W(  1,  2)"])
+  ]
+{
+  let pieces = split(content, ";")
+  let n = listLength(pieces)
+  let init = {inStr: false, commentDepth: 0, prev: "", buf: [], stmts: []}
+  let (chunks, _) = mapAccumL(\st q. { let (i, p) = q; lexPiece(st, p, i == n - 1) }, init, enumerate(pieces))
+  flatMap(\c. c, chunks)
+}
+
+-- =====================================================================
+-- Header and data statements
+-- =====================================================================
+
+pure func joinNonEmpty(raw: [string]) -> string =
+  join(", ", filter(\s. length(s) > 0, map(decodeStepString, raw)))
+
+-- FILE_NAME(name, time_stamp, (authors), (organizations), preprocessor, originating_system, ...)
+pure func applyFileName(h: P21Header, args: [string]) -> P21Header {
+  let app = decodeStepString(nthStr(args, 5))
+  {h | fileName: decodeStepString(nthStr(args, 0)),
+       timestamp: decodeStepString(nthStr(args, 1)),
+       author: joinNonEmpty(p21SplitArgs(stripParens(nthStr(args, 2)))),
+       org: joinNonEmpty(p21SplitArgs(stripParens(nthStr(args, 3)))),
+       app: if length(app) > 0 then app else decodeStepString(nthStr(args, 4))}
+}
+
+pure func headerStmt(h: P21Header, stmt: string) -> P21Header {
+  let lp = find(stmt, "(")
+  if lp <= 0 || not endsWith(stmt, ")") then h
+  else {
+    let head = toUpper(trim(substring(stmt, 0, lp)))
+    let args = p21SplitArgs(substring(stmt, lp + 1, length(stmt) - 1))
+    if head == "FILE_DESCRIPTION" then {h | fileDesc: join("; ", map(decodeStepString, p21SplitArgs(stripParens(nthStr(args, 0)))))}
+    else if head == "FILE_NAME" then applyFileName(h, args)
+    else if head == "FILE_SCHEMA" then {h | schema: decodeStepString(nthStr(p21SplitArgs(stripParens(nthStr(args, 0))), 0))}
+    else h
+  }
+}
+
+-- "#12 = IFCWALL(...)" -> the entity; None for anything else (including
+-- complex instances "#12=(A(...)B(...))").
+export pure func p21Entity(stmt: string) -> Option[P21Ent]
+  tests [
+    ("#12= IfcWall('g',$)", Some({id: 12, kind: "IFCWALL", raw: "'g',$"})),
+    ("#3=(A()B())", None),
+    ("FILE_NAME('x')", None)
+  ]
+{
+  let eq = find(stmt, "=")
+  if not startsWith(stmt, "#") || eq <= 1 then None
+  else match stringToInt(trim(substring(stmt, 1, eq))) {
+    None => None,
+    Some(id) => {
+      let rhs = trim(substring(stmt, eq + 1, length(stmt)))
+      let lp = find(rhs, "(")
+      if lp <= 0 || not endsWith(rhs, ")") then None
+      else Some({id: id, kind: toUpper(trim(substring(rhs, 0, lp))), raw: substring(rhs, lp + 1, length(rhs) - 1)})
+    }
+  }
+}
+
+-- Each statement tagged 0 (header), 1 (data) or 2 (a section marker).
+pure func sectionTags(stmts: [string]) -> [(int, string)] {
+  let (tagged, _) = mapAccumL(\inData s. {
+    let up = toUpper(trim(s))
+    if up == "DATA" then ((2, s), true)
+    else if up == "ENDSEC" then ((2, s), false)
+    else if inData then ((1, s), inData)
+    else ((0, s), inData)
+  }, false, stmts)
+  tagged
+}
+
+pure func emptyHeader() -> P21Header =
+  {fileDesc: "", fileName: "", timestamp: "", author: "", org: "", app: "", schema: ""}
+
+-- Entity kinds with their counts, in order of first appearance.
+pure func kindCounts(ents: [P21Ent]) -> [(string, int)] {
+  let kinds = map(\e. e.kind, ents)
+  -- fromList keeps the last value for a key: reversed, that is the first index.
+  let first = mapToList(mapFromList(reverse(map(\q. { let (i, k) = q; (k, i) }, enumerate(kinds)))))
+  let ordered = map(\q. { let (k, _) = q; k }, sortBy(\a b. { let (_, i) = a; let (_, j) = b; i - j }, first))
+  let idOf = mapFromList(zip(ordered, range(0, listLength(ordered))))
+  let writes = map(\k. (match mapLookup(idOf, k) { Some(i) => i, None => 0 }, 1), kinds)
+  let counts = arrayToList(arrayAccumulate(arrayMake(listLength(ordered), 0), writes, \a b. a + b))
+  zip(ordered, counts)
+}
+
+-- Read a whole file. Header statements fill P21Header; data statements
+-- become entities.
+export pure func p21Read(content: string) -> P21File {
+  let tagged = sectionTags(p21Statements(content))
+  let headerStmts = filterMap(\q. { let (t, s) = q; if t == 0 then Some(s) else None }, tagged)
+  let ents = filterMap(\q. { let (t, s) = q; if t == 1 then p21Entity(s) else None }, tagged)
+  let h = foldlHeader(headerStmts)
+  {header: h, ents: ents, byId: mapFromList(map(\e. (e.id, e), ents)), kinds: kindCounts(ents)}
+}
+
+pure func foldlHeader(stmts: [string]) -> P21Header = foldl(headerStmt, emptyHeader(), stmts)
+
+-- The entity a "#n" argument refers to.
+export pure func p21Ref(f: P21File, tok: string) -> Option[P21Ent] =
+  match parseRefId(tok) {
+    Some(id) => mapLookup(f.byId, id),
+    None => None
+  }
+
+pure func testP21Read() -> [string]
+  tests [((), ["IFC4", "a.ifc", "3", "IFCWALL:2", "IFCSLAB:1", "'a;b',$"])]
+{
+  let f = p21Read("ISO-10303-21;\nHEADER;\nFILE_NAME('a.ifc','t',(''),(''),'p','app','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCWALL('a;b',$);\n#2=IFCSLAB('x',$);\n#3=IFCWALL('y',$);\nENDSEC;\n#4=IFCWALL('outside DATA',$);\nEND-ISO-10303-21;\n")
+  [f.header.schema, f.header.fileName, show(listLength(f.ents))]
+    ++ map(\q. { let (k, n) = q; "${k}:${show(n)}" }, f.kinds)
+    ++ [match mapLookup(f.byId, 1) { Some(e) => e.raw, None => "?" }]
+}
