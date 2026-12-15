@@ -1,7 +1,11 @@
 module docparse/services/dxf_writer
 
 -- DXF writer: a `docparse-cad/v1` JSON spec in, an AutoCAD R2000 (AC1015)
--- ASCII drawing out. Deterministic and {FS} only, like every generator.
+-- ASCII drawing out, in the code page its header declares ($DWGCODEPAGE
+-- ANSI_1252): characters of Windows-1252 (°, ±, Ø, ², é, €, ...) are written
+-- as their single bytes, which ezdxf and AutoCAD read back as those
+-- characters; anything else as \U+XXXX. Deterministic and {FS} only, like
+-- every generator.
 --
 --   docparse plan.cad.json --convert plan.dxf
 --
@@ -48,7 +52,8 @@ import std/json (Json, decode, get, keys, asArray, asNumber, asString, asBool, a
 import std/math (round, floatToInt, absFloat)
 import std/option (Option, Some, None)
 import std/result (Result, Ok, Err, mapResult)
-import std/fs (writeFile, readFile, removeFile)
+import std/fs (writeFileBytes, readFile, readFileRaw, removeFile)
+import std/bytes (fromString, fromInts, concatList, toBase64, toInts, length as bytesLength)
 import std/map as M
 import docparse/services/dxf_parser (parseDxf, insunitsName, acadVerName)
 import docparse/types/document (Block, TableBlock, SectionBlock, TableCell)
@@ -137,20 +142,63 @@ export pure func dxfHexValue(s: string) -> int
   else foldl(\acc c. if acc < 0 || hexDigit(c) < 0 then 0 - 1 else acc * 16 + hexDigit(c), 0, chars(s))
 }
 
+-- Unicode code points of the Windows-1252 bytes 0x80-0x9F (0xA0-0xFF are
+-- U+00A0-U+00FF; 0x81, 0x8D, 0x8F, 0x90 and 0x9D are unassigned).
+pure func cp1252High() -> [(int, int)] = [
+  (8364, 128), (8218, 130), (402, 131), (8222, 132), (8230, 133), (8224, 134), (8225, 135),
+  (710, 136), (8240, 137), (352, 138), (8249, 139), (338, 140), (381, 142), (8216, 145),
+  (8217, 146), (8220, 147), (8221, 148), (8226, 149), (8211, 150), (8212, 151), (732, 152),
+  (8482, 153), (353, 154), (8250, 155), (339, 156), (382, 158), (376, 159)
+]
+
+-- The Windows-1252 byte for a code point; -1 when it has none.
+export pure func cp1252Byte(n: int) -> int
+  tests [(65, 65), (160, 160), (176, 176), (177, 177), (216, 216), (178, 178), (233, 233), (8364, 128),
+         (8212, 151), (128, -1), (159, -1), (8709, -1), (256, -1)]
+{
+  if n < 128 || (n >= 160 && n <= 255) then n
+  else match find(\p. { let (u, _) = p; u == n }, cp1252High()) {
+    Some((_, b)) => b,
+    None => 0 - 1
+  }
+}
+
+-- A character as written: ASCII and the rest of Windows-1252 as themselves
+-- (the file is written in $DWGCODEPAGE ANSI_1252, see cp1252Bytes), anything
+-- else as \U+XXXX.
 pure func dxfEncodeChar(c: string) -> string {
   let n = charCode(c)
-  if n < 128 then c else "\\U+${padLeft(dxfHex(n), 4, "0")}"
+  if cp1252Byte(n) >= 0 then c else "\\U+${padLeft(dxfHex(n), 4, "0")}"
+}
+
+-- The file's bytes: the rendered text in Windows-1252, the code page the
+-- header declares. Every character of a rendered file has a byte (dxfText
+-- escapes the others), so nothing is lost; ASCII lines go through as is.
+export pure func cp1252Bytes(content: string) -> bytes {
+  let utf8 = fromString(content)
+  if bytesLength(utf8) == length(content) then utf8
+  else {
+    let lines = split(content, "\n")
+    let n = listLength(lines)
+    concatList(map(\q. {
+      let (i, line) = q
+      let text = if i < n - 1 then "${line}\n" else line
+      if bytesLength(fromString(text)) == length(text) then fromString(text)
+      else fromInts(map(\c. cp1252Byte(charCode(c)), chars(text)))
+    }, enumerate(lines)))
+  }
 }
 
 -- A caret is DXF caret notation's escape ("^J" is a control character), so a
 -- literal one is written "^ ".
 pure func dxfTextUnit(c: string) -> string = if c == "^" then "^ " else dxfEncodeChar(c)
 
--- Text for a TEXT value: ASCII as is (a caret as "^ "), anything else as
--- \U+XXXX (R2000 is a code-page format; the escape is what AutoCAD and ezdxf
--- write and read).
+-- Text for a TEXT value: Windows-1252 characters as themselves (a caret as
+-- "^ "), anything else as \U+XXXX (R2000 is a code-page format; the escape
+-- is what AutoCAD and ezdxf write and read).
 export pure func dxfText(s: string) -> string
-  tests [("ZONE 1", "ZONE 1"), ("caf\u{e9}", "caf\\U+00E9"), ("\u{2205}100", "\\U+2205100"), ("A^B", "A^ B")]
+  tests [("ZONE 1", "ZONE 1"), ("caf\u{e9}", "caf\u{e9}"), ("85\u{b0}F \u{b1}2 \u{d8}50 m\u{b2}", "85\u{b0}F \u{b1}2 \u{d8}50 m\u{b2}"),
+         ("\u{20ac}5", "\u{20ac}5"), ("\u{2205}100", "\\U+2205100"), ("\u{3a9}", "\\U+03A9"), ("A^B", "A^ B")]
 {
   join("", map(dxfTextUnit, chars(s)))
 }
@@ -168,7 +216,7 @@ export pure func mtextUnits(s: string) -> [string]
   tests [
     ("TWO\nLINES", ["T", "W", "O", "\\P", "L", "I", "N", "E", "S"]),
     ("a\\b{c}^", ["a", "\\\\", "b", "\\{", "c", "\\}", "^ "]),
-    ("\u{b0}", ["\\U+00B0"])
+    ("\u{b0}\u{2205}", ["\u{b0}", "\\U+2205"])
   ]
 {
   map(mtextUnit, chars(s))
@@ -317,7 +365,8 @@ export pure func cadLayerNameError(name: string) -> string
 }
 
 -- Text content: one line (TEXT has no line breaks), no control characters,
--- Basic Multilingual Plane only (\U+XXXX has four hex digits).
+-- Basic Multilingual Plane only (characters outside Windows-1252 are written
+-- as \U+XXXX, which has four hex digits).
 export pure func cadTextError(s: string) -> string
   tests [("ZONE 1", ""), ("", "must not be empty"), ("A\nB", "must be one line without control characters"),
          ("caf\u{e9}", ""), ("\u{1F600}", "characters beyond U+FFFF cannot be written to R2000 DXF")]
@@ -995,6 +1044,16 @@ pure func testMTextReadsBack() -> bool
   }
 }
 
+-- Windows-1252 bytes: one byte per character, € at 0x80, newlines where the
+-- text has them and nowhere else; an ASCII file is its UTF-8 bytes.
+pure func testCp1252Bytes() -> bool
+  tests [((), true)]
+{
+  toInts(cp1252Bytes("A\u{b0}\u{b1}\u{d8}\u{b2}\u{e9}\u{20ac}\nB\n")) == [65, 176, 177, 216, 178, 233, 128, 10, 66, 10]
+    && toInts(cp1252Bytes("x\u{e9}\nlast\u{e9}")) == [120, 233, 10, 108, 97, 115, 116, 233]
+    && toInts(cp1252Bytes("ASCII\nONLY\n")) == toInts(fromString("ASCII\nONLY\n"))
+}
+
 -- A read-back that sees a different file refuses it.
 pure func testReadBackCatchesDifferences() -> bool
   tests [((), true)]
@@ -1024,14 +1083,28 @@ pure func testReadBackCatchesDifferences() -> bool
 export func isCadSpecFile(path: string) -> bool ! {FS} =
   startsWith(cadSpecFormat(readFile(path)), "docparse-cad/")
 
+-- The file on disk is exactly the Windows-1252 encoding of `content`, the
+-- rendered text the parser then reads.
+func sameBytesOnDisk(path: string, content: string) -> Result[(), string] ! {FS} =
+  match readFileRaw(path) {
+    Err(e) => Err("cannot read the file back: ${e}"),
+    Ok(b) => if toBase64(b) == toBase64(cp1252Bytes(content)) then Ok(())
+      else Err("the bytes on disk are not the Windows-1252 encoding of the rendered drawing")
+  }
+
 -- Validate the spec, write the DXF, read it back. A refused spec writes
 -- nothing; a file that does not read back as the spec is removed.
 export func writeDxfFromSpec(specPath: string, outPath: string) -> Result[string, string] ! {FS} =
   match parseCadSpec(readFile(specPath)) {
     Err(e) => Err(e),
     Ok(spec) => {
-      writeFile(outPath, renderDxf(spec));
-      match dxfReadBack(spec, readFile(outPath)) {
+      let content = renderDxf(spec);
+      writeFileBytes(outPath, cp1252Bytes(content));
+      let check = match sameBytesOnDisk(outPath, content) {
+        Err(e) => Err(e),
+        Ok(_) => dxfReadBack(spec, content)
+      };
+      match check {
         Err(d) => {
           removeFile(outPath);
           Err("read-back of ${outPath} differs from the spec: ${d}")

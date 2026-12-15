@@ -8,7 +8,7 @@ import std/option (Some, None, isSome)
 import std/bytes (fromBase64)
 import std/result (Result, Ok, Err)
 import docparse/types/document (Block, TextBlock, TableCell, SectionBlock, ParsedDocument, ExtractionResult, DocMetadata, emptyMetadata, simpleCell, mergedCell, spanCell, cellText, countBlocks, filterHeadings, filterTables, filterImages, filterSections)
-import docparse/services/orchestrator (parseDocument, ParseOptions, ParseOutcome)
+import docparse/services/orchestrator (parseDocument, ParseOptions, ParseOutcome, readDxfText)
 import docparse/services/blocks_loader (loadBlocksDocument, isBlocksDocument)
 import docparse/services/format_router (detectFormat, getExtension, officeType, strategyDescription, needsAI, resolveFormat)
 import docparse/services/docx_parser (parseDocx, parseDocxMetadata, parseDocxImages, parseDocxHeaders, parseDocxFooters, parseDocxFootnotes, parseDocxEndnotes, parseDocxComments, parseDocxWithComments)
@@ -425,7 +425,8 @@ func mainWithDxfEntities(r: Result[ParseOutcome, AIError], filepath: string, opt
     Ok(outcome) =>
       if opts.dxfEntities && outcome.document.format == "dxf" then {
         let doc = outcome.document;
-        let doc2 = { doc | blocks: concat(doc.blocks, dxfEntityBlocks(readFile(filepath))) };
+        let (content, _) = readDxfText(filepath);
+        let doc2 = { doc | blocks: concat(doc.blocks, dxfEntityBlocks(content)) };
         Ok({ outcome | document: doc2 })
       } else r,
     Err(e) => Err(e)

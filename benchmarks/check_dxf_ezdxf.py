@@ -11,7 +11,10 @@ For each pair it requires:
     then the spec's layers, in order; ezdxf's layer table has the same names
     and colours ("Defpoints" is ignored: ezdxf adds it on load when absent);
   - model space holds the spec's entities in order: same type, layer, points,
-    closed flag, text, height, width and radius (coordinates to 1e-6). TEXT
+    closed flag, text, height, width and radius (coordinates to 1e-6). The
+    stored TEXT/MTEXT value (ezdxf decodes the file as $DWGCODEPAGE
+    ANSI_1252) holds every Windows-1252 character as itself, so °, ±, Ø, ²
+    and é read back exactly; only other characters are \U+XXXX. TEXT
     is compared after ezdxf's own decoding (decode_dxf_unicode, caret_decode);
     MTEXT by its plain text (ezdxf's plain_text after decode_dxf_unicode:
     \P line breaks, \\ \{ \} escapes) and, separately, every group 1/3
@@ -61,6 +64,25 @@ def file_key(e):
     return t
 
 
+def encode_char(c):
+    """How the writer stores one character: itself when Windows-1252 has it
+    (the file is written in $DWGCODEPAGE ANSI_1252), else \\U+XXXX."""
+    try:
+        c.encode("cp1252")
+        return c
+    except UnicodeEncodeError:
+        return "\\U+%04X" % ord(c)
+
+
+def raw_text(t):
+    return "".join("^ " if c == "^" else encode_char(c) for c in t)
+
+
+def raw_mtext(t):
+    esc = {"\n": "\\P", "\\": "\\\\", "{": "\\{", "}": "\\}", "^": "^ "}
+    return "".join(esc.get(c) or encode_char(c) for c in t)
+
+
 def compare_entity(i, s, e):
     """First difference between spec entity s and DXF entity e, or None."""
     where = f"entities[{i}]"
@@ -84,6 +106,10 @@ def compare_entity(i, s, e):
         # R2000 strings carry characters outside the code page as \U+XXXX;
         # ezdxf leaves the escape in dxf.text (it writes the same escape) and
         # decodes it on request. A literal caret is written "^ ".
+        # Characters Windows-1252 has must come back as themselves, not as
+        # escapes ezdxf would have to decode.
+        if e.dxf.text != raw_text(s["text"]):
+            return f"{where}: stored text {e.dxf.text!r}, want {raw_text(s['text'])!r}"
         text = caret_decode(decode_dxf_unicode(e.dxf.text))
         if text != s["text"]:
             return f"{where}: text {s['text']!r} != {text!r}"
@@ -92,6 +118,8 @@ def compare_entity(i, s, e):
         if not (close(e.dxf.insert.x, s["at"][0]) and close(e.dxf.insert.y, s["at"][1])):
             return f"{where}: at {s['at']} != {e.dxf.insert}"
     elif t == "mtext":
+        if e.text != raw_mtext(s["text"]):
+            return f"{where}: stored mtext {e.text[:60]!r}, want {raw_mtext(s['text'])[:60]!r}"
         copy = e.copy()
         copy.text = decode_dxf_unicode(e.text)
         text = copy.plain_text(split=False)
