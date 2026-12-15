@@ -12,11 +12,12 @@ module docparse/services/dxf_writer
 -- The spec (design_docs/planned/v0_71_0/v0_71_0_dxf_ifc_writers.md, D1):
 --
 --   {"format": "docparse-cad/v1", "units": "ft",
---    "layers": [{"name": "ZONES", "color": 3}],
+--    "layers": [{"name": "ZONES", "color": 3}, {"name": "GRID", "linetype": "CENTER"}],
 --    "entities": [
 --      {"type": "lwpolyline", "layer": "ZONES", "points": [[0,0],[40,0],[40,25]], "closed": true},
 --      {"type": "line", "layer": "ZONES", "start": [0,0], "end": [0,120]},
 --      {"type": "text", "layer": "ZONES", "at": [5,5], "height": 1.0, "text": "ZONE 1"},
+--      {"type": "text", "layer": "GRID", "at": [0,60], "height": 1.0, "rotation": 90, "text": "GRID A"},
 --      {"type": "mtext", "layer": "ZONES", "at": [5,2], "height": 0.5, "width": 20,
 --       "text": "NOTES:\n1. ZONE 1 IS 40 x 25."},
 --      {"type": "circle", "layer": "ZONES", "center": [0,0], "radius": 1.5}]}
@@ -28,6 +29,13 @@ module docparse/services/dxf_writer
 -- wrapping width; without it the text does not wrap. In TEXT and MTEXT a
 -- %% sequence is passed through as the DXF control code it is ("%%c" shows
 -- as Ø in CAD).
+--
+-- A layer's `linetype` is CONTINUOUS (the default), DASHED or CENTER, any
+-- case; DASHED and CENTER get LTYPE records with the acad.lin patterns
+-- (DASHED 0.5 dash / 0.25 gap, CENTER 1.25 / 0.25 / 0.25 / 0.25, in drawing
+-- units, scaled by $LTSCALE in CAD), written only when a layer uses them.
+-- A TEXT `rotation` is in degrees counter-clockwise, -360 to 360 (default
+-- 0, which writes no group 50).
 --
 -- Refuse rather than repair: every problem is an error naming its spec path
 -- (`entities[3].radius: ...`), and nothing is written. Unknown keys are refused
@@ -46,8 +54,8 @@ module docparse/services/dxf_writer
 -- type, polylines split open/closed). Any difference fails the conversion and
 -- the file is removed.
 
-import std/string (length, join, chars, charCode, padLeft, toUpper, trim, substring, endsWith, startsWith, split, stringToInt)
-import std/list (groupBy, map, flatMap, mapAccumL, enumerate, foldl, filter, any, find, nth, reverse, length as listLength)
+import std/string (length, join, chars, charCode, padLeft, toUpper, trim, substring, endsWith, startsWith, split, stringToInt, replace)
+import std/list (groupBy, map, flatMap, mapAccumL, enumerate, foldl, filter, any, find, nth, reverse, take, drop, dropWhile, length as listLength)
 import std/json (Json, decode, get, keys, asArray, asNumber, asString, asBool, asObject, getString, JInt)
 import std/math (round, floatToInt, absFloat)
 import std/option (Option, Some, None)
@@ -64,11 +72,11 @@ import docparse/types/document (Block, TableBlock, SectionBlock, TableCell)
 
 export type CadPt = {x: float, y: float}
 
-export type CadLayer = {name: string, color: int}
+export type CadLayer = {name: string, color: int, linetype: string}
 
 export type CadEntity = CadLine({layer: string, start: CadPt, end: CadPt})
                       | CadPoly({layer: string, points: [CadPt], closed: bool})
-                      | CadText({layer: string, at: CadPt, height: float, text: string})
+                      | CadText({layer: string, at: CadPt, height: float, rotation: float, text: string})
                       | CadMText({layer: string, at: CadPt, height: float, width: float, text: string})
                       | CadCircle({layer: string, center: CadPt, radius: float})
 
@@ -256,17 +264,19 @@ export type DxfPlan = {
 }
 
 -- Every handle the file uses, from one counter starting at 1. ltypeR, layerR
--- and ent are the first of a run (3 linetypes, nLayers layers, nEntities
--- entities); seed ($HANDSEED) is the first handle never used.
-export pure func dxfPlan(nLayers: int, nEntities: int) -> DxfPlan
-  requires { nLayers >= 1, nLayers <= 1000000, nEntities >= 0, nEntities <= 1000000000 }
-  ensures { result.seed == 25 + nLayers + nEntities, result.layerR == 8, result.ent == 23 + nLayers,
+-- and ent are the first of a run (3 + nExtra linetypes, nLayers layers,
+-- nEntities entities); seed ($HANDSEED) is the first handle never used.
+-- nExtra counts the DASHED and CENTER records a drawing needs (0-2).
+export pure func dxfPlan(nLayers: int, nExtra: int, nEntities: int) -> DxfPlan
+  requires { nLayers >= 1, nLayers <= 1000000, nExtra >= 0, nExtra <= 2, nEntities >= 0, nEntities <= 1000000000 }
+  ensures { result.seed == 25 + nExtra + nLayers + nEntities, result.layerT == result.ltypeR + 3 + nExtra,
+            result.layerR == 8 + nExtra, result.ent == 23 + nExtra + nLayers,
             result.styleT == result.layerR + nLayers, result.root == result.ent + nEntities, result.group < result.seed }
 {
-  let k = 8 + nLayers
+  let k = 8 + nExtra + nLayers
   let e = k + 15 + nEntities
   {
-    vportT: 1, vportR: 2, ltypeT: 3, ltypeR: 4, layerT: 7, layerR: 8,
+    vportT: 1, vportR: 2, ltypeT: 3, ltypeR: 4, layerT: 7 + nExtra, layerR: 8 + nExtra,
     styleT: k, styleR: k + 1, viewT: k + 2, ucsT: k + 3, appidT: k + 4, appidR: k + 5,
     dimT: k + 6, dimR: k + 7, brT: k + 8, msR: k + 9, psR: k + 10,
     msBlk: k + 11, msEnd: k + 12, psBlk: k + 13, psEnd: k + 14,
@@ -394,8 +404,15 @@ pure func parseLayer(p: (int, Json)) -> Result[CadLayer, string] {
   let (i, j) = p
   let path = "layers[${show(i)}]"
   let _o = needObject(j, path)?
-  let _k = checkKeys(j, ["name", "color"], path)?
+  let _k = checkKeys(j, ["name", "color", "linetype"], path)?
   let name = needString(j, "name", path)?
+  let lt = match get(j, "linetype") {
+    None => "CONTINUOUS",
+    Some(v) => match asString(v) {
+      Some(t) => toUpper(t),
+      None => "?"
+    }
+  }
   let nameErr = cadLayerNameError(name)
   let color = match get(j, "color") {
     None => Ok(7),
@@ -403,8 +420,10 @@ pure func parseLayer(p: (int, Json)) -> Result[CadLayer, string] {
     Some(_) => Err("${path}.color: must be an integer 1-255")
   }
   if length(nameErr) > 0 then Err("${path}.name: ${nameErr}")
+  else if not any(\a. a == lt, ["CONTINUOUS", "DASHED", "CENTER"]) then
+    Err("${path}.linetype: must be CONTINUOUS, DASHED or CENTER")
   else match color {
-    Ok(c) => Ok({name: name, color: c}),
+    Ok(c) => Ok({name: name, color: c, linetype: lt}),
     Err(e) => Err(e)
   }
 }
@@ -475,14 +494,19 @@ pure func parseLine(j: Json, layer: string, path: string) -> Result[CadEntity, s
 }
 
 pure func parseText(j: Json, layer: string, path: string) -> Result[CadEntity, string] {
-  let _k = checkKeys(j, ["type", "layer", "at", "height", "text"], path)?
+  let _k = checkKeys(j, ["type", "layer", "at", "height", "rotation", "text"], path)?
   let at = needPoint(j, "at", path)?
   let h = needNumber(j, "height", path)?
+  let rot = match get(j, "rotation") {
+    None => Ok(0.0),
+    Some(_) => needNumber(j, "rotation", path)
+  }?
   let t = needString(j, "text", path)?
   let tErr = cadTextError(t)
   if h <= 0.0 then Err("${path}.height: must be > 0 (got ${dxfNum(h)})")
+  else if rot < 0.0 - 360.0 || rot > 360.0 then Err("${path}.rotation: must be degrees from -360 to 360 (got ${dxfNum(rot)})")
   else if length(tErr) > 0 then Err("${path}.text: ${tErr}")
-  else Ok(CadText({layer: layer, at: at, height: h, text: t}))
+  else Ok(CadText({layer: layer, at: at, height: h, rotation: rot, text: t}))
 }
 
 pure func parseMText(j: Json, layer: string, path: string) -> Result[CadEntity, string] {
@@ -557,7 +581,7 @@ export pure func parseCadSpec(text: string) -> Result[CadSpec, string] {
       None => {
         let names = map(\l. l.name, layers)
         let entities = mapResult(\p. parseEntity(p, names), enumerate(rawEntities))?
-        let withZero = if any(\n. n == "0", names) then layers else {name: "0", color: 7} :: layers
+        let withZero = if any(\n. n == "0", names) then layers else {name: "0", color: 7, linetype: "CONTINUOUS"} :: layers
         Ok({units: units, insunits: code, layers: withZero, entities: entities})
       }
     }
@@ -592,6 +616,13 @@ export pure func cadSpecError(text: string) -> string
     ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\"}],\"entities\":[{\"type\":\"mtext\",\"layer\":\"A\",\"at\":[0,0],\"height\":1,\"width\":-2,\"text\":\"X\"}]}", "entities[0].width: must be > 0 (got -2.0); leave it out for text that does not wrap"),
     ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\"}],\"entities\":[{\"type\":\"mtext\",\"layer\":\"A\",\"at\":[0,0],\"height\":1,\"text\":\"\"}]}", "entities[0].text: must not be empty"),
     ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\"}],\"entities\":[{\"type\":\"mtext\",\"layer\":\"A\",\"at\":[0,0],\"height\":1,\"text\":\"X\",\"rotation\":9}]}", "entities[0].rotation: unknown key (allowed: type, layer, at, height, width, text)"),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\",\"linetype\":\"dashed\"},{\"name\":\"B\",\"linetype\":\"Center\"}],\"entities\":[{\"type\":\"text\",\"layer\":\"A\",\"at\":[0,0],\"height\":1,\"rotation\":-90.5,\"text\":\"X\"}]}", "ok"),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\",\"linetype\":\"HIDDEN\"}],\"entities\":[]}", "layers[0].linetype: must be CONTINUOUS, DASHED or CENTER"),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\",\"linetype\":1}],\"entities\":[]}", "layers[0].linetype: must be CONTINUOUS, DASHED or CENTER"),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\",\"ltype\":\"DASHED\"}],\"entities\":[]}", "layers[0].ltype: unknown key (allowed: name, color, linetype)"),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\"}],\"entities\":[{\"type\":\"text\",\"layer\":\"A\",\"at\":[0,0],\"height\":1,\"rotation\":361,\"text\":\"X\"}]}", "entities[0].rotation: must be degrees from -360 to 360 (got 361.0)"),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\"}],\"entities\":[{\"type\":\"text\",\"layer\":\"A\",\"at\":[0,0],\"height\":1,\"rotation\":-360.5,\"text\":\"X\"}]}", "entities[0].rotation: must be degrees from -360 to 360 (got -360.5)"),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\"}],\"entities\":[{\"type\":\"text\",\"layer\":\"A\",\"at\":[0,0],\"height\":1,\"rotation\":\"90\",\"text\":\"X\"}]}", "entities[0].rotation: must be a number"),
     ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[],\"entities\":[],\"scale\":2}", "scale: unknown key (allowed: format, units, layers, entities)"),
     ("{\"format\":\"docparse-cad/v1\",\"layers\":[],\"entities\":[]}", "units: required"),
     ("[1,2]", "spec: must be a JSON object")
@@ -637,21 +668,35 @@ pure func vportRecord(p: DxfPlan) -> [string] =
     gi(71, 0), gi(72, 1000), gi(73, 1), gi(74, 3), gi(75, 0), gi(76, 0), gi(77, 0), gi(78, 0)
   ])
 
-pure func ltypeRecord(p: DxfPlan, i: int, name: string, desc: string) -> [string] =
+-- A linetype record: dashes > 0, gaps < 0 (group 49 each, 74 = 0 simple).
+pure func ltypeRecord(p: DxfPlan, i: int, name: string, desc: string, pattern: [float]) -> [string] =
   symRecord("LTYPE", 5, p.ltypeR + i, p.ltypeT, "AcDbLinetypeTableRecord", name,
-    [gc(3, desc), gi(72, 65), gi(73, 0), gn(40, 0.0)])
+    [gc(3, desc), gi(72, 65), gi(73, listLength(pattern)), gn(40, foldl(\a x. a + absFloat(x), 0.0, pattern))]
+      ++ flatMap(\x. [gn(49, x), gi(74, 0)], pattern))
+
+-- The non-continuous linetypes the layers use, in a fixed order.
+export pure func usedLinetypes(layers: [CadLayer]) -> [string] =
+  filter(\t. any(\l. l.linetype == t, layers), ["DASHED", "CENTER"])
+
+pure func linetypeDef(name: string) -> (string, [float]) =
+  if name == "DASHED" then ("Dashed __ __ __ __ __ __ __ __ __ __ __ __ __ _", [0.5, 0.0 - 0.25])
+  else ("Center ____ _ ____ _ ____ _ ____ _ ____ _ ____", [1.25, 0.0 - 0.25, 0.25, 0.0 - 0.25])
+
+pure func layerLinetypeName(t: string) -> string = if t == "CONTINUOUS" then "Continuous" else t
 
 pure func layerRecord(p: DxfPlan, i: int, l: CadLayer) -> [string] =
   symRecord("LAYER", 5, p.layerR + i, p.layerT, "AcDbLayerTableRecord", l.name,
-    [gi(62, l.color), gc(6, "Continuous")])
+    [gi(62, l.color), gc(6, layerLinetypeName(l.linetype))])
 
 pure func tablesSection(p: DxfPlan, layers: [CadLayer]) -> [string] {
   let n = listLength(layers)
+  let extra = usedLinetypes(layers)
   pairs([gc(0, "SECTION"), gc(2, "TABLES")])
     ++ symTable("VPORT", p.vportT, 1, [], [vportRecord(p)])
-    ++ symTable("LTYPE", p.ltypeT, 3, [], [
-         ltypeRecord(p, 0, "ByBlock", ""), ltypeRecord(p, 1, "ByLayer", ""),
-         ltypeRecord(p, 2, "Continuous", "Solid line")])
+    ++ symTable("LTYPE", p.ltypeT, 3 + listLength(extra), [], [
+         ltypeRecord(p, 0, "ByBlock", "", []), ltypeRecord(p, 1, "ByLayer", "", []),
+         ltypeRecord(p, 2, "Continuous", "Solid line", [])]
+         ++ map(\q. { let (i, t) = q; let (desc, pat) = linetypeDef(t); ltypeRecord(p, 3 + i, t, desc, pat) }, enumerate(extra)))
     ++ symTable("LAYER", p.layerT, n, [], map(\q. { let (i, l) = q; layerRecord(p, i, l) }, enumerate(layers)))
     ++ symTable("STYLE", p.styleT, 1, [], [
          symRecord("STYLE", 5, p.styleR, p.styleT, "AcDbTextStyleTableRecord", "Standard",
@@ -695,8 +740,9 @@ export pure func entityPairs(e: CadEntity, h: int, owner: int) -> [string] =
       [gi(90, listLength(pl.points)), gi(70, if pl.closed then 1 else 0)] ++
       flatMap(\pt. [gn(10, pt.x), gn(20, pt.y)], pl.points)),
     CadText(t) => pairs(entityHead("TEXT", h, owner, t.layer, "AcDbText") ++
-      [gn(10, t.at.x), gn(20, t.at.y), gn(30, 0.0), gn(40, t.height), gc(1, dxfText(t.text)),
-       gc(7, "Standard"), gc(100, "AcDbText")]),
+      [gn(10, t.at.x), gn(20, t.at.y), gn(30, 0.0), gn(40, t.height), gc(1, dxfText(t.text))]
+      ++ (if t.rotation == 0.0 then [] else [gn(50, t.rotation)])
+      ++ [gc(7, "Standard"), gc(100, "AcDbText")]),
     CadMText(m) => pairs(entityHead("MTEXT", h, owner, m.layer, "AcDbMText") ++
       [gn(10, m.at.x), gn(20, m.at.y), gn(30, 0.0), gn(40, m.height), gn(41, m.width), gi(71, 1)] ++
       mtextGroups(m.text) ++ [gc(7, "Standard")]),
@@ -727,7 +773,7 @@ pure func headerSection(spec: CadSpec, p: DxfPlan) -> [string] =
 
 -- The whole file. Pure, so the same spec always gives the same bytes.
 export pure func renderDxf(spec: CadSpec) -> string {
-  let p = dxfPlan(listLength(spec.layers), listLength(spec.entities))
+  let p = dxfPlan(listLength(spec.layers), listLength(usedLinetypes(spec.layers)), listLength(spec.entities))
   let lines = headerSection(spec, p)
     ++ pairs([gc(0, "SECTION"), gc(2, "CLASSES"), gc(0, "ENDSEC")])
     ++ tablesSection(p, spec.layers)
@@ -863,13 +909,15 @@ pure func layerCheck(spec: CadSpec, rows: [[TableCell]]) -> Option[string] {
   }
 }
 
--- Per layer: colour, text count (parser's "Notes") and geometry count.
+-- Per layer: colour, linetype, text count (parser's "Notes") and geometry
+-- count.
 pure func layerDifferences(spec: CadSpec, rows: [[TableCell]]) -> [string] =
   flatMap(\q. {
     let (l, r) = q
     let texts = listLength(filter(\e. entityLayer(e) == l.name && isTextEntity(e), spec.entities))
     let geom = listLength(filter(\e. entityLayer(e) == l.name && not isTextEntity(e), spec.entities))
     if cell(r, 2) != show(l.color) then ["layer ${l.name}: colour ${show(l.color)} in spec, parser read ${cell(r, 2)}"]
+    else if toUpper(cell(r, 3)) != l.linetype then ["layer ${l.name}: linetype ${l.linetype} in spec, parser read ${cell(r, 3)}"]
     else if cell(r, 4) != show(texts) then ["layer ${l.name}: ${show(texts)} text in spec, parser read ${cell(r, 4)}"]
     else if cell(r, 7) != show(geom) then ["layer ${l.name}: ${show(geom)} geometry in spec, parser read ${cell(r, 7)}"]
     else []
@@ -919,7 +967,7 @@ export pure func dxfHandleFacts(text: string) -> (int, bool, bool, bool) {
     Err(_) => (0, false, false, false),
     Ok(spec) => {
       let content = renderDxf(spec)
-      let p = dxfPlan(listLength(spec.layers), listLength(spec.entities))
+      let p = dxfPlan(listLength(spec.layers), listLength(usedLinetypes(spec.layers)), listLength(spec.entities))
       let all = dxfHandles(content)
       -- The $HANDSEED pair is the first group 5 in the file.
       let hs = match all { seed :: rest => (seed, rest), [] => (0, []) }
@@ -1030,7 +1078,7 @@ pure func testMTextReadsBack() -> bool
       -- The same per-layer text counts with TEXT and MTEXT swapped between
       -- layers: only the census can tell.
       let swapped = renderDxf({s | entities: map(\e. match e {
-          CadMText(m) => CadText({layer: "N", at: m.at, height: m.height, text: "X"}),
+          CadMText(m) => CadText({layer: "N", at: m.at, height: m.height, rotation: 0.0, text: "X"}),
           CadText(t) => CadMText({layer: "M", at: t.at, height: t.height, width: 0.0, text: t.text}),
           other => other
         }, s.entities)})
@@ -1040,6 +1088,35 @@ pure func testMTextReadsBack() -> bool
         && any(\p. p == (100, "AcDbMText"), ps)
         && any(\p. p == (41, "12.0"), ps)
         && any(\p. p == (1, "NOTES:\\P1. \\{X\\}"), ps)
+    }
+  }
+}
+
+-- Linetypes and rotation: a DASHED and a CENTER layer get LTYPE records 4-5
+-- of 5 (after ByBlock, ByLayer, Continuous) with their patterns, the layers
+-- point at them, the handles shift by two and stay distinct and below
+-- $HANDSEED; a rotated TEXT carries group 50, an unrotated one none. A file
+-- whose layer lost its linetype is refused.
+pure func testLinetypesAndRotation() -> bool
+  tests [((), true)]
+{
+  let spec = "{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"G\",\"linetype\":\"center\"},{\"name\":\"H\",\"linetype\":\"DASHED\"}],\"entities\":[{\"type\":\"line\",\"layer\":\"G\",\"start\":[0,0],\"end\":[0,9]},{\"type\":\"text\",\"layer\":\"G\",\"at\":[1,1],\"height\":1,\"rotation\":90,\"text\":\"A\"},{\"type\":\"text\",\"layer\":\"H\",\"at\":[2,2],\"height\":1,\"text\":\"B\"}]}"
+  match parseCadSpec(spec) {
+    Err(_) => false,
+    Ok(s) => {
+      let content = renderDxf(s)
+      let ps = dxfPairs(content)
+      let lost = replace(content, "  6\nCENTER", "  6\nContinuous")
+      let ltypeNames = map(\q. { let (_, v) = q; v }, filter(\q. { let (c, _) = q; c == 2 }, drop(1, dropWhile(\q. q != (0, "LTYPE"), ps))))
+      dxfReadBack(s, content) == Ok(3)
+        && map(\l. l.linetype, s.layers) == ["CONTINUOUS", "CENTER", "DASHED"]
+        && take(5, ltypeNames) == ["ByBlock", "ByLayer", "Continuous", "DASHED", "CENTER"]
+        && any(\p. p == (70, "5"), ps)
+        && any(\p. p == (6, "CENTER"), ps) && any(\p. p == (6, "DASHED"), ps) && any(\p. p == (6, "Continuous"), ps)
+        && any(\p. p == (40, "2.0"), ps) && any(\p. p == (49, "1.25"), ps) && any(\p. p == (40, "0.75"), ps) && any(\p. p == (49, "-0.25"), ps)
+        && filter(\p. { let (c, _) = p; c == 50 }, dropWhile(\q. q != (2, "ENTITIES"), ps)) == [(50, "90.0")]
+        && dxfReadBack(s, lost) == Err("layer G: linetype CENTER in spec, parser read Continuous")
+        && dxfHandleFacts(spec) == (32, true, true, true)
     }
   }
 }

@@ -10,8 +10,10 @@ For each pair it requires:
   - the file's own LAYER table lists layer "0" (unless the spec declares it)
     then the spec's layers, in order; ezdxf's layer table has the same names
     and colours ("Defpoints" is ignored: ezdxf adds it on load when absent);
+  - every layer has the spec's linetype (CONTINUOUS by default), each
+    linetype a layer uses has its acad.lin pattern, and no other is written;
   - model space holds the spec's entities in order: same type, layer, points,
-    closed flag, text, height, width and radius (coordinates to 1e-6). The
+    closed flag, text, height, TEXT rotation, width and radius (coordinates to 1e-6). The
     stored TEXT/MTEXT value (ezdxf decodes the file as $DWGCODEPAGE
     ANSI_1252) holds every Windows-1252 character as itself, so °, ±, Ø, ²
     and é read back exactly; only other characters are \U+XXXX. TEXT
@@ -62,6 +64,9 @@ def file_key(e):
     if t == "LWPOLYLINE":
         return "LWPOLYLINE/closed" if e.closed else "LWPOLYLINE/open"
     return t
+
+
+LINETYPES = {"DASHED": [0.5, -0.25], "CENTER": [1.25, -0.25, 0.25, -0.25]}
 
 
 def encode_char(c):
@@ -117,6 +122,8 @@ def compare_entity(i, s, e):
             return f"{where}: height {s['height']} != {e.dxf.height}"
         if not (close(e.dxf.insert.x, s["at"][0]) and close(e.dxf.insert.y, s["at"][1])):
             return f"{where}: at {s['at']} != {e.dxf.insert}"
+        if not close(e.dxf.rotation, s.get("rotation", 0)):
+            return f"{where}: rotation {s.get('rotation', 0)} != {e.dxf.rotation}"
     elif t == "mtext":
         if e.text != raw_mtext(s["text"]):
             return f"{where}: stored mtext {e.text[:60]!r}, want {raw_mtext(s['text'])[:60]!r}"
@@ -199,6 +206,24 @@ def check(spec_path, dxf_path):
         got_layers.pop("Defpoints", None)
     if got_layers != want_layers:
         problems.append(f"layers: spec {sorted(want_layers.items())}, file {sorted(got_layers.items())}")
+
+    # Linetypes: each layer's, and the pattern of every one a layer uses
+    # (acad.lin, simple dashes: dash > 0, gap < 0).
+    want_lt = {l["name"]: l.get("linetype", "CONTINUOUS").upper() for l in spec["layers"]}
+    want_lt.setdefault("0", "CONTINUOUS")
+    got_lt = {l.dxf.name: l.dxf.linetype.upper() for l in doc.layers if l.dxf.name in want_lt}
+    if got_lt != want_lt:
+        problems.append(f"layer linetypes: spec {sorted(want_lt.items())}, file {sorted(got_lt.items())}")
+    for name in sorted(set(want_lt.values()) - {"CONTINUOUS"}):
+        lt = doc.linetypes.get(name) if doc.linetypes.has_entry(name) else None
+        tags = [(t.code, t.value) for t in lt.pattern_tags.tags] if lt is not None and lt.pattern_tags else None
+        want = LINETYPES[name]
+        want_tags = [(72, 65), (73, len(want)), (40, sum(abs(x) for x in want))] + [p for x in want for p in ((49, x), (74, 0))]
+        if tags != want_tags:
+            problems.append(f"linetype {name}: pattern {tags}, want {want_tags}")
+    extra_lt = {lt.dxf.name.upper() for lt in doc.linetypes} - {"BYBLOCK", "BYLAYER", "CONTINUOUS"} - set(want_lt.values())
+    if extra_lt:
+        problems.append(f"linetypes no layer uses: {sorted(extra_lt)}")
 
     want_raw = [l["name"] for l in spec["layers"]]
     if "0" not in want_raw:
