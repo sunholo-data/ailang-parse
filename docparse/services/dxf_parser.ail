@@ -17,17 +17,22 @@ module docparse/services/dxf_parser
 
 import std/string (
   length, substring, trim, split, join, contains, startsWith, endsWith,
-  replace, replaceMany, toUpper, toLower, stringToInt, stringToFloat,
-  foldChars, compare, chars, charCode
+  toUpper, stringToInt, stringToFloat, compare
 )
-import std/list (map, filter, foldl, reverse, concat, nth, length as listLength)
-import std/bytes (fromInts, toString as bytesToString)
+import std/list (map, filter, foldl, reverse, concat, length as listLength)
 import std/math (round, floatToInt, absInt, absFloat)
 import std/option (Option, Some, None)
 import std/result (Result, Ok, Err)
 import docparse/types/document (
   Block, DocMetadata, TableCell, emptyMetadata, simpleCell,
   mkTable, mkTableFull, mkHeading, mkPara, mkText, mkSection
+)
+import docparse/services/dxf_text (
+  insunitsName as dxfInsunitsName, acadVerName as dxfAcadVerName,
+  dxfLayerVisible as dxfLayerVisibleImpl, formatDimensionText as dxfFormatDimText,
+  dxfCodepointChar as dxfCodepointCharImpl, decodeDxfUnicode as dxfDecodeUnicode,
+  decodeDxfPercent as dxfDecodePercent, dxfPlainText as dxfPlainTextImpl,
+  cleanDxfText as dxfCleanTextImpl, stripCr, dxfCheckHeader as dxfCheckHeaderImpl
 )
 
 -- =====================================================================
@@ -40,310 +45,17 @@ export type DxfParseResult = {
   warnings: [string]
 }
 
--- =====================================================================
--- Z3-verified & unit-tested pure helpers
--- =====================================================================
-
--- Decode DXF $INSUNITS integer code to human-readable unit name.
-export pure func insunitsName(code: int) -> string
-  tests [
-    (0, "unitless"),
-    (1, "inches"),
-    (2, "feet"),
-    (3, "miles"),
-    (4, "millimeters"),
-    (5, "centimeters"),
-    (6, "meters"),
-    (7, "kilometers"),
-    (20, "parsecs"),
-    (21, "unknown"),
-    (-1, "unknown"),
-    (99, "unknown")
-  ]
-{
-  match nth(["unitless", "inches", "feet", "miles", "millimeters", "centimeters", "meters",
-             "kilometers", "microinches", "mils", "yards", "angstroms", "nanometers", "microns",
-             "decimeters", "decameters", "hectometers", "gigameters", "astronomical units",
-             "light years", "parsecs"], code) {
-    Some(name) => name,
-    None => "unknown"
-  }
-}
-
--- Decode AutoCAD $ACADVER code (e.g. AC1027 -> AutoCAD 2013).
-export pure func acadVerName(code: string) -> string
-  tests [
-    ("AC1015", "AutoCAD 2000 (AC1015)"),
-    ("AC1018", "AutoCAD 2004 (AC1018)"),
-    ("AC1021", "AutoCAD 2007 (AC1021)"),
-    ("AC1024", "AutoCAD 2010 (AC1024)"),
-    ("AC1027", "AutoCAD 2013 (AC1027)"),
-    ("AC1032", "AutoCAD 2018+ (AC1032)"),
-    ("", "unknown")
-  ]
-{
-  if code == "AC1009" then "AutoCAD R12 (AC1009)"
-  else if code == "AC1012" then "AutoCAD R13 (AC1012)"
-  else if code == "AC1014" then "AutoCAD R14 (AC1014)"
-  else if code == "AC1015" then "AutoCAD 2000 (AC1015)"
-  else if code == "AC1018" then "AutoCAD 2004 (AC1018)"
-  else if code == "AC1021" then "AutoCAD 2007 (AC1021)"
-  else if code == "AC1024" then "AutoCAD 2010 (AC1024)"
-  else if code == "AC1027" then "AutoCAD 2013 (AC1027)"
-  else if code == "AC1032" then "AutoCAD 2018+ (AC1032)"
-  else if length(code) == 0 then "unknown"
-  else code
-}
-
--- A DXF layer is visible iff its color code is non-negative (negative = OFF)
--- and bit 0 of its flags is 0 (bit 0 = frozen).
-export pure func dxfLayerVisible(colorCode: int, flags: int) -> bool
-  requires { flags >= 0 }
-  ensures { result == (colorCode >= 0 && (flags % 2) == 0) }
-  tests [
-    ((7, 0), true),
-    ((-7, 0), false),
-    ((7, 1), false),
-    ((7, 4), true),
-    ((7, 5), false),
-    ((0, 0), true)
-  ]
-{
-  colorCode >= 0 && (flags % 2) == 0
-}
-
--- Render DXF DIMENSION text: empty or "<>" uses measured value; strings
--- containing "<>" substitute the measured value in place; other explicit
--- overrides are preserved verbatim.
-export pure func formatDimensionText(explicit: string, measured: string) -> string
-  ensures { length(result) >= length(measured) || length(explicit) > 0 }
-  tests [
-    (("", "24.0"), "24.0"),
-    (("<>", "24.0"), "24.0"),
-    (("<> TYP.", "12.5"), "12.5 TYP."),
-    (("<> VIF", "24.0"), "24.0 VIF"),
-    (("VERIFY IN FIELD", "24.0"), "VERIFY IN FIELD")
-  ]
-{
-  if length(explicit) == 0 || explicit == "<>" then measured
-  else if contains(explicit, "<>") then replace(explicit, "<>", measured)
-  else explicit
-}
-
--- =====================================================================
--- DXF text values: TEXT (plain) and MTEXT (inline formatting codes)
--- =====================================================================
--- Every string value, TEXT and MTEXT alike:
---   \U+XXXX                -> the character U+XXXX (how R2000 and earlier
---                            files carry characters outside their code page)
---   "^ " (caret, space)    -> "^" (DXF caret notation for a literal caret;
---                            other caret pairs are kept as written)
--- TEXT, ATTRIB and ATTDEF are plain text (dxfPlainText): backslashes and
--- braces are literal characters, and spaces are kept. Only the %% control
--- codes are decoded, as ezdxf's plain_text() and AutoCAD do:
---   %%c -> Ø, %%d -> °, %%p -> ±   (either case)
---   %%% -> %
---   %%u, %%o, %%k                  -> removed (underline/overline/strike toggles)
---   any other %%x, including the numeric %%nnn form, is kept as written.
--- MTEXT, MULTILEADER and DIMENSION text use the MTEXT cleaner (cleanDxfText):
---   \P, \n                 -> newline
---   the %% codes above
---   \f...; \F...; \H...; \W...; \C...; \A...; \Q...; \T...; \p...; -> stripped
---   \S<a>^<b>; / \S<a>#<b>; / \S<a>/<b>; -> <a>/<b>
---   \L \l \O \o \K \k      -> stripped
---   \~                     -> " "
---   \\ \{ \}               -> literal \, {, }
---   unescaped { and }      -> stripped
-
-type CleanState = {
-  -- mode: 0 = normal, 1 = after backslash, 2 = skip until ';', 3 = in \S...;
-  mode: int,
-  out: [string],
-  stackBuf: [string]
-}
-
--- A Basic Multilingual Plane code point (all \U+XXXX can name) as a string,
--- through its UTF-8 encoding; U+FFFD for a surrogate or a value outside it.
-export pure func dxfCodepointChar(n: int) -> string
-  tests [
-    (65, "A"), (176, "\u{b0}"), (216, "\u{d8}"), (8709, "\u{2205}"), (55296, "\u{fffd}")
-  ]
-{
-  if n < 0 || n > 65535 || (n >= 55296 && n <= 57343) then "\u{fffd}"
-  else if n < 128 then bytesToString(fromInts([n]))
-  else if n < 2048 then bytesToString(fromInts([192 + n / 64, 128 + n % 64]))
-  else bytesToString(fromInts([224 + n / 4096, 128 + (n / 64) % 64, 128 + n % 64]))
-}
-
-pure func dxfHexDigit(c: string) -> int {
-  let n = charCode(c);
-  if n >= 48 && n <= 57 then n - 48
-  else if n >= 65 && n <= 70 then n - 55
-  else if n >= 97 && n <= 102 then n - 87
-  else 0 - 1
-}
-
--- The value of the first four characters as hexadecimal; -1 if they are not.
-pure func dxfHex4(p: string) -> int =
-  if length(p) < 4 then 0 - 1
-  else foldl(\acc c. if acc < 0 || dxfHexDigit(c) < 0 then 0 - 1 else acc * 16 + dxfHexDigit(c), 0, chars(substring(p, 0, 4)))
-
-pure func dxfUnicodePiece(p: string) -> string {
-  let v = dxfHex4(p);
-  if v < 0 then "\\U+${p}" else "${dxfCodepointChar(v)}${substring(p, 4, length(p))}"
-}
-
--- Decode \U+XXXX escapes (four hex digits, either case); anything that is
--- not a complete escape stays as written.
-export pure func decodeDxfUnicode(s: string) -> string
-  tests [
-    ("85\\U+00B0F", "85\u{b0}F"),
-    ("\\U+00d8 PIPE", "\u{d8} PIPE"),
-    ("\\U+2205100", "\u{2205}100"),
-    ("no escape", "no escape"),
-    ("bad \\U+00G0", "bad \\U+00G0"),
-    ("short \\U+0", "short \\U+0")
-  ]
-{
-  if not contains(s, "\\U+") then s
-  else match split(s, "\\U+") {
-    [] => s,
-    first :: rest => join("", first :: map(dxfUnicodePiece, rest))
-  }
-}
-
--- %% control codes: mode 0 = normal, 1 = after one %, 2 = after %%.
-type PctState = { mode: int, out: [string] }
-
-pure func dxfPctChar(st: PctState, c: string) -> PctState =
-  if st.mode == 2 then { mode: 0, out: dxfPctCode(c) :: st.out }
-  else if c == "%" then { mode: st.mode + 1, out: st.out }
-  else if st.mode == 1 then { mode: 0, out: c :: "%" :: st.out }
-  else { mode: 0, out: c :: st.out }
-
--- What "%%" followed by c stands for.
-pure func dxfPctCode(c: string) -> string {
-  let l = toLower(c);
-  if l == "c" then "\u{d8}"
-  else if l == "d" then "\u{b0}"
-  else if l == "p" then "\u{b1}"
-  else if l == "u" || l == "o" || l == "k" then ""
-  else if c == "%" then "%"
-  else "%%${c}"
-}
-
--- Decode the %% control codes (see the table above), scanning left to right
--- as ezdxf's plain_text() does.
-export pure func decodeDxfPercent(s: string) -> string
-  tests [
-    ("50%%c", "50\u{d8}"),
-    ("%%d%%P%%C", "\u{b0}\u{b1}\u{d8}"),
-    ("100%%%", "100%"),
-    ("%%%c", "%c"),
-    ("%%%%", "%%"),
-    ("%%uUNDER%%u %%k", "UNDER "),
-    ("%%176 and 5%", "%%176 and 5%"),
-    ("ends %%", "ends %%")
-  ]
-{
-  if not contains(s, "%%") then s
-  else {
-    let st = foldChars(dxfPctChar, {mode: 0, out: []}, s);
-    let tail = if st.mode == 1 then "%" else if st.mode == 2 then "%%" else "";
-    "${join("", reverse(st.out))}${tail}"
-  }
-}
-
--- The text of a TEXT, ATTRIB or ATTDEF value: literal apart from \U+XXXX,
--- the caret "^ " and the %% codes. Spaces are kept.
-export pure func dxfPlainText(raw: string) -> string
-  tests [
-    ("back\\slash {brace}", "back\\slash {brace}"),
-    ("  leading spaces", "  leading spaces"),
-    ("CWS 85\\U+00B0F \\U+00B1 0.8", "CWS 85\u{b0}F \u{b1} 0.8"),
-    ("50%%c %%D %%p", "50\u{d8} \u{b0} \u{b1}"),
-    ("100%%% LOAD", "100% LOAD"),
-    ("A^ B caret", "A^B caret"),
-    ("1\\P2", "1\\P2")
-  ]
-{
-  decodeDxfPercent(replace(decodeDxfUnicode(raw), "^ ", "^"))
-}
-
-pure func cleanDxfChar(st: CleanState, c: string) -> CleanState =
-  if st.mode == 2 then
-    if c == ";" then { st | mode: 0 } else st
-  else if st.mode == 3 then
-    if c == ";" then {
-      let rawStack = join("", reverse(st.stackBuf));
-      let normalized = replaceMany(rawStack, [("^", "/"), ("#", "/")]);
-      { mode: 0, out: normalized :: st.out, stackBuf: [] }
-    }
-    else { st | stackBuf: c :: st.stackBuf }
-  else if st.mode == 1 then
-    if c == "P" || c == "n" then { st | mode: 0, out: "\n" :: st.out }
-    else if c == "~" then { st | mode: 0, out: " " :: st.out }
-    else if c == "\\" || c == "{" || c == "}" then { st | mode: 0, out: c :: st.out }
-    else if c == "L" || c == "l" || c == "O" || c == "o" || c == "K" || c == "k" then { st | mode: 0 }
-    else if c == "S" then { mode: 3, out: st.out, stackBuf: [] }
-    else if c == "f" || c == "F" || c == "H" || c == "W" || c == "C" ||
-            c == "A" || c == "Q" || c == "T" || c == "p" then { st | mode: 2 }
-    else { st | mode: 0, out: c :: st.out }
-  else
-    if c == "\\" then { st | mode: 1 }
-    else if c == "{" || c == "}" then st
-    else { st | out: c :: st.out }
-
-export pure func cleanDxfText(raw: string) -> string
-  tests [
-    ("PLAIN NOTE", "PLAIN NOTE"),
-    ("LINE 1\\PLINE 2", "LINE 1\nLINE 2"),
-    ("%%c250 DUCT AT 45%%d %%p2mm", "Ø250 DUCT AT 45° ±2mm"),
-    ("{\\fArial|b1;TITLE BLOCK\\P\\H1.5x;REV C}", "TITLE BLOCK\nREV C"),
-    ("SLOPE \\S1#2; IN/FT", "SLOPE 1/2 IN/FT"),
-    ("%%uUNDERLINED%%u", "UNDERLINED"),
-    ("{\\fArial;85\\U+00B0F}", "85\u{b0}F"),
-    ("100%%% \\{X\\}", "100% {X}")
-  ]
-{
-  let st = foldChars(cleanDxfChar, {mode: 0, out: [], stackBuf: []}, replace(decodeDxfUnicode(raw), "^ ", "^"));
-  trim(decodeDxfPercent(join("", reverse(st.out))))
-}
-
--- =====================================================================
--- Header & binary guard
--- =====================================================================
-
-pure func stripCr(s: string) -> string =
-  if endsWith(s, "\r") then substring(s, 0, length(s) - 1) else s
-
--- Scan the first N lines for a (0, "SECTION") pair, tolerating leading 999
--- comment pairs or blank lines before the first code.
-pure func dxfHasSectionMarker(lines: [string], remaining: int) -> bool =
-  if remaining <= 0 then false
-  else match lines {
-    [] => false,
-    _ :: [] => false,
-    cLine :: vLine :: rest => {
-      let c = trim(stripCr(cLine));
-      let v = trim(stripCr(vLine));
-      if c == "0" && v == "SECTION" then true
-      else if c == "999" then dxfHasSectionMarker(rest, remaining - 1)
-      else if length(c) == 0 then dxfHasSectionMarker(vLine :: rest, remaining - 1)
-      else false
-    }
-  }
-
-export pure func dxfCheckHeader(content: string) -> Result[string, string] {
-  if length(trim(content)) == 0 then Err("empty DXF file")
-  else if startsWith(content, "AutoCAD Binary DXF") then
-    Err("binary DXF is not supported; re-export as ASCII DXF")
-  else {
-    let ls = split(content, "\n");
-    if dxfHasSectionMarker(ls, 64) then Ok("ascii-dxf")
-    else Err("malformed DXF: no SECTION marker found")
-  }
-}
+-- Thin re-exports from docparse/services/dxf_text for backwards compatibility.
+export pure func insunitsName(code: int) -> string = dxfInsunitsName(code)
+export pure func acadVerName(code: string) -> string = dxfAcadVerName(code)
+export pure func dxfLayerVisible(colorCode: int, flags: int) -> bool = dxfLayerVisibleImpl(colorCode, flags)
+export pure func formatDimensionText(explicit: string, measured: string) -> string = dxfFormatDimText(explicit, measured)
+export pure func dxfCodepointChar(n: int) -> string = dxfCodepointCharImpl(n)
+export pure func decodeDxfUnicode(s: string) -> string = dxfDecodeUnicode(s)
+export pure func decodeDxfPercent(s: string) -> string = dxfDecodePercent(s)
+export pure func dxfPlainText(raw: string) -> string = dxfPlainTextImpl(raw)
+export pure func cleanDxfText(raw: string) -> string = dxfCleanTextImpl(raw)
+export pure func dxfCheckHeader(content: string) -> Result[string, string] = dxfCheckHeaderImpl(content)
 
 -- =====================================================================
 -- Internal data structures for streaming single-pass fold

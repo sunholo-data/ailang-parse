@@ -41,7 +41,7 @@
     return el && el.src ? el.src.replace(/js\/wasm-demo\.js.*$/, '') : '';
   })();
 
-  var WASM_BINARY_URL = ASSET_BASE + 'wasm/ailang.wasm?v=v0.64.1';
+  var WASM_BINARY_URL = ASSET_BASE + 'wasm/ailang.wasm?v=v1.0.0';
   var MODULE_BASE = ASSET_BASE + 'ailang/';
   var MAX_FILE_SIZE = 20 * 1024 * 1024;
   var MAX_XML_SIZE = 5 * 1024 * 1024;
@@ -135,6 +135,7 @@
     { name: 'docparse/services/rtf_parser', path: 'docparse/services/rtf_parser.ail', formats: ['rtf'] },
     { name: 'docparse/services/browser_rtf', path: 'docparse/services/browser_rtf.ail', formats: ['rtf'],
       binds: ['parseRtfContent'] },
+    { name: 'docparse/services/dxf_text', path: 'docparse/services/dxf_text.ail', formats: ['dxf'] },
     { name: 'docparse/services/dxf_parser', path: 'docparse/services/dxf_parser.ail', formats: ['dxf'] },
     { name: 'docparse/services/browser_dxf', path: 'docparse/services/browser_dxf.ail', formats: ['dxf'],
       binds: ['parseDxfContent'] },
