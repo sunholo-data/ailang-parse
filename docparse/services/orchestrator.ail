@@ -1027,6 +1027,21 @@ func orchImageLocal(filepath: string, ext: string, opts: ParseOptions) -> Result
   }
 }
 
+func orchImageRapidOcr(filepath: string, ext: string, opts: ParseOptions) -> Result[ParseOutcome, AIError] ! {FS, Process} = {
+  let mime = orchImageMime(ext);
+  let dims = match readFileBase64(filepath) {
+    Ok(b64) => imagePixelSize(b64, mime),
+    Err(_) => { w: 0, h: 0 }
+  };
+  match parsePdfViaBackend("rapidocr-image", filepath, opts.projectRoot) {
+    Ok(res) =>
+      Ok(mkOutcome("image", filepath, { emptyMetadata() | pageCount: 1 }, res.blocks,
+        ["Parsed image (rapidocr): ${show(countBlocks(res.blocks))} blocks (${show(dims.w)}×${show(dims.h)})"], [], 0)),
+    Err(msg) =>
+      Err(orchParseError("parse_failed", "${filepath}: rapidocr image OCR failed: ${msg}"))
+  }
+}
+
 func orchText(filepath: string) -> ParseOutcome ! {FS} = {
   let content = readFile(filepath);
   mkOutcome("text", filepath, emptyMetadata(),
@@ -1059,10 +1074,12 @@ export func parseDocument(filepath: string, opts: ParseOptions)
   else if format == "latex" then Ok(orchEnrich(filepath, orchLatex(filepath), opts))
   else if format == "dwg" then orchDwg(filepath)
   else if format == "zip" && opts.deep then orchZipDeep(filepath, opts)
-  else if format == "image" then
-    if getEnvOr("DOCPARSE_IMAGE_BACKEND", "ai") == "local"
-    then orchImageLocal(filepath, ext, opts)
+  else if format == "image" then {
+    let imgBackend = getEnvOr("DOCPARSE_IMAGE_BACKEND", "ai");
+    if imgBackend == "local" then orchImageLocal(filepath, ext, opts)
+    else if imgBackend == "rapidocr" then orchImageRapidOcr(filepath, ext, opts)
     else Ok(orchMedia(filepath, "image", parseDocumentImage(filepath, orchImageMime(ext))))
+  }
   else if format == "audio" then Ok(orchMedia(filepath, "audio", parseAudio(filepath, orchAudioMime(ext))))
   else if format == "video" then Ok(orchMedia(filepath, "video", parseVideo(filepath, orchVideoMime(ext))))
   else match parseDocumentPure(filepath, opts) {

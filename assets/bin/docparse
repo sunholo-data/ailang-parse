@@ -340,6 +340,12 @@ Options:
                     Default: pdftotext, escalating automatically to docling
                     when the PDF has no text layer (scanned/image-only PDFs).
                     AI is never chosen automatically.
+  --image-backend B Image backend: ai (default, multimodal AI), local
+                    (docling-image local OCR), or rapidocr (deterministic
+                    offline PP-OCRv4 ONNX with pixel (x,y,w,h) coordinates
+                    and 3x2 overlapping tiling; ~35 MiB, zero PyTorch).
+  --ocr-min-conf F  Minimum OCR confidence threshold for --image-backend
+                    rapidocr (0.0–1.0, default: 0.45).
   --ai MODEL        AI model (default: gemini-3.5-flash-lite; pass a higher-
                     reasoning model explicitly only when it helps — it will
                     be slower for PDF parsing due to thinking tokens)
@@ -593,6 +599,7 @@ PDF_BACKEND="${DOCPARSE_PDF_BACKEND:-}"
 PAGES_SPEC="${DOCPARSE_PAGES:-}"
 MAX_TABLE_ROWS="${DOCPARSE_MAX_TABLE_ROWS:-}"
 IMAGE_BACKEND="${DOCPARSE_IMAGE_BACKEND:-}"
+OCR_MIN_CONF="${DOCPARSE_OCR_MIN_CONF:-}"
 AI_RESOLUTION="${DOCPARSE_AI_RESOLUTION:-}"
 EXTRA_FLAGS=()
 DEEP_REQUESTED=false
@@ -824,17 +831,25 @@ while [ $# -gt 0 ]; do
       ;;
     --image-backend)
       if [ $# -lt 2 ]; then
-        echo "Error: --image-backend requires ai or local" >&2
+        echo "Error: --image-backend requires ai, local, or rapidocr" >&2
         exit 2
       fi
       IMAGE_BACKEND="$2"
       case "$IMAGE_BACKEND" in
-        ai|local) ;;
+        ai|local|rapidocr) ;;
         *)
-          echo "Error: --image-backend must be ai or local (got: $IMAGE_BACKEND)" >&2
+          echo "Error: --image-backend must be ai, local, or rapidocr (got: $IMAGE_BACKEND)" >&2
           exit 2
           ;;
       esac
+      shift 2
+      ;;
+    --ocr-min-conf)
+      if [ $# -lt 2 ]; then
+        echo "Error: --ocr-min-conf requires a float between 0 and 1 (e.g. --ocr-min-conf 0.45)" >&2
+        exit 2
+      fi
+      OCR_MIN_CONF="$2"
       shift 2
       ;;
     --ai-resolution)
@@ -1043,8 +1058,8 @@ for f in "${RESOLVED_FILES[@]}"; do
     xls|dwg)
       NEEDS_PROCESS=true
       ;;
-    png|jpg|jpeg|gif|bmp|webp|tiff)
-      if [ "$IMAGE_BACKEND" = "local" ]; then
+    png|jpg|jpeg|gif|bmp|webp|tiff|tif)
+      if [ "$IMAGE_BACKEND" = "local" ] || [ "$IMAGE_BACKEND" = "rapidocr" ]; then
         NEEDS_PROCESS=true
       else
         NEEDS_AI=true
@@ -1213,6 +1228,9 @@ if [ -n "$MAX_TABLE_ROWS" ]; then
 fi
 if [ -n "$IMAGE_BACKEND" ]; then
   ENV_PREFIX+=(DOCPARSE_IMAGE_BACKEND="$IMAGE_BACKEND")
+fi
+if [ -n "$OCR_MIN_CONF" ]; then
+  ENV_PREFIX+=(DOCPARSE_OCR_MIN_CONF="$OCR_MIN_CONF")
 fi
 if [ -n "$AI_RESOLUTION" ]; then
   ENV_PREFIX+=(DOCPARSE_AI_RESOLUTION="$AI_RESOLUTION")
