@@ -9,6 +9,20 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.73.0](https://github.com/sunholo-data/ailang-parse/compare/v0.72.0...v0.73.0) — 2026-12-16
+
+**Requires AILANG >= 1.0.0** (unchanged). Deterministic offline image OCR with pixel coordinates (`--image-backend rapidocr`, `docparse-ocr/v1`) and CAD/BIM Z3 contract & edge-case coverage.
+
+### Image OCR (`--image-backend rapidocr`)
+- **Deterministic offline PP-OCRv4 ONNX backend (`rapidocr-image`)**: uses `rapidocr-onnxruntime` (~35 MiB, Apache-2.0, zero PyTorch, PP-OCRv4 weights bundled in wheel — works under `UV_OFFLINE=1` with zero network and zero AI calls).
+- **Multi-scale overlapping tiling**: full-sheet pass plus `3x2` (landscape) / `2x3` (portrait) overlapping tiles (`128 px` overlap) on sheets ≥ 900 px, mapping all detections back to full-image pixel coordinates `(x, y, w, h, angle, conf)` with 90° vertical-label detection.
+- **Spatially tight tile-seam deduplication**: collapses overlapping full-sheet/tile detections (`IoU >= 0.5`) and clipped tile-seam fragments (`IoA >= 0.8` + whitespace-normalized substring match), keeping the longer string so standalone nearby callouts (`UNIT`, `1`) are never dropped.
+- **`docparse-ocr/v1` output**: emits an `ocr_boxes` `SectionBlock` (`name: "docparse-ocr/v1"`) and compact Markdown coordinate table with padded `view_image` crop boxes, sorted top-to-bottom (`y // 100`) then left-to-right, configurable via `--ocr-min-conf` (default `0.45`).
+- Added `benchmarks/check_image_ocr.sh` golden & offline verification suite and `rapidocr` optional extra in `assets/backends-pyproject.toml`.
+
+### CAD / BIM & Browser Demo
+- Added 19 Z3-proved contracts across the v0.72.0 CAD/BIM modules, edge-case fixtures for CW/obtuse IFC, survey Unicode DXF, and all 8 IFC structural checks, plus browser WASM bump to AILANG v1.0.0.
+
 ## [v0.72.0](https://github.com/sunholo-data/ailang-parse/compare/v0.71.0...v0.72.0) — 2026-12-15
 
 **Requires AILANG >= 1.0.0** (unchanged). DXF and IFC parsers that a person (or an agent) can check engineering work with: per-entity DXF geometry, IFC output with nothing cut off, structural checks, and world placements; DXF writer `mtext`, Windows-1252 text, rotation and linetypes; IFC writer values derived from geometry. New exported modules: `docparse/services/dxf_entities`, `step_p21`, `ifc_frames`, `ifc_geometry`, `ifc_model`, `ifc_checks`.
