@@ -269,6 +269,9 @@ Examples:
                                         layer, escalates to docling automatically)
   docparse scan.pdf --pdf-backend ai    Scanned PDF via external AI (paid, opt-in)
   docparse photo.png                    Image (auto-enables AI)
+  docparse blueprint.png --image-backend rapidocr
+                                        Raster OCR with pixel coordinates
+                                        (local, offline, free)
 
 Performance:
   Pass multiple files or a folder for best throughput. Batch mode
@@ -332,6 +335,13 @@ Options:
                     PPTX output only.
   --describe        Enable AI image descriptions
   --summarize       Enable AI document summary
+  --image-backend B Image backend: ai (default — multimodal AI, paid), local
+                    (docling), rapidocr (local PP-OCRv4 OCR, offline wheel,
+                    emits a docparse-ocr/v1 JSON section + pixel-coordinate
+                    table for every callout).
+  --ocr-min-conf N  Minimum OCR confidence for --image-backend rapidocr
+                    (0.0-1.0; default 0.45). Everything at or above it is
+                    reported — no silent truncation.
   --pdf-backend B   PDF backend: pdftotext (default for text-layer PDFs),
                     poppler (structure from poppler alone: headings,
                     lists, tables, header/footer — no extra installs),
@@ -593,6 +603,7 @@ PDF_BACKEND="${DOCPARSE_PDF_BACKEND:-}"
 PAGES_SPEC="${DOCPARSE_PAGES:-}"
 MAX_TABLE_ROWS="${DOCPARSE_MAX_TABLE_ROWS:-}"
 IMAGE_BACKEND="${DOCPARSE_IMAGE_BACKEND:-}"
+OCR_MIN_CONF="${DOCPARSE_OCR_MIN_CONF:-}"
 AI_RESOLUTION="${DOCPARSE_AI_RESOLUTION:-}"
 EXTRA_FLAGS=()
 DEEP_REQUESTED=false
@@ -824,17 +835,25 @@ while [ $# -gt 0 ]; do
       ;;
     --image-backend)
       if [ $# -lt 2 ]; then
-        echo "Error: --image-backend requires ai or local" >&2
+        echo "Error: --image-backend requires ai, local, or rapidocr" >&2
         exit 2
       fi
       IMAGE_BACKEND="$2"
       case "$IMAGE_BACKEND" in
-        ai|local) ;;
+        ai|local|rapidocr) ;;
         *)
-          echo "Error: --image-backend must be ai or local (got: $IMAGE_BACKEND)" >&2
+          echo "Error: --image-backend must be ai, local, or rapidocr (got: $IMAGE_BACKEND)" >&2
           exit 2
           ;;
       esac
+      shift 2
+      ;;
+    --ocr-min-conf)
+      if [ $# -lt 2 ] || ! [[ "$2" =~ ^[0-9]*\.?[0-9]+$ ]]; then
+        echo "Error: --ocr-min-conf requires a number between 0.0 and 1.0 (e.g. --ocr-min-conf 0.45)" >&2
+        exit 2
+      fi
+      OCR_MIN_CONF="$2"
       shift 2
       ;;
     --ai-resolution)
@@ -1044,7 +1063,17 @@ for f in "${RESOLVED_FILES[@]}"; do
       NEEDS_PROCESS=true
       ;;
     png|jpg|jpeg|gif|bmp|webp|tiff)
-      if [ "$IMAGE_BACKEND" = "local" ]; then
+      if [ "$IMAGE_BACKEND" = "local" ] || [ "$IMAGE_BACKEND" = "rapidocr" ]; then
+        NEEDS_PROCESS=true
+      else
+        NEEDS_AI=true
+      fi
+      ;;
+    # .tif: same handling as the image group above (it is only listed there
+    # as tiff). Without this, a .tif blueprint with a local image backend was
+    # granted AI caps but not Process, and the parse died at the first exec.
+    tif)
+      if [ "$IMAGE_BACKEND" = "local" ] || [ "$IMAGE_BACKEND" = "rapidocr" ]; then
         NEEDS_PROCESS=true
       else
         NEEDS_AI=true
@@ -1058,7 +1087,7 @@ for f in "${RESOLVED_FILES[@]}"; do
         NEEDS_PROCESS=true
       fi
       ;;
-    png|jpg|jpeg|gif|bmp|webp|tiff|tif|mp3|wav|ogg|flac|mp4|mov|avi|mkv)
+    png|jpg|jpeg|gif|bmp|webp|tiff|mp3|wav|ogg|flac|mp4|mov|avi|mkv)
       NEEDS_AI=true
       ;;
   esac
@@ -1213,6 +1242,9 @@ if [ -n "$MAX_TABLE_ROWS" ]; then
 fi
 if [ -n "$IMAGE_BACKEND" ]; then
   ENV_PREFIX+=(DOCPARSE_IMAGE_BACKEND="$IMAGE_BACKEND")
+fi
+if [ -n "$OCR_MIN_CONF" ]; then
+  ENV_PREFIX+=(DOCPARSE_OCR_MIN_CONF="$OCR_MIN_CONF")
 fi
 if [ -n "$AI_RESOLUTION" ]; then
   ENV_PREFIX+=(DOCPARSE_AI_RESOLUTION="$AI_RESOLUTION")

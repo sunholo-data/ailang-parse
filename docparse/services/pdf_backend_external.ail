@@ -33,7 +33,7 @@ module docparse/services/pdf_backend_external
 -- (fileExists + assetPath); every caller — the orchestrator's full ladder —
 -- already declared {FS, Process}.
 
-import std/json (decode, getArray, getString, getInt, getBool, getNumber, getObject, asString, asArray, asNumber, getOr)
+import std/json (decode, encode, getArray, getString, getInt, getBool, getNumber, getObject, asString, asArray, asNumber, getOr)
 import std/option (Some, None, getOrElse)
 import std/list (map, any, length as listLength)
 import std/result (Result, Ok, Err)
@@ -110,9 +110,12 @@ pure func adapterAsset() -> string = "pdf_backends/adapter.py"
 
 -- Python distributions a backend needs in the ephemeral `--no-project` env.
 -- pdftotext and words shell out to poppler and need only the stdlib.
+-- rapidocr is rapidocr-onnxruntime: PP-OCRv4 weights ship inside the wheel
+-- (~36 MiB in all, no PyTorch), so an OCR run needs no network.
 pure func backendWithArgs(backend: string) -> [string] =
   if backend == "docling" || backend == "docling-pages" || backend == "docling-image" then ["--with", "docling"]
   else if backend == "liteparse" then ["--with", "liteparse"]
+  else if backend == "rapidocr" then ["--with", "rapidocr-onnxruntime"]
   else []
 
 -- Runtime layout for the adapter: its path, and the uv arguments that
@@ -437,6 +440,26 @@ export pure func pdfTextLayerVerdictShape(src: string) -> string
 export pure func decodeAdapterDoc(doc: Json) -> ExternalDocResult =
   decodeAdapterDocPages(doc, false)
 
+-- =====================================================================
+-- Raster OCR audit (docparse-ocr/v1) — the rapidocr image backend
+-- =====================================================================
+
+-- The adapter's "ocr" object (backend rapidocr): every text callout found on
+-- a raster image with its position in the ORIGINAL image's pixels (x, y, w,
+-- h), rotation (0 or 90 degrees) and detector confidence, plus the minimum
+-- confidence it was read at. It is carried verbatim inside a
+-- docparse-ocr/v1 section's fenced JSON block — no field is dropped or
+-- reformatted, and nothing above the adapter's minimum confidence is
+-- truncated. An adapter JSON without an "ocr" key decodes exactly as before.
+export pure func ocrSection(doc: Json) -> [Block] =
+  match getObject(doc, "ocr") {
+    None => [],
+    Some(ocr) => [mkSection("docparse-ocr/v1", [
+      mkHeading("OCR text (docparse-ocr/v1)", 2),
+      mkText(encode(ocr), "code:json", 0)
+    ])]
+  }
+
 -- Same, keeping page boundaries when `keepPages`: every block's adapter
 -- `page` tag starts a new page when it changes, and each page is preceded by
 -- an empty "page-break" section named by its page number — the marker the
@@ -447,7 +470,11 @@ export pure func decodeAdapterDocPages(doc: Json, keepPages: bool) -> ExternalDo
   let blocks = if keepPages then decodeBlocksPaged(blocksArr, 0) else decodeBlocks(blocksArr);
   let metaJson = getOr(doc, "metadata", doc);
   let meta = decodeMetadata(metaJson);
-  {metadata: meta, blocks: blocks, textLayer: decodeTextLayer(doc)}
+  -- A raster-OCR backend (rapidocr) appends its docparse-ocr/v1 audit after
+  -- the blocks it emitted; every other adapter JSON has no "ocr" key and
+  -- decodes byte-identically to before.
+  let allBlocks = blocks ++ ocrSection(doc);
+  {metadata: meta, blocks: allBlocks, textLayer: decodeTextLayer(doc)}
 }
 
 -- =====================================================================

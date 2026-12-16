@@ -1001,7 +1001,8 @@ func orchDwg(filepath: string) -> Result[ParseOutcome, AIError] ! {FS, Process} 
   }
 }
 
-func orchImageLocal(filepath: string, ext: string, opts: ParseOptions) -> Result[ParseOutcome, AIError] ! {FS, Process} = {
+func orchImageLocal(filepath: string, ext: string, opts: ParseOptions, backend: string)
+    -> Result[ParseOutcome, AIError] ! {FS, Process} = {
   let mime = orchImageMime(ext);
   let dims = match readFileBase64(filepath) {
     Ok(b64) => imagePixelSize(b64, mime),
@@ -1014,16 +1015,16 @@ func orchImageLocal(filepath: string, ext: string, opts: ParseOptions) -> Result
       [simpleCell("Dimensions"), simpleCell("${show(dims.w)} × ${show(dims.h)} px")]
     ], [simpleCell("Property"), simpleCell("Value")])
   ]);
-  match parsePdfViaBackend("docling-image", filepath, opts.projectRoot) {
+  match parsePdfViaBackend(backend, filepath, opts.projectRoot) {
     Ok(res) => {
       let blocks = dimTable :: res.blocks;
       Ok(mkOutcome("image", filepath, { emptyMetadata() | pageCount: 1 }, blocks,
-        ["Parsed image (local/docling): ${show(countBlocks(blocks))} blocks (${show(dims.w)}×${show(dims.h)})"], [], 0))
+        ["Parsed image (local/${backend}): ${show(countBlocks(blocks))} blocks (${show(dims.w)}×${show(dims.h)})"], [], 0))
     },
     Err(_) =>
       Ok(mkOutcome("image", filepath, { emptyMetadata() | pageCount: 1 }, [dimTable],
         ["Parsed image metadata only (${show(dims.w)}×${show(dims.h)})"],
-        ["Local docling OCR not installed or found no text (run: docparse --install-backends); emitted image dimensions only"], 0))
+        ["Local OCR backend '${backend}' not installed or found no text (run: docparse --install-backends); emitted image dimensions only"], 0))
   }
 }
 
@@ -1061,8 +1062,10 @@ export func parseDocument(filepath: string, opts: ParseOptions)
   else if format == "zip" && opts.deep then orchZipDeep(filepath, opts)
   else if format == "image" then
     if getEnvOr("DOCPARSE_IMAGE_BACKEND", "ai") == "local"
-    then orchImageLocal(filepath, ext, opts)
-    else Ok(orchMedia(filepath, "image", parseDocumentImage(filepath, orchImageMime(ext))))
+      then orchImageLocal(filepath, ext, opts, "docling-image")
+      else if getEnvOr("DOCPARSE_IMAGE_BACKEND", "ai") == "rapidocr"
+        then orchImageLocal(filepath, ext, opts, "rapidocr")
+        else Ok(orchMedia(filepath, "image", parseDocumentImage(filepath, orchImageMime(ext))))
   else if format == "audio" then Ok(orchMedia(filepath, "audio", parseAudio(filepath, orchAudioMime(ext))))
   else if format == "video" then Ok(orchMedia(filepath, "video", parseVideo(filepath, orchVideoMime(ext))))
   else match parseDocumentPure(filepath, opts) {

@@ -1770,6 +1770,198 @@ def _picture_pages(pdf: Path) -> set[int] | None:
     return {p for p, area in covered.items() if sizes.get(p) and area >= _TL_SCAN_COVER * sizes[p]}
 
 
+# ---------------------------------------------------------------------------
+# rapidocr: offline raster OCR with pixel coordinates (docparse-ocr/v1)
+# ---------------------------------------------------------------------------
+#
+# Backend "rapidocr" reads a raster drawing (.png/.jpg — a scanned blueprint
+# whose DXF was never exported) and returns every text callout with its
+# position in the ORIGINAL image: (x, y, w, h), rotation (0 or 90 degrees)
+# and detector confidence. PP-OCRv4 weights ship inside the
+# rapidocr-onnxruntime wheel (~36 MiB in all, no PyTorch — docling-image
+# pulls >1.5 GiB), so a run is fully offline: UV_OFFLINE=1 stays offline,
+# no weights download at runtime.
+#
+# Small 8pt callouts survive because a large sheet is read TWICE: once whole,
+# once as 3x2 overlapping tiles (128 px overlap). A callout the whole-sheet
+# pass reads fragmented is read whole by the tile centred on it (measured on
+# a 1600x1100 raster blueprint: 156 -> 222 lines, +42% recall, and clean full
+# phrases like STRUCTURAL GRID DIMENSIONS TO COLUMN CENTRELINES, POWER
+# DISTRIBUTION UNIT, CRAH UNIT). Tile-local detections are mapped back to
+# full-image pixel coordinates, then seam duplicates are merged.
+#
+# Seam dedup: the same callout is often read by both the whole sheet and a
+# tile, and by two overlapping tiles. Two detections are the same callout
+# when their boxes overlap heavily (IoA = intersection / smaller area >= 0.8)
+# AND one text contains the other; the longer text wins. This is deliberately
+# TIGHT: a genuine standalone callout that merely sits near another ("UNIT"
+# beside "CRAH UNIT", a grid line "1") keeps its own row, because its box
+# does not cover the other callout's.
+
+_RAPID_TILE_MAX_EDGE = 1400        # long edge past which a sheet is also tiled
+_RAPID_TILE_MAX_AREA = 1_500_000   # ... or area past which
+_RAPID_TILE_COLS = 3
+_RAPID_TILE_ROWS = 2
+_RAPID_TILE_OVERLAP = 128          # px shared between neighbouring tiles
+_RAPID_CROP_PAD = 24               # padding around a box in the suggested crop
+_RAPID_MIN_CONF_DEFAULT = 0.45     # also the CLI's --ocr-min-conf default
+
+
+def _rapid_ranges(size: int, n: int, overlap: int) -> list[tuple[int, int]]:
+    """n ranges over [0, size), each widened by `overlap` px and clamped."""
+    step = size / n
+    out: list[tuple[int, int]] = []
+    for i in range(n):
+        lo = max(0, int(i * step - overlap))
+        hi = min(size, int((i + 1) * step + overlap))
+        if hi > lo:
+            out.append((lo, hi))
+    return out
+
+
+def _rapid_geometry(box, ox: int, oy: int) -> dict:
+    """A rapidocr detection box (4 [x, y] points, tile-local) -> full-image
+    {x, y, w, h, angle}. Coordinates are axis-aligned in the ORIGINAL image's
+    pixels. angle is 0, or 90 when the text runs vertically (the box's long
+    edge is nearer vertical than horizontal)."""
+    pts = [(float(p[0]) + ox, float(p[1]) + oy) for p in box]
+    x0 = min(p[0] for p in pts)
+    x1 = max(p[0] for p in pts)
+    y0 = min(p[1] for p in pts)
+    y1 = max(p[1] for p in pts)
+    e1 = math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
+    e2 = math.hypot(pts[2][0] - pts[1][0], pts[2][1] - pts[1][1])
+    if e1 >= e2:
+        dx, dy = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
+    else:
+        dx, dy = pts[2][0] - pts[1][0], pts[2][1] - pts[1][1]
+    angle = 90 if abs(dy) > abs(dx) else 0
+    return {"x": int(round(x0)), "y": int(round(y0)),
+            "w": int(round(x1 - x0)), "h": int(round(y1 - y0)), "angle": angle}
+
+
+def _rapid_iou_small(a: dict, b: dict) -> float:
+    """IoA: intersection over the SMALLER box's area. 1.0 when one box
+    covers the other, 0 when they do not touch."""
+    ix = max(0, min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"]))
+    iy = max(0, min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"]))
+    small = min(a["w"] * a["h"], b["w"] * b["h"])
+    return (ix * iy) / small if small > 0 else 0.0
+
+
+def _rapid_same_callout(a: dict, b: dict) -> bool:
+    ta, tb = a["text"].lower(), b["text"].lower()
+    return _rapid_iou_small(a, b) >= 0.8 and (ta in tb or tb in ta)
+
+
+def _rapid_dedup(dets: list[dict]) -> list[dict]:
+    """Merge seam duplicates (same callout read twice): keep the detection
+    with the longer string — higher confidence on exact text ties. A
+    detection no kept detection matches survives untouched."""
+    keep: list[dict] = []
+    for d in dets:
+        dup_of = [k for k in keep if _rapid_same_callout(k, d)]
+        if not dup_of:
+            keep.append(d)
+            continue
+        best = max(dup_of + [d], key=lambda k: (len(k["text"]), k["conf"]))
+        if best is d:
+            for k in dup_of:
+                keep.remove(k)
+            keep.append(d)
+        # else: d is subsumed by a kept longer reading; drop it
+    return keep
+
+
+def run_rapidocr(img_path: Path) -> dict:
+    """Raster OCR via rapidocr-onnxruntime (PP-OCRv4, offline): the whole
+    sheet plus 3x2 overlapping tiles for large sheets, all detections mapped
+    back to original-image pixel coordinates. Blocks are one table (text, x,
+    y, w, h, angle, conf, suggested view_image crop box); the docparse-ocr/v1
+    audit — every detection verbatim, none truncated above the confidence
+    floor — travels as the top-level "ocr" object, which pdf_backend_external
+    turns into the docparse-ocr/v1 JSON section."""
+    import os
+    try:
+        import cv2
+        from rapidocr_onnxruntime import RapidOCR
+    except ImportError as e:
+        raise RuntimeError(
+            "rapidocr is not installed: pip install rapidocr-onnxruntime "
+            "(PP-OCRv4 weights ship in the wheel; no network needed)"
+        ) from e
+
+    img = cv2.imread(str(img_path))
+    if img is None:
+        raise RuntimeError(f"unreadable image: {img_path.name}")
+    height, width = img.shape[:2]
+
+    min_conf = _RAPID_MIN_CONF_DEFAULT
+    raw = os.environ.get("DOCPARSE_OCR_MIN_CONF", "").strip()
+    if raw:
+        try:
+            min_conf = float(raw)
+        except ValueError:
+            pass
+    min_conf = min(max(min_conf, 0.0), 1.0)
+
+    engine = RapidOCR()
+
+    def scan(crop, ox: int, oy: int) -> list[dict]:
+        result, _ = engine(crop)
+        out: list[dict] = []
+        if result:
+            for box, text, score in result:
+                text = " ".join(str(text).split()).replace("|", "/")
+                if not text:
+                    continue
+                score = float(score)
+                if score < min_conf:
+                    continue
+                det = _rapid_geometry(box, ox, oy)
+                det["text"] = text
+                det["conf"] = round(score, 3)
+                out.append(det)
+        return out
+
+    dets = scan(img, 0, 0)
+    tiles: list[dict] = []
+    if max(width, height) > _RAPID_TILE_MAX_EDGE or width * height > _RAPID_TILE_MAX_AREA:
+        for oy0, oy1 in _rapid_ranges(height, _RAPID_TILE_ROWS, _RAPID_TILE_OVERLAP):
+            for ox0, ox1 in _rapid_ranges(width, _RAPID_TILE_COLS, _RAPID_TILE_OVERLAP):
+                tiles.append({"x": ox0, "y": oy0, "w": ox1 - ox0, "h": oy1 - oy0})
+                dets.extend(scan(img[oy0:oy1, ox0:ox1], ox0, oy0))
+    dets = _rapid_dedup(dets)
+    dets.sort(key=lambda d: (d["y"], d["x"]))
+
+    rows = []
+    for d in dets:
+        cx = max(0, d["x"] - _RAPID_CROP_PAD)
+        cy = max(0, d["y"] - _RAPID_CROP_PAD)
+        cw = min(width, d["x"] + d["w"] + _RAPID_CROP_PAD) - cx
+        ch = min(height, d["y"] + d["h"] + _RAPID_CROP_PAD) - cy
+        rows.append([d["text"], str(d["x"]), str(d["y"]), str(d["w"]), str(d["h"]),
+                     str(d["angle"]), f"{d['conf']:.3f}",
+                     f"view_image {cx},{cy},{cw},{ch}"])
+    table = _table(rows, ["text", "x", "y", "w", "h", "angle", "conf", "crop box"],
+                   caption="docparse-ocr/v1 detections")
+
+    ocr = {
+        "version": "docparse-ocr/v1",
+        "backend": "rapidocr",
+        "width": width,
+        "height": height,
+        "minConf": min_conf,
+        "detections": dets,
+    }
+    if tiles:
+        ocr["tiles"] = tiles
+
+    meta = _empty_meta()
+    meta["pageCount"] = 1
+    return {"metadata": meta, "blocks": [table], "ocr": ocr}
+
+
 BACKENDS = {
     "pdftotext": run_pdftotext,
     "pdftotext-paged": run_pdftotext_paged,
@@ -1779,6 +1971,7 @@ BACKENDS = {
     "docling-pages": run_docling_pages,
     "docling-image": run_docling_image,
     "liteparse": run_liteparse,
+    "rapidocr": run_rapidocr,
     "words": run_words,
 }
 

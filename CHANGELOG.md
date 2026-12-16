@@ -9,6 +9,22 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.73.0](https://github.com/sunholo-data/ailang-parse/compare/v0.72.0...v0.73.0) — 2026-12-16
+
+**Requires AILANG >= 1.0.0** (unchanged). Deterministic offline image OCR with pixel coordinates: `--image-backend rapidocr` reads raster drawings (PNG/JPG — scanned blueprints with no DXF) with PP-OCRv4 weights that ship inside the wheel, and reports every callout with its position in the original image.
+
+### Images
+
+- **New image backend `--image-backend rapidocr`** (or `DOCPARSE_IMAGE_BACKEND=rapidocr`): local, free, fully offline (~36 MiB via `rapidocr-onnxruntime`, no PyTorch — `docling-image` pulls >1.5 GiB, which exceeds offline container caps). Needs the Process capability, like `--image-backend local`.
+- **Overlapping multi-scale tiling**: large sheets (long edge > 1400 px or area > 1.5 MPx) are read whole AND as 3x2 overlapping tiles (128 px overlap), so an 8pt callout the whole-sheet pass fragments is read whole by the tile centred on it (measured on a 1600x1100 raster blueprint: 156 → 222 lines, +42% recall, and clean full phrases like "STRUCTURAL GRID DIMENSIONS TO COLUMN CENTRELINES" and "POWER DISTRIBUTION UNIT").
+- **Every detection mapped back to original-image pixels**: text, x, y, w, h, rotation (0 or 90°) and confidence — no per-tile coordinates for a caller to un-map.
+- **Tight tile-seam dedup**: two detections merge only when their boxes overlap heavily (IoA ≥ 0.8) AND one text contains the other, keeping the longer string — so a standalone callout like "UNIT" or a grid "1" near "CRAH UNIT" keeps its own row.
+- **`docparse-ocr/v1` output**: the parsed document carries a `docparse-ocr/v1` section (every detection as JSON, verbatim — nothing truncated above the confidence floor) after a compact Markdown table (text, x, y, w, h, angle, conf, suggested `view_image` crop box).
+- **`--ocr-min-conf N`** (`DOCPARSE_OCR_MIN_CONF`, default 0.45): the confidence floor; everything at or above it is reported.
+- **Offline wheel invariant**: `rapidocr-onnxruntime>=1.3.16,<1.4` pinned in both backend pyprojects — PP-OCRv4 weights are bundled, so `UV_OFFLINE=1` stays offline. The unified `rapidocr` 1.4+ line (PP-OCRv5) downloads weights at first run; pre-vendor them before upgrading.
+
+---
+
 ## [v0.72.0](https://github.com/sunholo-data/ailang-parse/compare/v0.71.0...v0.72.0) — 2026-12-15
 
 **Requires AILANG >= 1.0.0** (unchanged). DXF and IFC parsers that a person (or an agent) can check engineering work with: per-entity DXF geometry, IFC output with nothing cut off, structural checks, and world placements; DXF writer `mtext`, Windows-1252 text, rotation and linetypes; IFC writer values derived from geometry. New exported modules: `docparse/services/dxf_entities`, `step_p21`, `ifc_frames`, `ifc_geometry`, `ifc_model`, `ifc_checks`.
