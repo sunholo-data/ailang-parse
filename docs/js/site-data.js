@@ -10,7 +10,7 @@
  */
 var DP_DATA = {
   version: "0.20.0",
-  ailangVersion: "v0.64.1",
+  ailangVersion: "v1.0.0",
   pricing: {
     tiers: {
       browser: {

@@ -27,13 +27,29 @@ export type Frame = {o: Vec3, ax: Vec3, ay: Vec3, az: Vec3}
 
 export pure func vec(x: float, y: float, z: float) -> Vec3 = {x: x, y: y, z: z}
 
-export pure func add(a: Vec3, b: Vec3) -> Vec3 = {x: a.x + b.x, y: a.y + b.y, z: a.z + b.z}
+export pure func add(a: Vec3, b: Vec3) -> Vec3
+  ensures { result.x == a.x + b.x && result.y == a.y + b.y && result.z == a.z + b.z }
+{
+  {x: a.x + b.x, y: a.y + b.y, z: a.z + b.z}
+}
 
-export pure func sub(a: Vec3, b: Vec3) -> Vec3 = {x: a.x - b.x, y: a.y - b.y, z: a.z - b.z}
+export pure func sub(a: Vec3, b: Vec3) -> Vec3
+  ensures { result.x == a.x - b.x && result.y == a.y - b.y && result.z == a.z - b.z }
+{
+  {x: a.x - b.x, y: a.y - b.y, z: a.z - b.z}
+}
 
-export pure func scale(k: float, a: Vec3) -> Vec3 = {x: k * a.x, y: k * a.y, z: k * a.z}
+export pure func scale(k: float, a: Vec3) -> Vec3
+  ensures { k != 0.0 || (result.x == 0.0 && result.y == 0.0 && result.z == 0.0) }
+{
+  {x: k * a.x, y: k * a.y, z: k * a.z}
+}
 
-export pure func dot(a: Vec3, b: Vec3) -> float = a.x * b.x + a.y * b.y + a.z * b.z
+export pure func dot(a: Vec3, b: Vec3) -> float
+  ensures { result == a.x * b.x + a.y * b.y + a.z * b.z }
+{
+  a.x * b.x + a.y * b.y + a.z * b.z
+}
 
 pure func cross(a: Vec3, b: Vec3) -> Vec3 =
   {x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x}
@@ -43,13 +59,29 @@ export pure func norm(a: Vec3) -> Vec3 {
   if l > 0.0 then scale(1.0 / l, a) else a
 }
 
-export pure func identityFrame() -> Frame =
+export pure func identityFrame() -> Frame
+  ensures {
+    result.o.x == 0.0 && result.o.y == 0.0 && result.o.z == 0.0 &&
+    result.ax.x == 1.0 && result.ax.y == 0.0 && result.ax.z == 0.0 &&
+    result.ay.x == 0.0 && result.ay.y == 1.0 && result.ay.z == 0.0 &&
+    result.az.x == 0.0 && result.az.y == 0.0 && result.az.z == 1.0
+  }
+{
   {o: vec(0.0, 0.0, 0.0), ax: vec(1.0, 0.0, 0.0), ay: vec(0.0, 1.0, 0.0), az: vec(0.0, 0.0, 1.0)}
+}
 
 -- The linear part of a frame applied to a vector.
-export pure func turn(f: Frame, v: Vec3) -> Vec3 = add(add(scale(v.x, f.ax), scale(v.y, f.ay)), scale(v.z, f.az))
+export pure func turn(f: Frame, v: Vec3) -> Vec3
+  ensures { not (v.x == 0.0 && v.y == 0.0 && v.z == 0.0) || (result.x == 0.0 && result.y == 0.0 && result.z == 0.0) }
+{
+  add(add(scale(v.x, f.ax), scale(v.y, f.ay)), scale(v.z, f.az))
+}
 
-export pure func applyFrame(f: Frame, p: Vec3) -> Vec3 = add(f.o, turn(f, p))
+export pure func applyFrame(f: Frame, p: Vec3) -> Vec3
+  ensures { not (p.x == 0.0 && p.y == 0.0 && p.z == 0.0) || (result.x == f.o.x && result.y == f.o.y && result.z == f.o.z) }
+{
+  add(f.o, turn(f, p))
+}
 
 -- `inner` expressed in `outer`'s parent: outer after inner.
 export pure func compose(outer: Frame, inner: Frame) -> Frame =

@@ -93,7 +93,11 @@ pure func argChar(st: ArgSt, c: string) -> ArgSt =
   else if c == ")" then {st | depth: if st.depth > 0 then st.depth - 1 else 0}
   else st
 
-pure func nonNeg(n: int) -> int = if n < 0 then 0 else n
+pure func nonNeg(n: int) -> int
+  ensures { result >= 0 && (n < 0 || result == n) }
+{
+  if n < 0 then 0 else n
+}
 
 -- The string/paren state after one comma-free piece. Only a piece with both
 -- a quote and a parenthesis is walked character by character.
@@ -170,7 +174,11 @@ pure func stepLexChar(st: LexSt, c: string) -> LexSt =
   else if c == "\r" || c == "\n" then { st | prev: " ", buf: " " :: st.buf }
   else { st | prev: c, buf: c :: st.buf }
 
-pure func lexClean(st: LexSt) -> bool = not st.inStr && st.commentDepth == 0 && st.buf == []
+pure func lexClean(st: LexSt) -> bool
+  ensures { not result || (not st.inStr && st.commentDepth == 0) }
+{
+  not st.inStr && st.commentDepth == 0 && listLength(st.buf) == 0
+}
 
 pure func spaced(s: string) -> string = replace(replace(s, "\r", " "), "\n", " ")
 

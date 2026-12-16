@@ -120,6 +120,7 @@ MODULES=(
   "services/markdown_table.ail"
   "services/markdown_parser.ail"
   "services/rtf_parser.ail"
+  "services/dxf_text.ail"
   "services/dxf_parser.ail"
   "services/ply_parser.ail"
   "services/idf_parser.ail"

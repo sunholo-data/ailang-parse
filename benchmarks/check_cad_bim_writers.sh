@@ -150,6 +150,39 @@ for ifc in "${ifcs[@]}"; do
   fi
 done
 
+echo "IFC: faulty parser fixture fires all 8 structural and consistency checks"
+faulty_ifc="$ROOT/data/test_files/ifc/faulty/all_eight_checks.ifc"
+if [ -f "$faulty_ifc" ]; then
+  if log=$("$ROOT/bin/docparse" "$faulty_ifc" --output-dir "$OUT/parsed-faulty" 2>&1) && [ -f "$OUT/parsed-faulty/all_eight_checks.ifc.json" ]; then
+    if python3 - "$OUT/parsed-faulty/all_eight_checks.ifc.json" <<'PY'
+import json, sys
+warnings = json.load(open(sys.argv[1]))["warnings"]
+want = [
+    "IFC check failed: GlobalIds are unique:",
+    "IFC check failed: GlobalIds are 22 characters of IFC base64, the first 0-3:",
+    "IFC check failed: Products have an ObjectPlacement (spatial elements, and anything with a Representation):",
+    "IFC check failed: ObjectPlacement is an IfcObjectPlacement:",
+    "IFC check failed: Representation is an IfcProductDefinitionShape:",
+    "IFC check failed: Spatial elements are reached from the project through IfcRelAggregates:",
+    "IFC consistency: No spatial element lacks property sets that others of its class have:",
+    "IFC consistency: A property (set and name) has one value type:",
+]
+missing = [w for w in want if not any(x.startswith(w) for x in warnings)]
+if missing:
+    print("missing warnings:\n  " + "\n  ".join(missing), file=sys.stderr)
+    print("got warnings:\n  " + "\n  ".join(warnings), file=sys.stderr)
+    sys.exit(1)
+PY
+    then
+      ok "all_eight_checks: all 8 structural and consistency warnings fired"
+    else
+      bad "all_eight_checks: expected warnings missing"
+    fi
+  else
+    bad "all_eight_checks: parser failed" "$log"
+  fi
+fi
+
 echo "IFC: ifcopenshell open + validate + tessellate"
 if [ ${#pairs[@]} -gt 0 ]; then
   if (cd "$ROOT" && uv run --quiet --no-project --with ifcopenshell==0.9.0.post1 --with pytest \
