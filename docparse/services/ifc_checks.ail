@@ -51,11 +51,17 @@ export pure func guidProblem(g: string) -> string
 
 pure func gidOf(o: IfcObj) -> string = decodeStepString(nthStr(o.args, 0))
 
-pure func check(name: string, problems: [string], entities: [int]) -> Check =
+pure func check(name: string, problems: [string], entities: [int]) -> Check
+  ensures { result.structural == true && result.name == name }
+{
   {name: name, structural: true, problems: problems, entities: entities}
+}
 
-pure func note(name: string, problems: [string], entities: [int]) -> Check =
+pure func note(name: string, problems: [string], entities: [int]) -> Check
+  ensures { result.structural == false && result.name == name }
+{
   {name: name, structural: false, problems: problems, entities: entities}
+}
 
 -- ---------------------------------------------------------------------
 -- GlobalIds
@@ -135,7 +141,11 @@ pure func wrongRef(ix: IfcIndex, name: string, attr: string, at: int, ok: string
 -- Spatial structure
 -- ---------------------------------------------------------------------
 
-pure func spatialChild(k: string) -> bool = isSpatialKind(k) && k != "IFCPROJECT"
+pure func spatialChild(k: string) -> bool
+  ensures { k != "IFCPROJECT" || result == false }
+{
+  isSpatialKind(k) && k != "IFCPROJECT"
+}
 
 -- Why `id` is not reached from a project through aggregation; "" if it is.
 pure func unreachedWhy(ix: IfcIndex, id: int, depth: int) -> string =

@@ -218,15 +218,41 @@ pure func itemsHull(f: P21File, ids: [int], depth: int) -> Result[Hull, string] 
 -- Boxes
 -- =====================================================================
 
-pure func minF(a: float, b: float) -> float = if a < b then a else b
+pure func minF(a: float, b: float) -> float
+  ensures { result <= a && result <= b && (result == a || result == b) }
+{
+  if a < b then a else b
+}
 
-pure func maxF(a: float, b: float) -> float = if a > b then a else b
+pure func maxF(a: float, b: float) -> float
+  ensures { result >= a && result >= b && (result == a || result == b) }
+{
+  if a > b then a else b
+}
 
-pure func boxPlus(a: Box, b: Box) -> Box =
+pure func boxPlus(a: Box, b: Box) -> Box
+  ensures {
+    result.lo.x <= a.lo.x && result.lo.x <= b.lo.x &&
+    result.lo.y <= a.lo.y && result.lo.y <= b.lo.y &&
+    result.lo.z <= a.lo.z && result.lo.z <= b.lo.z &&
+    result.hi.x >= a.hi.x && result.hi.x >= b.hi.x &&
+    result.hi.y >= a.hi.y && result.hi.y >= b.hi.y &&
+    result.hi.z >= a.hi.z && result.hi.z >= b.hi.z
+  }
+{
   {lo: vec(minF(a.lo.x, b.lo.x), minF(a.lo.y, b.lo.y), minF(a.lo.z, b.lo.z)),
    hi: vec(maxF(a.hi.x, b.hi.x), maxF(a.hi.y, b.hi.y), maxF(a.hi.z, b.hi.z))}
+}
 
-pure func pointBox(p: Vec3) -> Box = {lo: p, hi: p}
+pure func pointBox(p: Vec3) -> Box
+  ensures {
+    result.lo.x == p.x && result.hi.x == p.x &&
+    result.lo.y == p.y && result.hi.y == p.y &&
+    result.lo.z == p.z && result.hi.z == p.z
+  }
+{
+  {lo: p, hi: p}
+}
 
 -- An ellipse's box: centre +- the length of each axis's row.
 pure func discBox(d: Disc) -> Box {
