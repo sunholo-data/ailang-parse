@@ -110,21 +110,38 @@ pure func adapterAsset() -> string = "pdf_backends/adapter.py"
 
 -- Python distributions a backend needs in the ephemeral `--no-project` env.
 -- pdftotext and words shell out to poppler and need only the stdlib.
-pure func backendWithArgs(backend: string) -> [string] =
+pure func backendWithArgs(backend: string) -> [string]
+  tests [
+    ("docling", ["--with", "docling"]),
+    ("docling-image", ["--with", "docling"]),
+    ("rapidocr-image", ["--with", "rapidocr-onnxruntime", "--with", "pillow"]),
+    ("liteparse", ["--with", "liteparse"]),
+    ("pdftotext", [])
+  ]
+{
   if backend == "docling" || backend == "docling-pages" || backend == "docling-image" then ["--with", "docling"]
+  else if backend == "rapidocr-image" then ["--with", "rapidocr-onnxruntime", "--with", "pillow"]
   else if backend == "liteparse" then ["--with", "liteparse"]
+  else []
+}
+
+-- Lightweight ephemeral deps added even under `--project` (rapidocr-onnxruntime
+-- is ~35 MiB with bundled PP-OCRv4 weights and works offline once cached, without
+-- requiring --install-backends or PyTorch).
+pure func projectExtraWithArgs(backend: string) -> [string] =
+  if backend == "rapidocr-image" then ["--with", "rapidocr-onnxruntime", "--with", "pillow"]
   else []
 
 -- Runtime layout for the adapter: its path, and the uv arguments that
 -- precede `python <adapter>`. Priority order at the top of this file.
 func backendLayout(projectRoot: string, backend: string) -> {adapter: string, uvArgs: [string]} ! {FS} =
   if strLength(projectRoot) > 0
-    then {adapter: adapterPath(projectRoot), uvArgs: ["run", "--project", backendProject(projectRoot)]}
+    then {adapter: adapterPath(projectRoot), uvArgs: ["run", "--project", backendProject(projectRoot)] ++ projectExtraWithArgs(backend)}
   else if fileExists(adapterPath(""))
-    then {adapter: adapterPath(""), uvArgs: ["run", "--project", backendProject("")]}
+    then {adapter: adapterPath(""), uvArgs: ["run", "--project", backendProject("")] ++ projectExtraWithArgs(backend)}
   else match assetPath(adapterPackage(), adapterAsset()) {
     Ok(p) => {adapter: p, uvArgs: ["run", "--no-project"] ++ backendWithArgs(backend)},
-    Err(_) => {adapter: adapterPath(""), uvArgs: ["run", "--project", backendProject("")]}
+    Err(_) => {adapter: adapterPath(""), uvArgs: ["run", "--project", backendProject("")] ++ projectExtraWithArgs(backend)}
   }
 
 -- Decode a single JSON block. Unknown "kind" values fall back to TextBlock.
@@ -169,6 +186,12 @@ pure func decodeInnerBlock(j: Json) -> Block = {
       then levels else [];
     mkListNested(items, getOrElse(getBool(j, "ordered"), false), [], keptLevels)
   }
+  else if kind == "section" then {
+    let skind = getOrElse(getString(j, "sectionKind"), getOrElse(getString(j, "label"), "section"));
+    let sname = getOrElse(getString(j, "name"), getOrElse(getString(j, "schema"), ""));
+    let inner = decodeBlocks(getOrElse(getArray(j, "blocks"), []));
+    if strLength(sname) > 0 then mkNamedSection(skind, sname, inner) else mkSection(skind, inner)
+  }
   else if kind == "image" then
     mkImageFull(getOrElse(getString(j, "data"), ""),
                 getOrElse(getString(j, "description"), ""),
@@ -209,6 +232,7 @@ export pure func pdfBackendDecodeShape(src: string) -> string
     ("{\"kind\":\"text\",\"text\":\"Acme\",\"region\":\"footer\",\"page\":3}", "section:footer[text:Acme:runs=0]"),
     ("{\"kind\":\"heading\",\"text\":\"Intro\",\"level\":3,\"region\":\"body\"}", "heading:3:Intro"),
     ("{\"kind\":\"text\",\"text\":\"site\",\"runs\":[{\"text\":\"site\",\"href\":\"https://x.test\",\"bold\":true}]}", "text:site:runs=1:https://x.test:true"),
+    ("{\"kind\":\"section\",\"label\":\"ocr_boxes\",\"schema\":\"docparse-ocr/v1\",\"blocks\":[{\"kind\":\"heading\",\"text\":\"A-101.png\",\"level\":1}]}", "section:ocr_boxes:docparse-ocr/v1[heading:1:A-101.png]"),
     ("{\"kind\":\"text\",\"text\":\"plain\"}", "text:plain:runs=0")
   ]
 {
@@ -222,7 +246,9 @@ pure func pdfBackendBlockShape(b: Block) -> string =
   match b {
     ListBlock(l) => "list:${show(listLength(l.items))}:${show(l.ordered)}:${show(listLength(l.itemLevels))}",
     ImageBlock(i) => "image:${i.mime}:${show(i.width)}x${show(i.height)}",
-    SectionBlock(s) => "section:${s.kind}[${join(",", map(pdfBackendBlockShape, s.blocks))}]",
+    SectionBlock(s) =>
+      let head = if strLength(s.name) > 0 then "${s.kind}:${s.name}" else s.kind in
+      "section:${head}[${join(",", map(pdfBackendBlockShape, s.blocks))}]",
     HeadingBlock(h) => "heading:${show(h.level)}:${h.text}",
     TextBlock(t) => match t.runs {
       [] => "text:${t.text}:runs=0",

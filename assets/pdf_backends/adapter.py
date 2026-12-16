@@ -48,6 +48,7 @@ import contextlib
 import html
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -476,6 +477,276 @@ def run_docling_image(img_path: Path) -> dict:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+_RAPIDOCR_TILE_THRESHOLD = 900
+_RAPIDOCR_TILE_OVERLAP = 128
+_RAPIDOCR_CROP_PAD = 200
+_RAPIDOCR_DEFAULT_MIN_CONF = 0.45
+_RAPIDOCR_IOU_DEDUP = 0.5
+_RAPIDOCR_IOA_SEAM_DEDUP = 0.8
+
+
+def _parse_ocr_min_conf(raw: str | None) -> float:
+    if raw is None or not str(raw).strip():
+        return _RAPIDOCR_DEFAULT_MIN_CONF
+    try:
+        val = float(str(raw).strip())
+        if math.isnan(val) or math.isinf(val):
+            return _RAPIDOCR_DEFAULT_MIN_CONF
+        return max(0.0, min(1.0, val))
+    except ValueError:
+        return _RAPIDOCR_DEFAULT_MIN_CONF
+
+
+def _rapidocr_tile_boxes(width: int, height: int, overlap: int = _RAPIDOCR_TILE_OVERLAP) -> tuple[str, list[tuple[int, int, int, int]]]:
+    """Choose an overlapping tile grid for a raster sheet.
+
+    Small images (< 900 px in both dimensions) run full-sheet only (1x1).
+    Large landscape sheets use 3x2 overlapping tiles; portrait sheets use 2x3.
+    Returns (grid_label, [(x0, y0, x1, y1), ...]).
+    """
+    if width < _RAPIDOCR_TILE_THRESHOLD and height < _RAPIDOCR_TILE_THRESHOLD:
+        return "1x1", []
+    cols, rows = (3, 2) if width >= height else (2, 3)
+    half = overlap // 2
+    tiles: list[tuple[int, int, int, int]] = []
+    for r in range(rows):
+        y0 = max(0, int(r * height / rows) - (half if r > 0 else 0))
+        y1 = min(height, int((r + 1) * height / rows) + (half if r < rows - 1 else 0))
+        for c in range(cols):
+            x0 = max(0, int(c * width / cols) - (half if c > 0 else 0))
+            x1 = min(width, int((c + 1) * width / cols) + (half if c < cols - 1 else 0))
+            if x1 > x0 and y1 > y0:
+                tiles.append((x0, y0, x1, y1))
+    return f"{cols}x{rows}", tiles
+
+
+def _rapidocr_poly_angle(poly: list[list[float]], bw: int, bh: int, text: str) -> int:
+    """Estimate text orientation in degrees (snapping near-cardinal angles to 0/90/180/270)."""
+    if len(poly) >= 2:
+        dx = float(poly[1][0]) - float(poly[0][0])
+        dy = float(poly[1][1]) - float(poly[0][1])
+        if abs(dx) > 1e-6 or abs(dy) > 1e-6:
+            deg = math.degrees(math.atan2(dy, dx)) % 360.0
+            for cardinal in (0, 90, 180, 270):
+                diff = min(abs(deg - cardinal), 360.0 - abs(deg - cardinal))
+                if diff <= 15.0:
+                    ang = cardinal
+                    break
+            else:
+                ang = int(round(deg)) % 360
+        else:
+            ang = 0
+    else:
+        ang = 0
+    # RapidOCR sometimes emits axis-aligned tall boxes for 90-degree vertical labels
+    # where poly[0]->poly[1] is the short top edge (0 deg).
+    if ang in (0, 180) and bh > bw * 1.6 and len(text) >= 2:
+        return 90
+    return ang
+
+
+def _rapidocr_extract_items(
+    raw_result: Any, offset_x: int, offset_y: int, width: int, height: int, min_conf: float
+) -> list[dict]:
+    """Convert raw RapidOCR detections into full-image pixel coordinate dicts."""
+    items: list[dict] = []
+    if not raw_result:
+        return items
+    for entry in raw_result:
+        if not entry or len(entry) < 3:
+            continue
+        poly, text, conf = entry[0], entry[1], entry[2]
+        cleaned = " ".join(str(text or "").split()).strip()
+        if not cleaned:
+            continue
+        try:
+            score = float(conf)
+        except (TypeError, ValueError):
+            continue
+        if score < min_conf:
+            continue
+        if not poly or len(poly) < 4:
+            continue
+        shifted = [[float(pt[0]) + offset_x, float(pt[1]) + offset_y] for pt in poly]
+        xs = [pt[0] for pt in shifted]
+        ys = [pt[1] for pt in shifted]
+        x0 = max(0, min(width - 1, int(round(min(xs)))))
+        y0 = max(0, min(height - 1, int(round(min(ys)))))
+        x1 = max(x0 + 1, min(width, int(round(max(xs)))))
+        y1 = max(y0 + 1, min(height, int(round(max(ys)))))
+        bw = x1 - x0
+        bh = y1 - y0
+        angle = _rapidocr_poly_angle(shifted, bw, bh, cleaned)
+        items.append({
+            "text": cleaned,
+            "x": x0,
+            "y": y0,
+            "w": bw,
+            "h": bh,
+            "angle": angle,
+            "conf": round(score, 4),
+        })
+    return items
+
+
+def _rapidocr_box_overlap(a: dict, b: dict) -> tuple[float, float]:
+    """Return (IoU, IoA) between two pixel boxes {x, y, w, h}.
+
+    IoA = intersection / min(area_a, area_b) measures how completely the smaller
+    box sits inside the larger box (used for tile-seam partial-string dedup).
+    """
+    ax0, ay0, ax1, ay1 = a["x"], a["y"], a["x"] + a["w"], a["y"] + a["h"]
+    bx0, by0, bx1, by1 = b["x"], b["y"], b["x"] + b["w"], b["y"] + b["h"]
+    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+    ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0, 0.0
+    inter = (ix1 - ix0) * (iy1 - iy0)
+    area_a = max(1, a["w"] * a["h"])
+    area_b = max(1, b["w"] * b["h"])
+    union = area_a + area_b - inter
+    iou = inter / union if union > 0 else 0.0
+    ioa = inter / min(area_a, area_b)
+    return iou, ioa
+
+
+def _rapidocr_dedup(items: list[dict]) -> list[dict]:
+    """Spatially tight tile-seam deduplication.
+
+    Keeps the longer string (tie-breaking on higher confidence) when either:
+      - IoU >= 0.5 and texts match or one is a substring of the other (full-sheet vs tile), OR
+      - IoA >= 0.8 and one text is a substring/prefix of the other (clipped seam fragment).
+
+    Because IoA >= 0.8 requires >= 80% spatial containment of the smaller box inside
+    the larger box, real standalone callouts like 'UNIT' or '1' next to 'CRAH UNIT'
+    have IoA ~ 0.0 and are never dropped.
+    """
+    # Longest text first, then highest confidence, then deterministic position.
+    ordered = sorted(
+        items,
+        key=lambda d: (-len(d["text"]), -d["conf"], d["y"], d["x"], d["text"]),
+    )
+    kept: list[dict] = []
+    kept_norms: list[str] = []
+    for cand in ordered:
+        cnorm = "".join(cand["text"].lower().split())
+        duplicate = False
+        for prev, pnorm in zip(kept, kept_norms):
+            iou, ioa = _rapidocr_box_overlap(cand, prev)
+            if iou < _RAPIDOCR_IOU_DEDUP and ioa < _RAPIDOCR_IOA_SEAM_DEDUP:
+                continue
+            text_rel = (cnorm == pnorm) or (cnorm in pnorm) or (pnorm in cnorm)
+            if not text_rel:
+                continue
+            if iou >= _RAPIDOCR_IOU_DEDUP or ioa >= _RAPIDOCR_IOA_SEAM_DEDUP:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(cand)
+            kept_norms.append(cnorm)
+    # Natural reading order: top-to-bottom in 100px bands, then left-to-right.
+    kept.sort(key=lambda d: (d["y"] // 100, d["x"], d["y"], d["text"]))
+    return kept
+
+
+def _rapidocr_suggested_crop(item: dict, width: int, height: int, pad: int = _RAPIDOCR_CROP_PAD) -> str:
+    cx0 = max(0, item["x"] - pad)
+    cy0 = max(0, item["y"] - pad)
+    cx1 = min(width, item["x"] + item["w"] + pad)
+    cy1 = min(height, item["y"] + item["h"] + pad)
+    return json.dumps(
+        {"x": cx0, "y": cy0, "w": max(1, cx1 - cx0), "h": max(1, cy1 - cy0)},
+        separators=(",", ":"),
+    )
+
+
+def run_rapidocr_image(img_path: Path, min_conf: float | None = None) -> dict:
+    """Deterministic offline image OCR with pixel coordinates via rapidocr-onnxruntime.
+
+    Uses PP-OCRv4 ONNX weights bundled inside the rapidocr-onnxruntime wheel
+    (zero runtime downloads, works under UV_OFFLINE=1). Runs a full-sheet pass plus
+    overlapping multi-scale tiles (3x2 landscape / 2x3 portrait, 128 px overlap) on
+    large sheets, maps detections back into full-image pixel coordinates, deduplicates
+    with spatially tight IoU/IoA rules, and emits a docparse-ocr/v1 section + table.
+    """
+    import numpy as np
+    from PIL import Image
+    from rapidocr_onnxruntime import RapidOCR
+
+    threshold = _parse_ocr_min_conf(
+        str(min_conf) if min_conf is not None else os.environ.get("DOCPARSE_OCR_MIN_CONF")
+    )
+
+    with Image.open(img_path) as im:
+        rgb = im.convert("RGB")
+        width, height = rgb.size
+        full_arr = np.array(rgb)
+
+    engine = RapidOCR()
+    all_items: list[dict] = []
+
+    # 1. Full-sheet pass (recovers large title-block headers & labels spanning tile seams).
+    full_res, _ = engine(full_arr)
+    all_items.extend(_rapidocr_extract_items(full_res, 0, 0, width, height, threshold))
+
+    # 2. Overlapping multi-scale tile pass on large drawings.
+    tile_grid, tiles = _rapidocr_tile_boxes(width, height)
+    for x0, y0, x1, y1 in tiles:
+        tile_arr = full_arr[y0:y1, x0:x1]
+        tile_res, _ = engine(tile_arr)
+        all_items.extend(_rapidocr_extract_items(tile_res, x0, y0, width, height, threshold))
+
+    items = _rapidocr_dedup(all_items)
+
+    heading = _heading(
+        f"{img_path.name} ({width}x{height} px, rapidocr, {tile_grid}, {len(items)} callouts)",
+        1,
+    )
+    if items:
+        rows = [
+            [
+                it["text"].replace("|", "\\|"),
+                str(it["x"]),
+                str(it["y"]),
+                str(it["w"]),
+                str(it["h"]),
+                str(it["angle"]),
+                f"{it['conf']:.2f}",
+                f"`{_rapidocr_suggested_crop(it, width, height)}`",
+            ]
+            for it in items
+        ]
+        content_block = _table(
+            rows,
+            ["Text", "x", "y", "w", "h", "Angle", "Conf", "Suggested crop (`view_image`)"],
+        )
+    else:
+        content_block = _text(f"No text detected above confidence {threshold:.2f}.")
+
+    section_block = {
+        "kind": "section",
+        "label": "ocr_boxes",
+        "schema": "docparse-ocr/v1",
+        "blocks": [heading, content_block],
+    }
+
+    meta = _empty_meta()
+    meta["pageCount"] = 1
+    return {
+        "metadata": meta,
+        "ocr": {
+            "schema": "docparse-ocr/v1",
+            "width": width,
+            "height": height,
+            "image_backend": "rapidocr",
+            "tile_grid": tile_grid,
+            "min_conf": threshold,
+            "items": items,
+        },
+        "blocks": [section_block],
+    }
 
 
 def run_docling(pdf: Path) -> dict:
@@ -1778,6 +2049,7 @@ BACKENDS = {
     "docling": run_docling,
     "docling-pages": run_docling_pages,
     "docling-image": run_docling_image,
+    "rapidocr-image": run_rapidocr_image,
     "liteparse": run_liteparse,
     "words": run_words,
 }
@@ -1803,6 +2075,8 @@ def _has_substance(blocks: list[dict]) -> bool:
         if not isinstance(b, dict):
             continue
         if b.get("kind") in ("table", "list", "image"):
+            return True
+        if b.get("kind") == "section" and _has_substance(b.get("blocks") or []):
             return True
         if _PLACEHOLDER_RE.sub("", b.get("text", "")).strip():
             return True
@@ -1839,6 +2113,8 @@ def main() -> int:
             if backend == "docling-pages":
                 req_pages = [int(x.strip()) for x in pages_arg.split(",") if x.strip().isdigit()]
                 doc = run_docling_pages(pdf, req_pages)
+            elif backend == "rapidocr-image":
+                doc = run_rapidocr_image(pdf, _parse_ocr_min_conf(pages_arg) if pages_arg else None)
             else:
                 doc = BACKENDS[backend](pdf)
     except ImportError as e:
