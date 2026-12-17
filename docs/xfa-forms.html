@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Read and Fill XFA PDF Forms Without Adobe Reader — AILANG Parse</title>
+<link rel="icon" type="image/svg+xml" href="img/docparse-logo.svg">
+<meta name="description" content="Read and fill XFA PDF forms (the ones that say 'requires Adobe Reader') without Adobe. List every field with its question and options, fill from a JSON file, and keep the original bytes intact. Deterministic, offline, no AI.">
+<meta property="og:title" content="Read and Fill XFA PDF Forms Without Adobe Reader — AILANG Parse">
+<meta property="og:description" content="The PDF that only says 'Please wait... requires Adobe Reader': read every question, fill it from JSON, and open the result in Reader to sign. Offline, deterministic, no AI.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://www.sunholo.com/ailang-parse/xfa-forms.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/design-system.css">
+<link rel="stylesheet" href="css/docparse.css">
+<link rel="stylesheet" href="css/prism.css">
+<link rel="stylesheet" href="css/docs-layout.css">
+<link rel="stylesheet" href="css/components.css">
+<!-- nav:ld -->
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "AILANG Parse", "item": "https://www.sunholo.com/ailang-parse/"}, {"@type": "ListItem", "position": 2, "name": "Docs", "item": "https://www.sunholo.com/ailang-parse/docs.html"}, {"@type": "ListItem", "position": 3, "name": "Formats", "item": "https://www.sunholo.com/ailang-parse/docs.html#formats"}, {"@type": "ListItem", "position": 4, "name": "XFA PDF forms", "item": "https://www.sunholo.com/ailang-parse/xfa-forms.html"}]}</script>
+<!-- /nav:ld -->
+
+</head>
+<body>
+
+<div id="header-mount"></div>
+
+<div class="page">
+
+<!-- nav:crumbs -->
+  <nav class="dp-crumbs" aria-label="Breadcrumb"><a href="docs.html">Docs</a><span aria-hidden="true">&rsaquo;</span><a href="docs.html#formats">Formats</a><span aria-hidden="true">&rsaquo;</span><span aria-current="page">XFA PDF forms</span></nav>
+<!-- /nav:crumbs -->
+
+  <section class="hero" style="margin-bottom:32px">
+    <h1 class="reveal"><span class="dp-accent">XFA PDF forms</span>, read and filled without Adobe Reader</h1>
+    <p class="subtitle reveal reveal-delay-1">Insurers, banks, pension funds and government offices still send forms that open to a single page saying <em>&ldquo;Please wait&hellip; requires Adobe Reader&rdquo;</em>. AILANG Parse reads the form behind that page: every question, every field, every option. Then it fills the form from a JSON file of answers. It runs offline and uses no AI.</p>
+    <div class="dp-hero-ctas reveal reveal-delay-2" style="margin-top:16px;margin-bottom:0">
+      <a href="assets/health_declaration_example.pdf" download class="dp-btn dp-btn--secondary" style="font-size:12px;padding:8px 18px;text-decoration:none">Download the sample form &darr;</a>
+      <a href="assets/health_declaration_example.filled.pdf" download class="dp-btn dp-btn--ghost" style="font-size:12px;padding:8px 16px;text-decoration:none">The filled sample &darr;</a>
+      <a href="assets/health_declaration_example.answers.json" download class="dp-btn dp-btn--ghost" style="font-size:12px;padding:8px 16px;text-decoration:none">Its answers file &darr;</a>
+    </div>
+  </section>
+
+  <div class="dp-docs-layout">
+
+    <aside class="dp-docs-sidebar reveal">
+      <nav>
+        <a href="#problem" class="active">The &ldquo;Please wait&rdquo; PDF</a>
+        <a href="#read">Read the Form</a>
+        <a href="#schema">List the Fields</a>
+        <a href="#fill">Fill It</a>
+        <a href="#refusals">Wrong Answers Are Refused</a>
+        <a href="#agents">With an AI Assistant</a>
+        <a href="#limits">What It Does Not Do</a>
+        <a href="#sample">The Sample Form</a>
+      </nav>
+    </aside>
+
+    <main class="dp-docs-content">
+
+      <h2 id="problem">The &ldquo;Please wait&rdquo; PDF</h2>
+      <p>An XFA form is a PDF that carries its form as XML, written for Adobe&rsquo;s form engine. A <em>dynamic</em> XFA form has no real pages at all: Adobe Reader draws them from the XML when it opens the file. Every other viewer (Preview, Chrome, Firefox, Edge, pdf.js) and every text extractor shows only the placeholder page instead:</p>
+<pre><code class="language-bash">$ pdftotext health_declaration_example.pdf -
+The document you are trying to load requires Adobe Reader 8 or higher. You may not have the
+Adobe Reader installed or your viewing environment may not be properly configured to use</code></pre>
+      <p>The questions are all in the file, just not where a PDF reader looks. AILANG Parse finds the XFA part, follows its layout and data rules, and gives you the form. It notices the placeholder page and reports the form in its place, so you do not get a one-line document back.</p>
+
+      <h2 id="read">Read the Form</h2>
+      <p>Parse it like any other PDF:</p>
+<pre><code class="language-bash">docparse health_declaration_example.pdf --output-dir out
+  Parsed XFA form: 40 fields, 46 blocks
+⚠ PDF is a dynamic XFA form: its page is a placeholder for viewers without XFA support. The form was read from its XFA template instead.
+⚠ Form scripts were not run: 4 fields are set by a script and 16 start hidden until a script shows them (marked in --form-schema)</code></pre>
+      <p>The Markdown keeps the form&rsquo;s order and headings, shows each field with its question, and marks the sections the form shows only after a particular answer. This is the filled sample read back:</p>
+<pre><code class="language-markdown">### About you
+
+Full name: Jane Example
+
+Year of birth: 1985
+
+Age: ____
+
+&#9746; Office work
+
+&#9744; Manual or craft work
+
+Working hours: &#9673; Full time  &#9675; Part time  &#9675; Not working
+
+### 1
+
+Have you within [the period] consulted, been examined or treated by a doctor, specialist, hospital, physiotherapist, psychologist or other practitioner? Include repeat prescriptions and e-consultations.
+
+&#9675; No  &#9673; Yes
+
+*Shown by the form only for certain answers:*
+
+What was the condition or reason?: Sprained ankle (sports injury)
+
+Do you still have symptoms or treatment?: &#9673; No  &#9675; Yes</code></pre>
+      <p>Two things in that output come from the form&rsquo;s scripts, which AILANG Parse does not run. <code>[the period]</code> is a value a script writes into the question text when Reader opens the form; the placeholder shows where it goes. <code>Age</code> is blank because a script works it out from the year of birth.</p>
+
+      <h2 id="schema">List the Fields</h2>
+      <p><code>--form-schema</code> prints every field you can fill as JSON: its path, its type, the question it belongs to and the values it accepts.</p>
+<pre><code class="language-bash">docparse health_declaration_example.pdf --form-schema</code></pre>
+<pre><code class="language-json">{"path": "form1[0].side1[0].sub_Q1[0].rbt_Answer[0]",
+ "kind": "radio",
+ "caption": "",
+ "context": "1 / Have you within [the period] consulted, been examined or treated by a doctor, ...",
+ "options": ["No=No", "Yes=Yes"],
+ "dataPath": "form1[0].q_doctor[0].answer[0]",
+ "computed": false,
+ "conditional": false}
+
+{"path": "form1[0].side1[0].sub_Q1_yes[0].fld_Condition[0]",
+ "kind": "text",
+ "caption": "What was the condition or reason?",
+ "options": [],
+ "computed": false,
+ "conditional": true}</code></pre>
+      <table class="dp-config-table">
+        <thead><tr><th>Key</th><th>What it tells you</th></tr></thead>
+        <tbody>
+          <tr><td><code>path</code></td><td>The field&rsquo;s full name in the form. Use it as the key in your answers file.</td></tr>
+          <tr><td><code>kind</code></td><td><code>text</code>, <code>number</code>, <code>date</code>, <code>checkbox</code>, <code>radio</code>, <code>choice</code>, <code>signature</code>, <code>image</code></td></tr>
+          <tr><td><code>caption</code> / <code>context</code></td><td>The field&rsquo;s own label, and the nearest text before it in the same section. On a Yes/No question the label is just &ldquo;Yes&rdquo;, so the question itself is in <code>context</code>.</td></tr>
+          <tr><td><code>options</code></td><td>The values a radio group, list or checkbox accepts, as <code>saved=shown</code></td></tr>
+          <tr><td><code>computed</code></td><td>A script sets this field. Leave it alone: Reader works it out again when the form opens.</td></tr>
+          <tr><td><code>conditional</code></td><td>The form hides this field until an earlier answer shows it, such as the follow-up to a &ldquo;Yes&rdquo;.</td></tr>
+        </tbody>
+      </table>
+
+      <h2 id="fill">Fill It</h2>
+      <p>Write the answers as JSON, keyed by path. Checkboxes take <code>true</code> or <code>false</code>; radio groups and lists take the saved value or the shown one.</p>
+<pre><code class="language-json">{
+  "form1[0].side1[0].sub_Applicant[0].fld_Name[0]": "Jane Example",
+  "form1[0].side1[0].sub_Applicant[0].fld_BirthYear[0]": 1985,
+  "form1[0].side1[0].sub_Work[0].chk_Office[0]": true,
+  "form1[0].side1[0].sub_Work[0].lst_Hours[0]": "Full time",
+  "form1[0].side1[0].sub_Q1[0].rbt_Answer[0]": "Yes",
+  "form1[0].side1[0].sub_Q1_yes[0].fld_Condition[0]": "Sprained ankle (sports injury)"
+}</code></pre>
+<pre><code class="language-bash">docparse health_declaration_example.pdf --fill answers.json --out filled.pdf
+Filled (22):
+  form1[0].side1[0].sub_Applicant[0].fld_Name[0]
+  ...
+Wrote filled.pdf (22 values; original bytes unchanged, answers appended as an incremental update)</code></pre>
+      <p>The answers go into the form&rsquo;s data, the same place Adobe Reader saves them. The original file is not rewritten: the new data is added at the end as an <em>incremental update</em>, so every byte of the original stays as it was. Open <code>filled.pdf</code> in Adobe Acrobat Reader to check it, sign it and send it.</p>
+
+      <h2 id="refusals">Wrong Answers Are Refused</h2>
+      <p>By default, nothing is written unless every answer can be used. A value the form would not accept is named, with what it does accept:</p>
+<pre><code class="language-bash">docparse health_declaration_example.pdf --fill bad.json --out filled.pdf
+Error: nothing written.
+Rejected, not written (2):
+  form1[0].side1[0].sub_Q2[0].rbt_Answer[0]: allowed: No, Yes
+  form1[0].side1[0].sub_Applicant[0].fld_Age[0]: a number field takes digits with a . decimal point
+Pass --allow-partial to write the valid values and skip the rest.</code></pre>
+      <p>It also refuses a path the form does not have, a signature or image field, and a field whose value the form never saves. With <code>--allow-partial</code> it writes the answers it can and lists the rest. Values for computed fields are written but flagged, because Reader replaces them when the form opens.</p>
+      <table class="dp-config-table">
+        <thead><tr><th>Exit code</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>0</code></td><td>Written (or, with <code>--form-schema</code>, listed)</td></tr>
+          <tr><td><code>1</code></td><td>Refused: some answers could not be used. Nothing was written.</td></tr>
+          <tr><td><code>2</code></td><td>Wrong arguments, or an answers file that is not a JSON object</td></tr>
+          <tr><td><code>3</code></td><td>The PDF is not an XFA form</td></tr>
+        </tbody>
+      </table>
+
+      <h2 id="agents">With an AI Assistant</h2>
+      <p>Long forms are where an assistant helps most, and an XFA form is one it cannot read at all on its own. The schema gives it what it needs: each field&rsquo;s question, the values it accepts, and which follow-ups apply after which answer. A workable loop:</p>
+      <ol class="dp-list">
+        <li><code>docparse form.pdf --form-schema</code> &mdash; the assistant reads the questions.</li>
+        <li>You answer in your own words; the assistant writes <code>answers.json</code>.</li>
+        <li><code>docparse form.pdf --fill answers.json --out filled.pdf</code> &mdash; any refusal says exactly which answer to fix.</li>
+        <li><code>docparse filled.pdf</code> &mdash; read it back and check, then open it in Reader to sign.</li>
+      </ol>
+      <p>Reading and filling are deterministic: the same file and answers give the same bytes every time, and nothing leaves your machine unless you send it. For a health declaration or a tax form, that matters.</p>
+
+      <h2 id="limits">What It Does Not Do</h2>
+      <ul class="dp-list">
+        <li><strong>Run the form&rsquo;s scripts.</strong> Values a script works out (totals, ages, BMI, check digits) stay blank until Reader opens the file. Follow-up sections a script would hide are all shown, and marked.</li>
+        <li><strong>Sign.</strong> Signature fields are listed but never filled. Sign in Reader.</li>
+        <li><strong>Draw the pages.</strong> A dynamic form has no pages until Reader lays it out, so there is nothing to print from the filled file without Reader.</li>
+        <li><strong>Fill every packaging.</strong> A form stored as one XDP stream, instead of separate parts, is read but not yet filled; the tool says so rather than guess.</li>
+      </ul>
+      <p><em>Static</em> XFA forms, which do have real pages, are read both ways: the page text as usual, plus the form&rsquo;s fields in an <code>xfa-form</code> section.</p>
+
+      <div class="dp-callout">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <div><strong>Check before you send.</strong> A form can check answers in ways only its scripts know. Open the filled file in Adobe Acrobat Reader before you submit it, and let it run.</div>
+      </div>
+
+      <h2 id="sample">The Sample Form</h2>
+      <p><a href="assets/health_declaration_example.pdf" download>health_declaration_example.pdf</a> is a health declaration from an insurer we made up, <em>Example Life &amp; Pension</em>. It is built the way real ones are: five Yes/No questions, each opening a follow-up section; a time period a script writes into the question text; age and BMI worked out by script; a signature field and a submit button. The person and the answers in <a href="assets/health_declaration_example.answers.json" download>its answers file</a> are invented too, and <a href="assets/health_declaration_example.filled.pdf" download>the filled sample</a> is what <code>--fill</code> made from them.</p>
+      <p>Get the command-line tool from <a href="selfhost.html">Run locally</a>, then:</p>
+<pre><code class="language-bash">docparse health_declaration_example.pdf --form-schema
+docparse health_declaration_example.pdf --fill health_declaration_example.answers.json --out filled.pdf
+docparse filled.pdf</code></pre>
+
+<!-- nav:related -->
+      <nav class="dp-format-switch" aria-label="Other formats"><span class="dp-format-switch-label">Other formats</span><a class="dp-chip" href="docx-parsing.html">DOCX</a><a class="dp-chip" href="xlsx-parsing.html">XLSX</a><a class="dp-chip" href="pptx-parsing.html">PPTX</a><a class="dp-chip" href="pdf-parsing.html">PDF</a><a class="dp-chip" href="html-parsing.html">HTML</a><a class="dp-chip" href="email-parsing.html">Email</a><a class="dp-chip" href="odt-parsing.html">ODT</a><a class="dp-chip" href="ods-parsing.html">ODS</a><a class="dp-chip" href="odp-parsing.html">ODP</a><a class="dp-chip" href="epub-parsing.html">EPUB</a><a class="dp-chip" href="latex-parsing.html">LaTeX</a><a class="dp-chip" href="rtf-parsing.html">RTF</a><a class="dp-chip" href="dxf-parsing.html">DXF</a><a class="dp-chip" href="ply-parsing.html">PLY</a><a class="dp-chip" href="idf-parsing.html">IDF</a><a class="dp-chip" href="ifc-step-parsing.html">IFC / STEP</a><a class="dp-chip" href="fcstd-parsing.html">FCStd</a><a class="dp-chip" href="xml-sec-parsing.html">XML / SEC</a><a class="dp-chip" href="akoma-ntoso-parsing.html">Akoma Ntoso</a><span class="dp-chip dp-chip--here" aria-current="page">XFA forms</span><a class="dp-chip" href="ics-parsing.html">ICS</a><a class="dp-chip" href="ies-parsing.html">IES</a></nav>
+      <aside class="dp-related" aria-label="Related pages">
+        <h2 id="related">Related pages</h2>
+        <div class="dp-related-grid">
+      <a href="pdf-parsing.html" class="dp-doc-card" data-find="pdf pdfs with real text are read with no ai and no key. ai for scans, when you ask for it. pdf parsing ocr scanned pdftotext">
+        <div class="dp-doc-card-body">
+          <div class="dp-doc-card-title">PDF</div>
+          <div class="dp-doc-card-desc">PDFs with real text are read with no AI and no key. AI for scans, when you ask for it.</div>
+        </div>
+        <span class="dp-doc-card-arrow">&rarr;</span>
+      </a>
+      <a href="claude-code.html" class="dp-doc-card" data-find="claude code plugin install the plugin and parse documents from your terminal. claude code plugin skill codex">
+        <div class="dp-doc-card-body">
+          <div class="dp-doc-card-title">Claude Code plugin</div>
+          <div class="dp-doc-card-desc">Install the plugin and parse documents from your terminal.</div>
+        </div>
+        <span class="dp-doc-card-arrow">&rarr;</span>
+      </a>
+      <a href="selfhost.html" class="dp-doc-card" data-find="run locally install the command-line tool and parse on your own machine. install cli local self-host offline">
+        <div class="dp-doc-card-body">
+          <div class="dp-doc-card-title">Run locally</div>
+          <div class="dp-doc-card-desc">Install the command-line tool and parse on your own machine.</div>
+        </div>
+        <span class="dp-doc-card-arrow">&rarr;</span>
+      </a>
+        </div>
+        <p class="dp-related-all"><a href="docs.html">All documentation &rarr;</a></p>
+      </aside>
+<!-- /nav:related -->
+
+    </main>
+  </div>
+
+  <div id="footer-mount"></div>
+
+</div>
+
+<script src="js/site-data.js"></script>
+<script src="js/components.js"></script>
+<script src="js/prism.min.js"></script>
+<script src="js/prism-ailang.js"></script>
+</body>
+</html>
