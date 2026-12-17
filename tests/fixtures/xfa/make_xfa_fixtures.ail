@@ -148,6 +148,138 @@ func staticPdf() -> Option[bytes] =
   }
 
 -- ============================================================
+-- The landing-page sample: a health declaration from a fictitious insurer
+-- ============================================================
+--
+-- Built the way real ones are: a gating Yes/No per question whose follow-up
+-- section an initialize script hides until "Yes", a period embedded in the
+-- question text (a floating field a script fills), computed age, BMI and
+-- checksum, a no-JavaScript notice hidden on open, a list, a signature field
+-- and a submit button. "Example Life & Pension" and everything in it is
+-- invented.
+
+pure func q(s: string) -> string = "\"${s}\""
+
+pure func textField(name: string, caption: string, ref: string, ui: string) -> string =
+  "<field name=${q(name)}><ui><${ui}/></ui><caption><value><text>${caption}</text></value></caption><bind match=\"dataRef\" ref=${q("$.${ref}")}/></field>"
+
+pure func checkField(name: string, caption: string, ref: string, extra: string) -> string =
+  "<field name=${q(name)}><ui><checkButton/></ui><caption><value><text>${caption}</text></value></caption><items><integer>1</integer><integer>0</integer></items><bind match=\"dataRef\" ref=${q("$.${ref}")}/>${extra}</field>"
+
+pure func yesNo(name: string, caption: string, ref: string, onClick: string) -> string {
+  let cap = if length(caption) > 0 then "<caption><value><text>${caption}</text></value></caption>" else "";
+  let click = if length(onClick) > 0 then "<event activity=\"click\"><script contentType=\"application/x-javascript\">${onClick}</script></event>" else "";
+  "<exclGroup name=${q(name)}>${cap}<bind match=\"dataRef\" ref=${q("$.${ref}")}/><field><ui><checkButton shape=\"round\"/></ui><caption><value><text>No</text></value></caption><items><text>No</text></items></field><field><ui><checkButton shape=\"round\"/></ui><caption><value><text>Yes</text></value></caption><items><text>Yes</text></items></field>${click}</exclGroup>"
+}
+
+pure func embedPeriod() -> string = "<span xfa:embed=\"#ff_period\" xfa:embedType=\"uri\"/>"
+
+-- Question n: its gating Yes/No, and the follow-up section it opens.
+pure func question(n: int, group: string, text: string, followUps: [string]) -> string {
+  let num = intToStr(n);
+  join("", ["<subform name=\"sub_Q${num}\" layout=\"tb\"><bind match=\"dataRef\" ref=\"$record.${group}\"/>",
+  "<draw name=\"txt_No\"><font typeface=\"Arial\" size=\"11pt\" weight=\"bold\"/><value><text>${num}</text></value></draw>",
+  "<draw name=\"txt_Question\"><value><exData contentType=\"text/html\"><body xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><p>${text}</p></body></exData></value></draw>",
+  yesNo("rbt_Answer", "", "answer", "form1.side1.sub_Q${num}_yes.presence = (this.rawValue == \"Yes\") ? \"visible\" : \"hidden\";"),
+  "</subform><subform name=\"sub_Q${num}_yes\" layout=\"tb\"><bind match=\"dataRef\" ref=\"$record.${group}\"/>${join("", followUps)}</subform>\n"])
+}
+
+pure func hideUnlessYes(n: int) -> string {
+  let num = intToStr(n);
+  "if (form1.side1.sub_Q${num}.rbt_Answer.rawValue != \"Yes\") form1.side1.sub_Q${num}_yes.presence = \"hidden\";\n"
+}
+
+pure func exampleQuestions() -> string = join("", [
+  question(1, "q_doctor",
+    "Have you within${embedPeriod()} consulted, been examined or treated by a doctor, specialist, hospital, physiotherapist, psychologist or other practitioner? <span style=\"font-weight:bold\">Include repeat prescriptions and e-consultations.</span>",
+    [textField("fld_Condition", "What was the condition or reason?", "condition", "textEdit"),
+     textField("fld_Clinician", "Name and address of the doctor or clinic", "clinician", "textEdit"),
+     textField("fld_When", "When (month/year)?", "when", "textEdit"),
+     yesNo("rbt_Ongoing", "Do you still have symptoms or treatment?", "ongoing", "")]),
+  question(2, "q_medicine",
+    "Do you take, or have you within${embedPeriod()} taken, prescription medicine?",
+    [textField("fld_Medicine", "Which medicine, and what for?", "medicine", "textEdit"),
+     textField("fld_Dose", "Dose and how often", "dose", "textEdit")]),
+  question(3, "q_diagnosis",
+    "Have you ever been diagnosed with cancer, heart disease, diabetes, a mental illness or a back or joint disorder?",
+    [textField("fld_Diagnosis", "Which diagnosis?", "diagnosis", "textEdit"),
+     textField("fld_Diagnosed", "When was it diagnosed (month/year)?", "diagnosed", "textEdit"),
+     textField("fld_Absence", "Weeks of sick leave in the last 3 years", "absenceweeks", "numericEdit")]),
+  question(4, "q_smoking", "Do you smoke, or have you smoked in the last 5 years?",
+    [textField("fld_PerDay", "Cigarettes (or equivalent) per day", "perday", "numericEdit"),
+     textField("fld_Since", "Since which year?", "since", "numericEdit")]),
+  question(5, "q_alcohol", "Do you drink more than 14 units of alcohol a week?",
+    [textField("fld_Units", "Units of alcohol per week", "units", "numericEdit")])
+])
+
+pure func calc(script: string) -> string =
+  "<calculate><script contentType=\"application/x-javascript\">${script}</script></calculate>"
+
+pure func exampleTemplate() -> string = join("", [
+  "<template xmlns=\"http://www.xfa.org/schema/xfa-template/3.3/\"><subform name=\"form1\" layout=\"tb\" locale=\"en_GB\">\n",
+  "<pageSet><pageArea name=\"Page1\"><contentArea w=\"190mm\" h=\"270mm\"/><draw name=\"txt_Footer\"><value><text>Example Life &amp; Pension - HD-1 (sample form, fictitious)</text></value></draw><field name=\"CurrentPage\"><ui><numericEdit/></ui></field></pageArea></pageSet>\n",
+  "<field name=\"fld_Period\" presence=\"hidden\"><ui><textEdit/></ui><bind match=\"dataRef\" ref=\"$record.period\"/></field>\n",
+  "<field name=\"fld_CheckSum\" presence=\"hidden\"><ui><textEdit/></ui><bind match=\"dataRef\" ref=\"$record.checksum\"/><event activity=\"docReady\"><script contentType=\"application/x-javascript\">fld_CheckSum.rawValue = form1.side1.sub_Applicant.fld_IdNumber.rawValue.length;</script></event></field>\n",
+  "<subform name=\"side1\" layout=\"tb\" w=\"190mm\">\n",
+  "<field name=\"the_period\" id=\"ff_period\" presence=\"hidden\" access=\"readOnly\"><ui><textEdit/></ui><bind match=\"none\"/>${calc("this.rawValue = \" \" + xfa.form.form1.fld_Period.rawValue;")}</field>\n",
+  "<draw name=\"txt_Title\"><font typeface=\"Arial\" size=\"18pt\" weight=\"bold\"/><value><text>HEALTH DECLARATION</text></value></draw>\n",
+  "<draw name=\"txt_Insurer\"><value><text>Example Life &amp; Pension - group life and disability cover. A sample form for AILANG Parse: the insurer, the people and the answers are fictitious.</text></value></draw>\n",
+  "<subform name=\"sub_NoScript\" layout=\"tb\"><draw name=\"txt_NoScript\"><value><text>This form does not work: JavaScript is turned off, or this viewer does not support XFA forms. Open it in Adobe Acrobat Reader.</text></value></draw></subform>\n",
+  "<subform name=\"sub_Applicant\" layout=\"tb\"><bind match=\"dataRef\" ref=\"$record.applicant\"/>",
+  "<draw name=\"txt_Head\"><font typeface=\"Arial\" size=\"12pt\" weight=\"bold\"/><value><text>About you</text></value></draw>",
+  textField("fld_Name", "Full name", "name", "textEdit"),
+  textField("fld_IdNumber", "Personal ID number", "idnumber", "textEdit"),
+  textField("fld_BirthYear", "Year of birth", "birthyear", "numericEdit"),
+  "<field name=\"fld_Age\" access=\"readOnly\"><ui><numericEdit/></ui><caption><value><text>Age</text></value></caption><bind match=\"dataRef\" ref=\"$.age\"/>${calc("this.rawValue = 2026 - Number(fld_BirthYear.rawValue);")}</field>",
+  textField("fld_Address", "Address", "address", "textEdit"),
+  textField("fld_Postcode", "Postcode and town", "postcode", "textEdit"),
+  textField("fld_Email", "Email (optional)", "email", "textEdit"),
+  textField("fld_Phone", "Daytime phone", "phone", "textEdit"),
+  textField("fld_Height", "Height (cm)", "height", "numericEdit"),
+  textField("fld_Weight", "Weight (kg)", "weight", "numericEdit"),
+  "<field name=\"fld_BMI\" access=\"readOnly\"><ui><numericEdit/></ui><caption><value><text>BMI (calculated)</text></value></caption><bind match=\"dataRef\" ref=\"$.bmi\"/>${calc("this.rawValue = fld_Weight.rawValue / Math.pow(fld_Height.rawValue / 100, 2);")}</field>",
+  "</subform>\n",
+  "<subform name=\"sub_Work\" layout=\"tb\"><bind match=\"dataRef\" ref=\"$record.work\"/>",
+  "<draw name=\"txt_Work\"><value><text>What does your work involve? (tick all that apply)</text></value></draw>",
+  checkField("chk_Office", "Office work", "office", ""),
+  checkField("chk_Manual", "Manual or craft work", "manual", ""),
+  checkField("chk_Driving", "Driving", "driving", ""),
+  checkField("chk_Other", "Other", "other", "<event activity=\"click\"><script contentType=\"application/x-javascript\">fld_OtherWork.presence = this.rawValue == 1 ? \"visible\" : \"hidden\";</script></event>"),
+  "<field name=\"fld_OtherWork\" presence=\"hidden\"><ui><textEdit/></ui><caption><value><text>What other work?</text></value></caption><bind match=\"dataRef\" ref=\"$.otherwork\"/></field>",
+  "<field name=\"lst_Hours\"><ui><choiceList/></ui><caption><value><text>Working hours</text></value></caption><bind match=\"dataRef\" ref=\"$.hours\"/><items><text>Full time</text><text>Part time</text><text>Not working</text></items><items save=\"1\"><text>FT</text><text>PT</text><text>NW</text></items></field>",
+  "</subform>\n",
+  "<draw name=\"txt_Guide\"><value><exData contentType=\"text/html\"><body xmlns=\"http://www.w3.org/1999/xhtml\"><p>Answer every question carefully and completely. Tell us about current and past illnesses, medicine, examinations and treatment, even if you think they do not matter. <span style=\"font-weight:bold\">Missing or wrong information can mean you have no cover when you claim.</span></p></body></exData></value></draw>\n",
+  exampleQuestions(),
+  "<subform name=\"sub_Consent\" layout=\"tb\"><bind match=\"dataRef\" ref=\"$record.consent\"/>",
+  checkField("chk_Confirm", "I confirm that my answers are complete and correct", "confirm", ""),
+  textField("fld_SignDate", "Date", "date", "dateTimeEdit"),
+  "<field name=\"sig_Applicant\"><ui><signature/></ui><caption><value><text>Signature</text></value></caption></field></subform>\n",
+  "<field name=\"btn_Submit\"><ui><button/></ui><caption><value><text>Send to Example Life &amp; Pension</text></value></caption></field>\n",
+  "<event activity=\"initialize\"><script contentType=\"application/x-javascript\">form1.side1.sub_NoScript.presence = \"hidden\";\n",
+  join("", map(hideUnlessYes, [1, 2, 3, 4, 5])), "</script></event>\n",
+  "</subform></subform></template>"])
+
+pure func exampleDatasets() -> string =
+  "<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data><form1 xmlns=\"urn:example:life-pension:hd1\"><period>the last 5 years</period><reference>HD1-SAMPLE-0001</reference><applicant/><work/></form1></xfa:data></xfa:datasets>"
+
+func examplePdf() -> Option[bytes] =
+  match (flate(exampleTemplate()), flate(exampleDatasets())) {
+    (Some(t), Some(d)) => Some(buildPdf([
+      bfrom("<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R /NeedsRendering true >>"),
+      bfrom("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+      bfrom(placeholderPage(4, 5)),
+      stream("", bfrom("BT /F1 12 Tf 50 780 Td (The document you are trying to load requires Adobe Reader 8 or higher. You may not have the) Tj 0 -14 Td (Adobe Reader installed or your viewing environment may not be properly configured to use) Tj 0 -14 Td (Adobe Reader.) Tj ET")),
+      bfrom("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+      bfrom("<< /Fields [] /XFA [(preamble) 7 0 R (template) 8 0 R (datasets) 9 0 R (postamble) 10 0 R] >>"),
+      stream("", bfrom("<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">")),
+      stream("/Filter /FlateDecode", t),
+      stream("/Filter /FlateDecode", d),
+      stream("", bfrom("</xdp:xdp>"))
+    ], 1)),
+    _ => None
+  }
+
+-- ============================================================
 -- One XDP stream, and a plain AcroForm
 -- ============================================================
 
@@ -197,7 +329,8 @@ export func main() -> () ! {IO, FS, Env} =
           write(dir, "xfa_dynamic_min.pdf", dyn);
           write(dir, "xfa_single_stream.pdf", singleStreamPdf());
           match staticPdf() { Some(b) => write(dir, "xfa_static.pdf", b), None => { println("Error: could not compress"); exit(1) } };
-          write(dir, "acroform_plain.pdf", acroformPdf())
+          write(dir, "acroform_plain.pdf", acroformPdf());
+          match examplePdf() { Some(b) => write(dir, "health_declaration_example.pdf", b), None => { println("Error: could not compress"); exit(1) } }
         }
       }
     },

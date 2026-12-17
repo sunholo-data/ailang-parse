@@ -36,7 +36,7 @@ grep -q "dynamic XFA form" "$OUT/p1.log" || fail "no dynamic-XFA warning"
 grep -q "Parsed XFA form: 13 fields" "$OUT/p1.log" || fail "field count"
 grep -q "Health questionnaire (test)" "$MD" || fail "title draw missing"
 grep -q "Name: Prefilled Person" "$MD" || fail "prefilled value not read"
-grep -q "Have you seen a doctor in the last\[periode\]" "$MD" || fail "embedded floating field not shown as [name]"
+grep -q "Have you seen a doctor in the last \[periode\]?" "$MD" || fail "embedded floating field not shown as [name]"
 grep -q "○ No  ○ Yes" "$MD" || fail "radio group not rendered"
 grep -q "Shown by the form only for certain answers" "$MD" || fail "conditional part not labelled"
 if grep -q "Please wait" "$MD"; then fail "placeholder text leaked into the output"; fi
@@ -142,6 +142,18 @@ set +e; ./bin/docparse "$PLAIN" --form-schema > "$OUT/plain.log" 2>&1; rc=$?; se
 if grep -q "XFA" "$OUT/p7.log"; then fail "plain AcroForm parse mentions XFA"; fi
 grep -q "Plain AcroForm" "$OUT/p7/acroform_plain.pdf.md" || fail "plain AcroForm page text lost"
 echo "  TST-XFA-07 PASS"
+
+echo "=== TST-XFA-09: the website sample is reproducible and fills ==="
+cmp -s "$FX/health_declaration_example.pdf" docs/assets/health_declaration_example.pdf \
+  || fail "docs/assets/health_declaration_example.pdf differs from the generator; rerun make_xfa_fixtures.ail and copy it"
+./bin/docparse docs/assets/health_declaration_example.pdf --fill docs/assets/health_declaration_example.answers.json \
+  --out "$OUT/example_filled.pdf" > "$OUT/example.log" 2>&1 || { cat "$OUT/example.log"; fail "sample answers do not fill"; }
+grep -q "Filled (22)" "$OUT/example.log" || fail "sample fill count"
+./bin/docparse "$OUT/example_filled.pdf" --form-schema > "$OUT/example.json"
+has "$(field "$OUT/example.json" "form1[0].side1[0].sub_Q1_yes[0].fld_Condition[0]")" '"value":"Sprained ankle (sports injury)"' "sample follow-up answer"
+cmp -s "$OUT/example_filled.pdf" docs/assets/health_declaration_example.filled.pdf \
+  || fail "docs/assets/health_declaration_example.filled.pdf is stale; refill it from the answers file"
+echo "  TST-XFA-09 PASS"
 
 echo "=== TST-XFA-08: real forms from DOCPARSE_XFA_LOCAL (optional) ==="
 if [ -n "${DOCPARSE_XFA_LOCAL:-}" ] && [ -d "$DOCPARSE_XFA_LOCAL" ]; then
