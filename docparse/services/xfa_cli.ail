@@ -1,0 +1,67 @@
+module docparse/services/xfa_cli
+
+-- Command-line entry for XFA forms, run by bin/docparse:
+--
+--   docparse form.pdf --form-schema                         field list as JSON (stdout)
+--   docparse form.pdf --fill values.json --out filled.pdf   fill, report (stdout)
+--   ... --fill values.json --out filled.pdf --allow-partial skip unknown/rejected values
+--
+-- Arguments arrive as: schema <pdf> | fill <pdf> <values.json> <out.pdf> <partial:0|1>.
+-- Only {IO, FS, Env}: no AI, network or subprocess is involved in either.
+
+import std/io (println, exit)
+import std/env (getArgs)
+import std/fs (readFile, readFileBase64, writeFileBytesResult, fileExists)
+import std/bytes (fromBase64)
+import std/list (length as listLength)
+import std/option (Some, None)
+import std/result (Ok, Err)
+import docparse/services/pdf_pages (pdfXfaPackets)
+import docparse/services/pdf_xfa (xfaParse, xfaSchemaJson)
+import docparse/services/pdf_xfa_fill (xfaFill, xfaValuesFromJson, xfaFillReportText)
+
+func fail(msg: string, code: int) -> () ! {IO} = { println("Error: ${msg}"); exit(code) }
+
+func schema(pdf: string) -> () ! {IO, FS} =
+  match readFileBase64(pdf) {
+    Err(e) => fail("cannot read ${pdf}: ${e}", 1),
+    Ok(b64) => match pdfXfaPackets(b64) {
+      Err(e) => fail("${pdf}: ${e}", 1),
+      Ok(x) => match x.packets {
+        [] => fail("${pdf} is not an XFA form (no /AcroForm /XFA entry)", 3),
+        _ => match xfaParse(x.packets) {
+          Err(e) => fail(e, 1),
+          Ok(form) => println(xfaSchemaJson(form.fields))
+        }
+      }
+    }
+  }
+
+func fill(pdf: string, valuesPath: string, out: string, partial: bool) -> () ! {IO, FS} =
+  if not fileExists(valuesPath) then fail("values file not found: ${valuesPath}", 2)
+  else match xfaValuesFromJson(readFile(valuesPath)) {
+    Err(e) => fail(e, 2),
+    Ok(values) => match readFileBase64(pdf) {
+      Err(e) => fail("cannot read ${pdf}: ${e}", 1),
+      Ok(b64) => match xfaFill(b64, values, partial) {
+        Err(e) => fail("nothing written.\n${e}", 1),
+        Ok(r) => match fromBase64(r.pdf) {
+          None => fail("internal: filled PDF is not base64", 1),
+          Some(bytes) => match writeFileBytesResult(out, bytes) {
+            Err(e) => fail("cannot write ${out}: ${e}", 1),
+            Ok(_) => {
+              println(xfaFillReportText(r.report, true));
+              println("Wrote ${out} (${show(listLength(r.report.filled))} values; original bytes unchanged, answers appended as an incremental update)")
+            }
+          }
+        }
+      }
+    }
+  }
+
+export func main() -> () ! {IO, FS, Env} =
+  match getArgs() {
+    ["schema", pdf] => schema(pdf),
+    ["fill", pdf, values, out, partial] => fill(pdf, values, out, partial == "1"),
+    _ => fail("usage: xfa_cli schema <pdf> | fill <pdf> <values.json> <out.pdf> <0|1>", 2)
+  }

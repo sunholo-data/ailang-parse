@@ -1,0 +1,205 @@
+module tests/fixtures/xfa/make_xfa_fixtures
+
+-- Synthetic XFA forms for tests/test_xfa_forms.sh. Real XFA forms (insurer and
+-- government forms) are not redistributable, so these are built here, small
+-- enough to read, and each covers one thing the reader or the filler has to get
+-- right. Usage:  ailang run --entry main --caps IO,FS,Env tests/fixtures/xfa/make_xfa_fixtures.ail OUTDIR
+--
+--   xfa_dynamic_min.pdf    /NeedsRendering true, placeholder page, packets as a
+--                          (name) N 0 R array, Flate-compressed. Template has a
+--                          dataRef bind, a bind none, a calculate, a subform
+--                          hidden by presence and one hidden by an initialize
+--                          script, a radio group, a list, a floating field
+--                          embedded in question text. Datasets: one prefilled
+--                          value, one self-closing group, one group missing.
+--   xfa_single_stream.pdf  /XFA as one XDP stream, uncompressed; no
+--                          /NeedsRendering, so the placeholder text must give
+--                          it away.
+--   xfa_static.pdf         Static XFA: real page text, the same packets, no
+--                          /NeedsRendering. The page text stays; the fields
+--                          follow it.
+--   acroform_plain.pdf     An AcroForm with a text field and no XFA.
+
+import std/env (getArgs)
+import std/io (println, exit)
+import std/fs (writeFileBytesResult, mkdirAllResult)
+import std/bytes (fromString as bfrom, fromBase64, toBase64, fromInts, concatList, length as blen)
+import std/deflate (deflateZlib)
+import std/string (length, substring, intToStr, join)
+import std/list (map, foldl, reverse, length as listLength)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+
+-- ============================================================
+-- Writing a PDF with a classic cross-reference table
+-- ============================================================
+
+pure func pad10(n: int) -> string { let s = intToStr(n); "${substring("0000000000", 0, 10 - length(s))}${s}" }
+
+-- Objects 1..N in order; `root` is the catalog's number.
+pure func buildPdf(objs: [bytes], root: int) -> bytes {
+  let header = concatList([bfrom("%PDF-1.7\n%"), fromInts([226, 227, 207, 211]), bfrom("\n")]);
+  let placed = foldl(\acc o. {
+    let num = listLength(acc.offs) + 1;
+    let b = concatList([bfrom("${intToStr(num)} 0 obj\n"), o, bfrom("\nendobj\n")]);
+    { parts: b :: acc.parts, offs: acc.pos :: acc.offs, pos: acc.pos + blen(b) }
+  }, { parts: [header], offs: [], pos: blen(header) }, objs);
+  let rows = join("", map(\o. "${pad10(o)} 00000 n \n", reverse(placed.offs)));
+  let n = listLength(objs) + 1;
+  let tail = "xref\n0 ${intToStr(n)}\n0000000000 65535 f \n${rows}trailer\n<< /Size ${intToStr(n)} /Root ${intToStr(root)} 0 R >>\nstartxref\n${intToStr(placed.pos)}\n%%EOF\n";
+  concatList(reverse(bfrom(tail) :: placed.parts))
+}
+
+pure func stream(dict: string, body: bytes) -> bytes =
+  concatList([bfrom("<< /Length ${intToStr(blen(body))} ${dict} >>\nstream\n"), body, bfrom("\nendstream")])
+
+pure func flate(text: string) -> Option[bytes] =
+  match deflateZlib(toBase64(bfrom(text)), 6) { Ok(b64) => fromBase64(b64), Err(_) => None }
+
+pure func placeholderPage(contentsNum: int, fontNum: int) -> string =
+  "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents ${intToStr(contentsNum)} 0 R /Resources << /Font << /F1 ${intToStr(fontNum)} 0 R >> >> >>"
+
+pure func placeholderText() -> bytes =
+  bfrom("BT /F1 12 Tf 50 780 Td (Please wait...) Tj 0 -18 Td (If this message is not eventually replaced by the proper contents of the document, your PDF) Tj 0 -14 Td (viewer may not be able to display this type of document.) Tj ET")
+
+-- ============================================================
+-- The dynamic form
+-- ============================================================
+
+pure func template() -> string =
+  "<template xmlns=\"http://www.xfa.org/schema/xfa-template/3.3/\">
+<subform name=\"form1\" layout=\"tb\" locale=\"en_GB\">
+ <pageSet><pageArea name=\"Page1\"><contentArea w=\"200mm\" h=\"280mm\"/>
+  <field name=\"PageNo\"><ui><numericEdit/></ui></field></pageArea></pageSet>
+ <subform name=\"page1\" layout=\"tb\" w=\"200mm\">
+  <draw name=\"title\"><font typeface=\"Arial\" size=\"14pt\" weight=\"bold\"/><value><text>Health questionnaire (test)</text></value></draw>
+  <field name=\"fld_Name\"><ui><textEdit/></ui><caption><value><text>Name</text></value></caption><bind match=\"dataRef\" ref=\"$record.applicant.name\"/></field>
+  <field name=\"fld_Age\"><ui><numericEdit/></ui><caption><value><text>Age</text></value></caption><bind match=\"dataRef\" ref=\"$record.applicant.age\"/></field>
+  <field name=\"fld_Date\"><ui><dateTimeEdit/></ui><caption><value><text>Date</text></value></caption></field>
+  <field name=\"chk_Office\"><ui><checkButton/></ui><caption><value><text>Office work</text></value></caption><items><integer>1</integer><integer>0</integer></items></field>
+  <field name=\"lst_Country\"><ui><choiceList/></ui><caption><value><text>Country</text></value></caption>
+   <items><text>Denmark</text><text>Sweden</text></items><items save=\"1\"><text>DK</text><text>SE</text></items></field>
+  <field name=\"fld_Tmp\"><ui><textEdit/></ui><caption><value><text>Scratch</text></value></caption><bind match=\"none\"/></field>
+  <field name=\"fld_Check\"><ui><textEdit/></ui><caption><value><text>Check value</text></value></caption>
+   <calculate><script contentType=\"application/x-javascript\">this.rawValue = 7;</script></calculate></field>
+  <field name=\"fld_Stamp\" presence=\"hidden\"><ui><textEdit/></ui>
+   <event activity=\"initialize\"><script contentType=\"application/x-javascript\">fld_Stamp.rawValue = \"x\";</script></event></field>
+  <field name=\"periode\" id=\"ff1\" presence=\"hidden\"><ui><textEdit/></ui></field>
+  <button name=\"btn_Submit\"/>
+  <subform name=\"q1\" layout=\"tb\">
+   <bind match=\"dataRef\" ref=\"$record.q1\"/>
+   <draw name=\"txt_q\"><value><exData contentType=\"text/html\"><body xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><p>1. Have you seen a doctor in the last<span xfa:embed=\"#ff1\" xfa:embedType=\"uri\"/>? <span>Include specialists.</span></p></body></exData></value></draw>
+   <exclGroup name=\"rbt_Q1\"><bind match=\"dataRef\" ref=\"$.answer\"/>
+    <field><ui><checkButton shape=\"round\"/></ui><caption><value><text>No</text></value></caption><items><text>N</text></items></field>
+    <field><ui><checkButton shape=\"round\"/></ui><caption><value><text>Yes</text></value></caption><items><text>Y</text></items></field>
+   </exclGroup>
+  </subform>
+  <subform name=\"q1_yes\" layout=\"tb\" presence=\"hidden\">
+   <bind match=\"dataRef\" ref=\"$record.q1\"/>
+   <draw name=\"txt_d\"><value><text>Tell us more</text></value></draw>
+   <field name=\"fld_Detail\"><ui><textEdit/></ui><caption><value><text>Details</text></value></caption><bind match=\"dataRef\" ref=\"$.detail\"/></field>
+  </subform>
+  <subform name=\"sub_extra\" layout=\"tb\">
+   <field name=\"fld_Extra\"><ui><textEdit/></ui><caption><value><text>Extra</text></value></caption></field>
+  </subform>
+  <subform name=\"scratch\"><bind match=\"none\"/>
+   <field name=\"fld_Note\"><ui><textEdit/></ui><caption><value><text>Note</text></value></caption></field>
+  </subform>
+  <event activity=\"initialize\"><script contentType=\"application/x-javascript\">form1.page1.sub_extra.presence = \"hidden\";</script></event>
+ </subform>
+</subform>
+</template>"
+
+pure func datasets() -> string =
+  "<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data><form1 xmlns=\"urn:test:form\"><applicant><name>Prefilled Person</name></applicant><page1/></form1></xfa:data><dd:dataDescription xmlns:dd=\"http://ns.adobe.com/data-description/\" dd:name=\"form1\"><form1/></dd:dataDescription></xfa:datasets>"
+
+-- 1 catalog, 2 pages, 3 page, 4 contents, 5 font, 6 acroform, 7 preamble,
+-- 8 template, 9 datasets, 10 postamble.
+func dynamicPdf() -> Option[bytes] =
+  match (flate(template()), flate(datasets())) {
+    (Some(t), Some(d)) => Some(buildPdf([
+      bfrom("<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R /NeedsRendering true >>"),
+      bfrom("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+      bfrom(placeholderPage(4, 5)),
+      stream("", placeholderText()),
+      bfrom("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+      bfrom("<< /Fields [] /XFA [(preamble) 7 0 R (template) 8 0 R (datasets) 9 0 R (postamble) 10 0 R] >>"),
+      stream("", bfrom("<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">")),
+      stream("/Filter /FlateDecode", t),
+      stream("/Filter /FlateDecode", d),
+      stream("", bfrom("</xdp:xdp>"))
+    ], 1)),
+    _ => None
+  }
+
+func staticPdf() -> Option[bytes] =
+  match (flate(template()), flate(datasets())) {
+    (Some(t), Some(d)) => Some(buildPdf([
+      bfrom("<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R >>"),
+      bfrom("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+      bfrom(placeholderPage(4, 5)),
+      stream("", bfrom("BT /F1 12 Tf 50 780 Td (Static questionnaire page: please answer every question below.) Tj 0 -16 Td (Name, age and office work are on this page.) Tj ET")),
+      bfrom("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+      bfrom("<< /Fields [] /XFA [(template) 7 0 R (datasets) 8 0 R] >>"),
+      stream("/Filter /FlateDecode", t),
+      stream("/Filter /FlateDecode", d)
+    ], 1)),
+    _ => None
+  }
+
+-- ============================================================
+-- One XDP stream, and a plain AcroForm
+-- ============================================================
+
+pure func xdp() -> string =
+  "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">
+<template xmlns=\"http://www.xfa.org/schema/xfa-template/3.3/\"><subform name=\"root\" layout=\"tb\">
+ <subform name=\"main\"><field name=\"fld_City\"><ui><textEdit/></ui><caption><value><text>City</text></value></caption></field></subform>
+</subform></template>
+<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data><root><main><fld_City>Aarhus</fld_City></main></root></xfa:data></xfa:datasets>
+</xdp:xdp>"
+
+func singleStreamPdf() -> bytes =
+  buildPdf([
+    bfrom("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] /XFA 6 0 R >> >>"),
+    bfrom("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    bfrom(placeholderPage(4, 5)),
+    stream("", placeholderText()),
+    bfrom("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+    stream("", bfrom(xdp()))
+  ], 1)
+
+func acroformPdf() -> bytes =
+  buildPdf([
+    bfrom("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] >> >>"),
+    bfrom("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    bfrom("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] >>"),
+    stream("", bfrom("BT /F1 12 Tf 50 780 Td (Plain AcroForm: an ordinary text field below.) Tj ET")),
+    bfrom("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+    bfrom("<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [50 700 300 720] /P 3 0 R >>")
+  ], 1)
+
+-- ============================================================
+
+func write(dir: string, name: string, b: bytes) -> () ! {IO, FS} =
+  match writeFileBytesResult("${dir}/${name}", b) {
+    Ok(_) => println("wrote ${dir}/${name} (${intToStr(blen(b))} bytes)"),
+    Err(e) => { println("Error: ${e}"); exit(1) }
+  }
+
+export func main() -> () ! {IO, FS, Env} =
+  match getArgs() {
+    [dir] => match mkdirAllResult(dir) {
+      Err(e) => { println("Error: ${e}"); exit(1) },
+      Ok(_) => match dynamicPdf() {
+        None => { println("Error: could not compress the packets"); exit(1) },
+        Some(dyn) => {
+          write(dir, "xfa_dynamic_min.pdf", dyn);
+          write(dir, "xfa_single_stream.pdf", singleStreamPdf());
+          match staticPdf() { Some(b) => write(dir, "xfa_static.pdf", b), None => { println("Error: could not compress"); exit(1) } };
+          write(dir, "acroform_plain.pdf", acroformPdf())
+        }
+      }
+    },
+    _ => { println("usage: make_xfa_fixtures OUTDIR"); exit(2) }
+  }

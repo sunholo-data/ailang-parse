@@ -1,0 +1,527 @@
+module docparse/services/pdf_xfa
+
+-- XFA forms: the form inside a PDF that only Adobe Reader can show.
+--
+-- A dynamic XFA PDF carries a placeholder page ("requires Adobe Reader") and
+-- keeps the real form as XML packets in /AcroForm /XFA. pdf_pages reads the
+-- packets out; this module reads them:
+--
+--   template  the form: subforms, fields, draws (static text), scripts
+--   datasets  the answers, bound to fields by name or by explicit reference
+--
+-- The result is the form in document order as blocks (question text and one
+-- "form-field" section per field) and a flat field list for --form-schema.
+--
+-- What is not done: rendering, and running the form's scripts. What scripts
+-- would change is reported instead: a field set by a script on open, calculate
+-- or submit is `computed`; a field under a subform that starts hidden (shown by
+-- a script when the gating question is answered) is `conditional`.
+--
+-- Data binding, in the order XFA applies it:
+--   bind match="none"          not saved: dataPath ""
+--   bind match="dataRef" ref=  $.a.b relative to the enclosing data scope,
+--                              $record.a / $data.a / !a from the top
+--   bind match="global"        the first data node of that name
+--   otherwise (once/normal)    enclosing scope + the field's own name
+-- A named subform moves the data scope for everything under it the same way;
+-- an unnamed one is transparent. Paths carry an index on every segment, as
+-- Adobe's SOM expressions do: form1[0].side1[0].fld_Navn[0].
+
+import std/string (length, substring, find, trim, split, join, intToStr, contains, startsWith, endsWith, stringToInt)
+import std/list (map, filter, foldl, flatMap, reverse, any, concat, length as listLength)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/map (Map, fromList, lookup as mapLookup, insert as mapInsert)
+import std/regex (compile, findAll as reFindAll, replaceAll as reReplaceAll)
+import std/xml (XmlNode, parse, getTag, getText, getAttr, getChildren, nodeKind, KindElement, KindText)
+import std/json (encode, jo, ja, js, jb, kv, Json)
+import docparse/types/document (Block, mkText, mkHeading, mkNamedSection)
+import docparse/services/pdf_pages (XfaPacket)
+
+-- ============================================================
+-- Public types
+-- ============================================================
+
+export type XfaField = {
+  path: string,          -- SOM path, the key --fill takes
+  dataPath: string,      -- where the value lives in datasets; "" when not saved
+  kind: string,          -- text | number | date | checkbox | radio | choice | signature | image
+  caption: string,       -- visible caption, whitespace-normalised
+  context: string,       -- text drawn before it in its section (the question a Ja/Nej answers)
+  options: [string],     -- radio/choice: "value=label"; checkbox: its on, off (and neutral) values
+  value: string,         -- current value from datasets ("" when empty)
+  computed: bool,        -- set by a form script on open, calculate or submit
+  conditional: bool      -- starts hidden; shown by a script
+}
+
+export type XfaForm = {
+  fields: [XfaField],
+  blocks: [Block],
+  dynamic: bool,         -- true when the template lays out its own pages (dynamic XFA)
+  warnings: [string]
+}
+
+-- ============================================================
+-- Pure helpers (names, paths, text)
+-- ============================================================
+
+-- Tag without its namespace prefix: "xfa:datasets" -> "datasets".
+export pure func xfaLocal(tag: string) -> string
+  tests [("xfa:datasets", "datasets"), ("field", "field"), ("a:b:c", "c"), ("", "")]
+{
+  let parts = split(tag, ":");
+  match reverse(parts) { [] => tag, last :: _ => last }
+}
+
+-- One path segment with an explicit index: "a" -> "a[0]", "a[*]" -> "a[0]",
+-- "a[2]" -> "a[2]".
+export pure func xfaSeg(s: string) -> string
+  tests [("a", "a[0]"), ("a[*]", "a[0]"), ("a[2]", "a[2]"), ("", "")]
+{
+  if length(s) == 0 then ""
+  else if endsWith(s, "[*]") then "${substring(s, 0, length(s) - 3)}[0]"
+  else if endsWith(s, "]") && contains(s, "[") then s
+  else "${s}[0]"
+}
+
+pure func xfaJoinPath(a: string, b: string) -> string =
+  if length(a) == 0 then b else if length(b) == 0 then a else "${a}.${b}"
+
+pure func xfaIndexed(ref: string) -> string =
+  join(".", filter(\s. length(s) > 0, map(\s. xfaSeg(trim(s)), split(ref, "."))))
+
+-- A bind ref resolved against the enclosing data scope.
+export pure func xfaResolveRef(ref: string, scope: string, root: string) -> string
+  tests [
+    (("$.udfylder.fld_navn", "form1[0]", "form1[0]"), "form1[0].udfylder[0].fld_navn[0]"),
+    (("$", "form1[0].a[0]", "form1[0]"), "form1[0].a[0]"),
+    (("$record.x[*].y", "form1[0].a[0]", "form1[0]"), "form1[0].x[0].y[0]"),
+    (("$data.form1.z", "form1[0].a[0]", "form1[0]"), "form1[0].z[0]"),
+    (("!y", "form1[0].a[0]", "form1[0]"), "y[0]"),
+    (("b.c", "form1[0]", "form1[0]"), "form1[0].b[0].c[0]")
+  ]
+{
+  let r = trim(ref);
+  if r == "$" then scope
+  else if startsWith(r, "$.") then xfaJoinPath(scope, xfaIndexed(substring(r, 2, length(r))))
+  else if startsWith(r, "$record.") then xfaJoinPath(root, xfaIndexed(substring(r, 8, length(r))))
+  else if r == "$record" then root
+  else if startsWith(r, "$data.") then xfaIndexed(substring(r, 6, length(r)))
+  else if startsWith(r, "!") then xfaIndexed(substring(r, 1, length(r)))
+  else xfaJoinPath(scope, xfaIndexed(r))
+}
+
+-- Whitespace runs to one space, trimmed.
+pure func xfaSquash(s: string) -> string =
+  join(" ", filter(\w. length(w) > 0, flatMap(\l. split(l, " "), split(replaceWs(s), "\n"))))
+
+pure func replaceWs(s: string) -> string =
+  join(" ", split(join(" ", split(join(" ", split(s, "\t")), "\r")), "\u00a0"))
+
+-- ============================================================
+-- XML access
+-- ============================================================
+
+pure func xfaIsEl(n: XmlNode) -> bool = match nodeKind(n) { KindElement => true, _ => false }
+
+pure func xfaKids(n: XmlNode) -> [XmlNode] = filter(xfaIsEl, getChildren(n))
+
+pure func xfaChild(n: XmlNode, tag: string) -> Option[XmlNode] =
+  match filter(\c. xfaLocal(getTag(c)) == tag, xfaKids(n)) { [] => None, c :: _ => Some(c) }
+
+pure func xfaAttr(n: XmlNode, a: string) -> string = getOrElse(getAttr(n, a), "")
+
+-- Visible text of a node: <text>, or rich text in <exData> (XHTML), where
+-- paragraphs and line breaks separate words and spans do not. A span that
+-- embeds a floating field (text a script fills in when the form opens, such
+-- as "de sidste 3 år") becomes "[its name]", so the gap is visible.
+pure func xfaRawText(emb: Map[string, string], n: XmlNode) -> string =
+  match nodeKind(n) {
+    KindText => getText(n),
+    KindElement => {
+      let t = xfaLocal(getTag(n));
+      let ref = xfaEmbedRef(n);
+      if length(ref) > 0 then match mapLookup(emb, ref) {
+        Some(name) => "[${join(" ", split(name, "_"))}]",
+        None => ""
+      }
+      else {
+        let inner = join("", map(\c. xfaRawText(emb, c), getChildren(n)));
+        if t == "p" || t == "br" || t == "li" || t == "div" then " ${inner} " else inner
+      }
+    },
+    _ => ""
+  }
+
+-- The id a rich-text span embeds ("#id" -> "id"), or "".
+pure func xfaEmbedRef(n: XmlNode) -> string {
+  let e = getOrElse(getAttr(n, "xfa:embed"), getOrElse(getAttr(n, "embed"), ""));
+  if startsWith(e, "#") then substring(e, 1, length(e)) else e
+}
+
+-- Every field that has an id, as (id, name): the targets of embeds.
+pure func xfaIdNames(n: XmlNode, acc: [(string, string)]) -> [(string, string)] =
+  foldl(\a c. {
+    let id = xfaAttr(c, "id");
+    let a2 = if length(id) > 0 && xfaLocal(getTag(c)) == "field" then (id, xfaAttr(c, "name")) :: a else a;
+    xfaIdNames(c, a2)
+  }, acc, xfaKids(n))
+
+-- The text inside a <value> element (draws, captions).
+pure func xfaValueText(emb: Map[string, string], v: XmlNode) -> string =
+  xfaSquash(join(" ", map(\c. {
+    let t = xfaLocal(getTag(c));
+    if t == "text" || t == "exData" || t == "integer" || t == "decimal" || t == "float" || t == "date" then xfaRawText(emb, c) else ""
+  }, xfaKids(v))))
+
+pure func xfaCaption(emb: Map[string, string], n: XmlNode) -> string {
+  let fromCaption = match xfaChild(n, "caption") {
+    None => "",
+    Some(c) => match xfaChild(c, "value") { None => "", Some(v) => xfaValueText(emb, v) }
+  };
+  if length(fromCaption) > 0 then fromCaption
+  else match xfaChild(n, "assist") {
+    None => "",
+    Some(a) => match xfaChild(a, "toolTip") { None => "", Some(t) => xfaSquash(xfaRawText(emb, t)) }
+  }
+}
+
+pure func xfaHiddenSelf(n: XmlNode) -> bool {
+  let p = xfaAttr(n, "presence");
+  p == "hidden" || p == "invisible" || p == "inactive"
+}
+
+-- The entries of each <items> list, in order.
+pure func xfaItems(n: XmlNode) -> [[string]] =
+  map(\it. map(\c. xfaSquash(xfaRawText(fromList([]), c)), xfaKids(it)), filter(\c. xfaLocal(getTag(c)) == "items", xfaKids(n)))
+
+pure func xfaUiKind(n: XmlNode) -> string =
+  match xfaChild(n, "ui") {
+    None => "text",
+    Some(ui) => {
+      let ks = filter(\k. xfaLocal(getTag(k)) != "picture" && xfaLocal(getTag(k)) != "extras", xfaKids(ui));
+      match ks {
+        [] => "text",
+        k :: _ => {
+          let t = xfaLocal(getTag(k));
+          if t == "textEdit" || t == "passwordEdit" then "text"
+          else if t == "numericEdit" then "number"
+          else if t == "dateTimeEdit" then "date"
+          else if t == "checkButton" then "checkbox"
+          else if t == "choiceList" then "choice"
+          else if t == "signature" then "signature"
+          else if t == "imageEdit" then "image"
+          else if t == "button" then "button"
+          else if t == "barcode" then "barcode"
+          else "text"
+        }
+      }
+    }
+  }
+
+pure func xfaZip(labels: [string], values: [string], acc: [string]) -> [string] =
+  match labels {
+    [] => reverse(acc),
+    l :: ls => match values {
+      [] => reverse(acc),
+      v :: vs => xfaZip(ls, vs, "${v}=${l}" :: acc)
+    }
+  }
+
+pure func xfaOptions(n: XmlNode, kind: string) -> [string] {
+  let lists = xfaItems(n);
+  if kind == "checkbox" then match lists { vs :: _ => vs, _ => ["1", "0"] }
+  else if kind == "choice" then match lists {
+    [labels] => map(\l. "${l}=${l}", labels),
+    labels :: vals :: _ => xfaZip(labels, vals, []),
+    _ => []
+  }
+  else []
+}
+
+-- ============================================================
+-- Datasets: every leaf's indexed path and text
+-- ============================================================
+
+pure func xfaCountName(prev: [XmlNode], tag: string) -> int =
+  listLength(filter(\p. xfaLocal(getTag(p)) == tag, prev))
+
+pure func xfaDataLeaves(n: XmlNode, prefix: string, acc: [(string, string)]) -> [(string, string)] =
+  xfaDataKids(xfaKids(n), [], prefix, acc)
+
+pure func xfaDataKids(kids: [XmlNode], seen: [XmlNode], prefix: string, acc: [(string, string)]) -> [(string, string)] =
+  match kids {
+    [] => acc,
+    k :: rest => {
+      let t = xfaLocal(getTag(k));
+      let p = xfaJoinPath(prefix, "${t}[${intToStr(xfaCountName(seen, t))}]");
+      let acc2 = if listLength(xfaKids(k)) == 0 then (p, getText(k)) :: acc else xfaDataLeaves(k, p, acc);
+      xfaDataKids(rest, k :: seen, prefix, acc2)
+    }
+  }
+
+-- The <xfa:data> element of the datasets packet, if there is one.
+pure func xfaDataNode(ds: XmlNode) -> Option[XmlNode] =
+  if xfaLocal(getTag(ds)) == "data" then Some(ds)
+  else match filter(\c. xfaLocal(getTag(c)) == "data", xfaKids(ds)) { [] => None, d :: _ => Some(d) }
+
+-- ============================================================
+-- Scripts: fields a script sets on open, calculate or submit
+-- ============================================================
+
+pure func xfaAutoActivity(a: string) -> bool =
+  a == "initialize" || a == "calculate" || a == "docReady" || a == "ready" || a == "layoutReady" ||
+  a == "preSubmit" || a == "preSave" || a == "prePrint" || a == "postSave"
+
+-- Names an on-open/calculate/submit script assigns, matched by `pattern`
+-- whose first group is the name: "name.rawValue =", or the last segment of
+-- xfa.resolveNode("a.b.name").rawValue =. "this" is skipped.
+func xfaScriptNames(template: XmlNode, pattern: string) -> [(string, bool)] =
+  match compile(pattern) {
+    Err(_) => [],
+    Ok(re) => flatMap(\ev.
+      if not xfaAutoActivity(xfaAttr(ev, "activity")) then []
+      -- groups holds the whole match first, then the captures.
+      else flatMap(\m. match m.groups { _ :: g :: _ => if g.text == "this" then [] else [(g.text, true)], _ => [] },
+                   reFindAll(re, getText(ev))),
+      xfaAllEvents(template, []))
+  }
+
+-- Fields whose value a script sets without the user doing anything.
+func xfaScriptSetNames(template: XmlNode) -> [(string, bool)] =
+  xfaScriptNames(template, "([\\p{L}_][\\p{L}0-9_]*)(?:\\[[0-9*]+\\])?\"?\\)?\\.(?:rawValue|formattedValue)\\s*=[^=]")
+
+-- Objects a script hides when the form opens: follow-up sections waiting for
+-- a Ja, and notices meant only for viewers where scripts do not run.
+func xfaScriptHiddenNames(template: XmlNode) -> [(string, bool)] =
+  xfaScriptNames(template, "([\\p{L}_][\\p{L}0-9_]*)(?:\\[[0-9*]+\\])?\"?\\)?\\.presence\\s*=\\s*\"(?:hidden|invisible|inactive)\"")
+
+pure func xfaAllEvents(n: XmlNode, acc: [XmlNode]) -> [XmlNode] =
+  foldl(\a c. if xfaLocal(getTag(c)) == "event" then c :: a else xfaAllEvents(c, a), acc, xfaKids(n))
+
+-- ============================================================
+-- The template walk
+-- ============================================================
+
+type XfaCtx = { som: string, scope: string, root: string, hidden: bool }
+
+type XfaSt = { blocks: [Block], fields: [XfaField], counts: Map[string, int], recent: [string] }
+
+type XfaEnv = { data: Map[string, string], setByScript: Map[string, bool], hiddenByScript: Map[string, bool], emb: Map[string, string] }
+
+-- Hidden when the form opens: by its presence attribute, or by an on-open script.
+func xfaHiddenNow(n: XmlNode, env: XfaEnv) -> bool {
+  let name = xfaAttr(n, "name");
+  xfaHiddenSelf(n) || (length(name) > 0 && getOrElse(mapLookup(env.hiddenByScript, name), false))
+}
+
+-- The name a field shows when it has no caption: its own, without the index.
+pure func xfaShortName(path: string) -> string {
+  let last = match reverse(split(path, ".")) { [] => path, x :: _ => x };
+  let b = find(last, "[");
+  if b > 0 then substring(last, 0, b) else last
+}
+
+-- The SOM segment for a named (or unnamed: #kind) object, and the state
+-- with that name's counter in this scope moved on.
+func xfaNextSeg(st: XfaSt, ctx: XfaCtx, label: string) -> { seg: string, idx: int, st: XfaSt } {
+  let key = "${ctx.som}|${label}";
+  let i = getOrElse(mapLookup(st.counts, key), 0);
+  { seg: "${label}[${intToStr(i)}]", idx: i,
+    st: { blocks: st.blocks, fields: st.fields, counts: mapInsert(st.counts, key, i + 1), recent: st.recent } }
+}
+
+-- Where a container's or field's data lives.
+pure func xfaBindPath(n: XmlNode, ctx: XfaCtx, name: string, idx: int) -> string =
+  match xfaChild(n, "bind") {
+    Some(b) => {
+      let m = xfaAttr(b, "match");
+      if m == "none" then ""
+      else if m == "dataRef" then xfaResolveRef(xfaAttr(b, "ref"), ctx.scope, ctx.root)
+      else if m == "global" then "global:${name}"
+      else if length(name) == 0 then "" else xfaJoinPath(ctx.scope, "${name}[${intToStr(idx)}]")
+    },
+    None => if length(name) == 0 then "" else xfaJoinPath(ctx.scope, "${name}[${intToStr(idx)}]")
+  }
+
+pure func xfaRenderField(f: XfaField) -> string {
+  let label = if length(f.caption) > 0 then f.caption else xfaShortName(f.path);
+  if f.kind == "checkbox" then {
+    let on = match f.options { o :: _ => o, [] => "1" };
+    "${if length(f.value) > 0 && f.value == on then "☒" else "☐"} ${label}"
+  }
+  else if f.kind == "radio" || f.kind == "choice" then {
+    let opts = map(\o. {
+      let eq = find(o, "=");
+      let v = if eq >= 0 then substring(o, 0, eq) else o;
+      let l = if eq >= 0 then substring(o, eq + 1, length(o)) else o;
+      "${if length(f.value) > 0 && f.value == v then "◉" else "○"} ${if length(l) > 0 then l else v}"
+    }, f.options);
+    if length(f.caption) > 0 then "${f.caption}: ${join("  ", opts)}" else join("  ", opts)
+  }
+  else "${label}: ${if length(f.value) > 0 then f.value else "____"}"
+}
+
+-- A field hidden on its own with no caption is the form's plumbing (a copy of
+-- the CPR number, a checksum): listed in the schema, left out of the text.
+func xfaAddField(st: XfaSt, f: XfaField, plumbing: bool) -> XfaSt =
+  { blocks: if plumbing then st.blocks else mkNamedSection("form-field", f.path, [mkText(xfaRenderField(f), "form-field", 0)]) :: st.blocks,
+    fields: f :: st.fields, counts: st.counts, recent: st.recent }
+
+-- The section's text so far, oldest first, capped so a long instruction
+-- block does not swamp the question next to the field.
+pure func xfaContext(st: XfaSt) -> string {
+  let t = join(" / ", reverse(xfaTake(st.recent, 3, [])));
+  if length(t) > 400 then "${substring(t, 0, 397)}..." else t
+}
+
+pure func xfaTake(xs: [string], n: int, acc: [string]) -> [string] =
+  if n <= 0 then reverse(acc) else match xs { [] => reverse(acc), x :: rest => xfaTake(rest, n - 1, x :: acc) }
+
+func xfaValueAt(env: XfaEnv, dataPath: string) -> string =
+  if length(dataPath) == 0 || startsWith(dataPath, "global:") then ""
+  else getOrElse(mapLookup(env.data, dataPath), "")
+
+pure func xfaHasCalc(n: XmlNode) -> bool = match xfaChild(n, "calculate") { Some(_) => true, None => false }
+
+func xfaField(n: XmlNode, ctx: XfaCtx, st: XfaSt, env: XfaEnv) -> XfaSt {
+  let kind = xfaUiKind(n);
+  if kind == "button" || kind == "barcode" then st
+  else {
+    let name = xfaAttr(n, "name");
+    let s = xfaNextSeg(st, ctx, if length(name) > 0 then name else "#field");
+    let dp = xfaBindPath(n, ctx, name, s.idx);
+    let self = xfaHiddenNow(n, env);
+    let cap = xfaCaption(env.emb, n);
+    xfaAddField(s.st, {
+      path: xfaJoinPath(ctx.som, s.seg), dataPath: dp, kind: kind, caption: cap, context: xfaContext(s.st),
+      options: xfaOptions(n, kind), value: xfaValueAt(env, dp),
+      computed: xfaHasCalc(n) || (length(name) > 0 && getOrElse(mapLookup(env.setByScript, name), false)),
+      conditional: ctx.hidden || self
+    }, self && length(cap) == 0)
+  }
+}
+
+-- A radio group: its members are checkButtons whose first item is the value
+-- the group takes when that member is chosen.
+func xfaGroup(n: XmlNode, ctx: XfaCtx, st: XfaSt, env: XfaEnv) -> XfaSt {
+  let name = xfaAttr(n, "name");
+  let s = xfaNextSeg(st, ctx, if length(name) > 0 then name else "#exclGroup");
+  let dp = xfaBindPath(n, ctx, name, s.idx);
+  let members = filter(\c. xfaLocal(getTag(c)) == "field", xfaKids(n));
+  let opts = map(\m. {
+    let on = match xfaItems(m) { (v :: _) :: _ => v, _ => "" };
+    "${on}=${xfaCaption(env.emb, m)}"
+  }, members);
+  xfaAddField(s.st, {
+    path: xfaJoinPath(ctx.som, s.seg), dataPath: dp, kind: "radio", caption: xfaCaption(env.emb, n), context: xfaContext(s.st),
+    options: opts, value: xfaValueAt(env, dp),
+    computed: xfaHasCalc(n) || (length(name) > 0 && getOrElse(mapLookup(env.setByScript, name), false)),
+    conditional: ctx.hidden || xfaHiddenNow(n, env)
+  }, false)
+}
+
+pure func xfaBold(n: XmlNode) -> bool =
+  match xfaChild(n, "font") { Some(f) => xfaAttr(f, "weight") == "bold", None => false }
+
+func xfaDraw(n: XmlNode, st: XfaSt, env: XfaEnv) -> XfaSt {
+  let t = match xfaChild(n, "value") { None => "", Some(v) => xfaValueText(env.emb, v) };
+  if length(t) == 0 then st
+  else {
+    let b = if xfaBold(n) && length(t) <= 120 then mkHeading(t, 3) else mkText(t, "Normal", 0);
+    { blocks: b :: st.blocks, fields: st.fields, counts: st.counts, recent: t :: st.recent }
+  }
+}
+
+-- The first container to start hidden wraps what it holds in an
+-- "xfa-conditional" section: shown by the form only in some cases.
+func xfaContainer(n: XmlNode, ctx: XfaCtx, st: XfaSt, env: XfaEnv) -> XfaSt {
+  let name = xfaAttr(n, "name");
+  let startsHidden = not ctx.hidden && xfaHiddenNow(n, env);
+  let hidden = ctx.hidden || startsHidden;
+  let s = if length(name) == 0 then { seg: "", idx: 0, st: st } else xfaNextSeg(st, ctx, name);
+  let som = xfaJoinPath(ctx.som, s.seg);
+  let bp = if length(name) == 0 then ctx.scope else xfaBindPath(n, ctx, name, s.idx);
+  let bindNone = match xfaChild(n, "bind") { Some(b) => xfaAttr(b, "match") == "none", None => false };
+  let scope = if length(name) == 0 || bindNone || startsWith(bp, "global:") then ctx.scope else bp;
+  let root = if length(ctx.root) == 0 then scope else ctx.root;
+  let inner = xfaWalkKids(xfaKids(n), { som: som, scope: scope, root: root, hidden: hidden },
+                          { blocks: if startsHidden then [] else s.st.blocks, fields: s.st.fields, counts: s.st.counts,
+                            recent: if length(name) == 0 then s.st.recent else [] }, env);
+  let blocks = if not startsHidden then inner.blocks
+               else match inner.blocks {
+                 [] => s.st.blocks,
+                 _ => mkNamedSection("xfa-conditional", if length(som) > 0 then som else ctx.som, reverse(inner.blocks)) :: s.st.blocks
+               };
+  { blocks: blocks, fields: inner.fields, counts: inner.counts, recent: if length(name) == 0 then inner.recent else st.recent }
+}
+
+func xfaWalkKids(kids: [XmlNode], ctx: XfaCtx, st: XfaSt, env: XfaEnv) -> XfaSt =
+  match kids {
+    [] => st,
+    k :: rest => xfaWalkKids(rest, ctx, xfaWalkNode(k, ctx, st, env), env)
+  }
+
+func xfaWalkNode(n: XmlNode, ctx: XfaCtx, st: XfaSt, env: XfaEnv) -> XfaSt {
+  let t = xfaLocal(getTag(n));
+  if t == "subform" || t == "area" || t == "subformSet" then xfaContainer(n, ctx, st, env)
+  else if t == "field" then xfaField(n, ctx, st, env)
+  else if t == "exclGroup" then xfaGroup(n, ctx, st, env)
+  else if t == "draw" then xfaDraw(n, st, env)
+  else st
+}
+
+-- ============================================================
+-- Public API
+-- ============================================================
+
+pure func xfaPacket(packets: [XfaPacket], want: string) -> string =
+  match filter(\p. p.name == want, packets) { [] => "", p :: _ => p.xml }
+
+-- The template's root subform lays out its own pages when its layout flows
+-- (layout="tb" / "lr-tb" / "rl-tb"): that is a dynamic form.
+pure func xfaIsDynamic(template: XmlNode) -> bool =
+  match filter(\c. xfaLocal(getTag(c)) == "subform", xfaKids(template)) {
+    [] => false,
+    r :: _ => { let l = xfaAttr(r, "layout"); l == "tb" || l == "lr-tb" || l == "rl-tb" }
+  }
+
+-- Read the form from its packets (as pdfXfaPackets returns them). A single
+-- "xdp" packet holding the whole XDP document is also accepted.
+export func xfaParse(packets: [XfaPacket]) -> Result[XfaForm, string] {
+  let whole = xfaPacket(packets, "xdp");
+  let tXml = if length(whole) > 0 then whole else xfaPacket(packets, "template");
+  if length(tXml) == 0 then Err("the XFA form has no template packet")
+  else match parse(tXml) {
+    Err(e) => Err("the XFA template is not well-formed XML: ${e}"),
+    Ok(doc) => {
+      let template = if xfaLocal(getTag(doc)) == "template" then doc
+                     else match filter(\c. xfaLocal(getTag(c)) == "template", xfaKids(doc)) { [] => doc, t :: _ => t };
+      let dsXml = if length(whole) > 0 then whole else xfaPacket(packets, "datasets");
+      let dataPairs = if length(dsXml) == 0 then [] else match parse(dsXml) {
+        Err(_) => [],
+        Ok(ds) => {
+          let dsRoot = if xfaLocal(getTag(ds)) == "datasets" then ds
+                       else match filter(\c. xfaLocal(getTag(c)) == "datasets", xfaKids(ds)) { [] => ds, d :: _ => d };
+          match xfaDataNode(dsRoot) { None => [], Some(d) => xfaDataLeaves(d, "", []) }
+        }
+      };
+      let dsWarn = if length(dsXml) > 0 && listLength(dataPairs) == 0 then ["the datasets packet has no data values"] else [];
+      let env = { data: fromList(dataPairs), setByScript: fromList(xfaScriptSetNames(template)),
+                  hiddenByScript: fromList(xfaScriptHiddenNames(template)),
+                  emb: fromList(xfaIdNames(template, [])) };
+      let st = xfaWalkKids(xfaKids(template), { som: "", scope: "", root: "", hidden: false },
+                           { blocks: [], fields: [], counts: fromList([]), recent: [] }, env);
+      Ok({ fields: reverse(st.fields), blocks: reverse(st.blocks), dynamic: xfaIsDynamic(template), warnings: dsWarn })
+    }
+  }
+}
+
+pure func xfaFieldJson(f: XfaField) -> Json =
+  jo([kv("path", js(f.path)), kv("kind", js(f.kind)), kv("caption", js(f.caption)), kv("context", js(f.context)),
+      kv("options", ja(map(js, f.options))), kv("value", js(f.value)), kv("dataPath", js(f.dataPath)),
+      kv("computed", jb(f.computed)), kv("conditional", jb(f.conditional))])
+
+-- The field list as JSON: what --form-schema prints and --fill takes keys from.
+export pure func xfaSchemaJson(fields: [XfaField]) -> string =
+  encode(ja(map(xfaFieldJson, fields)))

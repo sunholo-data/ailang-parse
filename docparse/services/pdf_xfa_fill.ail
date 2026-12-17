@@ -1,0 +1,342 @@
+module docparse/services/pdf_xfa_fill
+
+-- Fill an XFA form without Adobe: write answers into its datasets packet and
+-- append that packet to the PDF as an incremental update.
+--
+-- Why the datasets packet: a dynamic XFA form is rebuilt from template +
+-- datasets every time it is opened, and its on-open scripts restore what is
+-- shown (follow-up sections, computed fields) from the data. Writing the data
+-- is what Adobe itself does when a form is saved.
+--
+-- Why edit text instead of a parsed tree: the datasets XML mixes a prefixed
+-- namespace (xfa:) and a default namespace on the form's own data. std/xml
+-- drops both on serialize (reported upstream), and a datasets packet without
+-- them is not one Adobe will read. So elements are located by scanning tags,
+-- and only the targeted elements' bytes change; everything else is copied.
+--
+-- What is checked before anything is written (report, not silence):
+--   unknown    no field has that path
+--   rejected   the field is not saved (bind none), is a signature/image, or
+--              the value is not one the field allows
+--   computed   written, but a form script sets this field and will overwrite it
+--   conditional written, but the field sits in a part the form shows only for
+--              certain answers; the gating question needs its answer too
+
+import std/string (length, substring, find, trim, split, join, intToStr, stringToInt, stringToFloat, toLower, startsWith, endsWith, contains)
+import std/list (map, filter, foldl, reverse, concat, any, length as listLength)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import std/map (Map, fromList, lookup as mapLookup)
+import std/regex (compile, findAll as reFindAll, RegexMatch)
+import std/xml (escapeXml)
+import std/json (Json, JString, JBool, JNumber, JInt, JNull, decode, asObject)
+import std/bytes (fromString as bfrom, toBase64)
+import std/deflate (deflateZlib)
+import docparse/services/pdf_pages (pdfXfaPackets, pdfAppendStreams, XfaPacket)
+import docparse/services/pdf_xfa (xfaParse, XfaField)
+
+-- ============================================================
+-- Report
+-- ============================================================
+
+export type XfaFillReport = {
+  filled: [string],
+  unknown: [string],
+  rejected: [{ path: string, reason: string }],
+  computed: [string],
+  conditional: [string]
+}
+
+-- ============================================================
+-- Values: what a field accepts
+-- ============================================================
+
+pure func xffOptValue(o: string) -> string { let e = find(o, "="); if e >= 0 then substring(o, 0, e) else o }
+pure func xffOptLabel(o: string) -> string { let e = find(o, "="); if e >= 0 then substring(o, e + 1, length(o)) else o }
+
+pure func xffNth(xs: [string], i: int, d: string) -> string =
+  match xs { [] => d, x :: rest => if i == 0 then x else xffNth(rest, i - 1, d) }
+
+-- The value to store for a checkbox. Its items list the on value first, then
+-- off; true/yes/ja/on/x and the on value itself mean on.
+export pure func xffCheckbox(options: [string], v: string) -> Result[string, string]
+  tests [
+    ((["1", "0"], "true"), Ok("1")),
+    ((["1", "0"], "Ja"), Ok("1")),
+    ((["1", "0"], "false"), Ok("0")),
+    ((["1", "0"], ""), Ok("0")),
+    ((["Y", "N"], "Y"), Ok("Y")),
+    ((["1", "0"], "maybe"), Err("a checkbox takes true or false (or 1 / 0)"))
+  ]
+{
+  let on = xffNth(options, 0, "1");
+  let off = xffNth(options, 1, "0");
+  let l = toLower(trim(v));
+  if v == on || l == "true" || l == "yes" || l == "ja" || l == "on" || l == "x" then Ok(on)
+  else if v == off || l == "false" || l == "no" || l == "nej" || l == "off" || l == "" then Ok(off)
+  else Err("a checkbox takes true or false (or ${on} / ${off})")
+}
+
+-- The value to store for a radio group or list: an option's value, or its
+-- label (any case) when that names exactly one option.
+export pure func xffChoice(options: [string], v: string) -> Result[string, string]
+  tests [
+    ((["Nej=Nej", "Ja=Ja"], "Ja"), Ok("Ja")),
+    ((["1=Yes", "2=No"], "no"), Ok("2")),
+    ((["1=Yes", "2=No"], "2"), Ok("2")),
+    ((["1=Yes", "2=No"], "Maybe"), Err("allowed: 1 (Yes), 2 (No)"))
+  ]
+{
+  if any(\o. xffOptValue(o) == v, options) then Ok(v)
+  else match filter(\o. toLower(xffOptLabel(o)) == toLower(trim(v)), options) {
+    [o] => Ok(xffOptValue(o)),
+    _ => Err("allowed: ${join(", ", map(\o. if xffOptLabel(o) == xffOptValue(o) then xffOptValue(o) else "${xffOptValue(o)} (${xffOptLabel(o)})", options))}")
+  }
+}
+
+@allow_empty_ok("an empty value clears the field; it is a real answer, not a failed conversion")
+pure func xffNormalise(f: XfaField, v: string) -> Result[string, string] =
+  if length(f.dataPath) == 0 then Err("the form does not save this field (a script fills it, or it is display only)")
+  else if startsWith(f.dataPath, "global:") then Err("globally bound fields are not filled yet")
+  else if f.kind == "signature" || f.kind == "image" then Err("a ${f.kind} field cannot be filled with text")
+  else if f.kind == "checkbox" then xffCheckbox(f.options, v)
+  else if f.kind == "radio" || f.kind == "choice" then xffChoice(f.options, v)
+  else if f.kind == "number" then match stringToFloat(trim(v)) {
+    Some(_) => Ok(trim(v)),
+    None => if length(trim(v)) == 0 then Ok("") else Err("a number field takes digits with a . decimal point")
+  }
+  else Ok(v)
+
+-- ============================================================
+-- Datasets: locate elements by scanning tags
+-- ============================================================
+
+-- One element of the XML: its name as written (with any prefix), its parent,
+-- and the rune offsets of its start tag and end tag. A self-closing element
+-- has close0 == close1 == open1.
+type XffEl = { id: int, name: string, parent: int, open0: int, open1: int, close0: int, close1: int, selfClosing: bool }
+
+type XffScan = { stack: [{ id: int, name: string, open0: int, open1: int, parent: int }], done: [XffEl], next: int }
+
+pure func xffLocal(tag: string) -> string = match reverse(split(tag, ":")) { [] => tag, x :: _ => x }
+
+pure func xffGroup(m: RegexMatch, i: int) -> string =
+  match m.groups { [] => "", _ => xffGroupAt(m.groups, i) }
+
+pure func xffGroupAt(gs: [{ start: int, end: int, text: string }], i: int) -> string =
+  match gs { [] => "", g :: rest => if i == 0 then g.text else xffGroupAt(rest, i - 1) }
+
+pure func xffTop(st: XffScan) -> int = match st.stack { [] => -1, t :: _ => t.id }
+
+pure func xffStep(st: XffScan, m: RegexMatch) -> XffScan {
+  -- groups: 0 whole, 1 "/" of an end tag, 2 name, 3 attributes, 4 "/" of a self-closing tag
+  let isEnd = xffGroup(m, 1) == "/";
+  let name = xffGroup(m, 2);
+  if isEnd then match st.stack {
+    [] => st,
+    t :: rest => { stack: rest, next: st.next,
+                   done: { id: t.id, name: t.name, parent: t.parent, open0: t.open0, open1: t.open1,
+                           close0: m.start, close1: m.end, selfClosing: false } :: st.done }
+  }
+  else if xffGroup(m, 4) == "/" then
+    { stack: st.stack, next: st.next + 1,
+      done: { id: st.next, name: name, parent: xffTop(st), open0: m.start, open1: m.end,
+              close0: m.end, close1: m.end, selfClosing: true } :: st.done }
+  else { stack: { id: st.next, name: name, open0: m.start, open1: m.end, parent: xffTop(st) } :: st.stack,
+         next: st.next + 1, done: st.done }
+}
+
+func xffScan(xml: string) -> Result[[XffEl], string] =
+  match compile("<(/?)([^\\s/>!?]+)([^>]*?)(/?)>") {
+    Err(e) => Err(e),
+    Ok(re) => {
+      let st = foldl(xffStep, { stack: [], done: [], next: 0 }, reFindAll(re, xml));
+      match st.stack { [] => Ok(st.done), _ => Err("the datasets XML has unclosed elements") }
+    }
+  }
+
+pure func xffKidsNamed(els: [XffEl], parent: int, local: string) -> [XffEl] =
+  xffSortById(filter(\e. e.parent == parent && xffLocal(e.name) == local, els))
+
+pure func xffSortById(es: [XffEl]) -> [XffEl] =
+  match es {
+    [] => [],
+    p :: rest => concat(xffSortById(filter(\e. e.id < p.id, rest)), p :: xffSortById(filter(\e. e.id >= p.id, rest)))
+  }
+
+pure func xffElAt(es: [XffEl], i: int) -> Option[XffEl] =
+  match es { [] => None, e :: rest => if i == 0 then Some(e) else xffElAt(rest, i - 1) }
+
+-- "form1[0].udfylder[2].x[0]" -> [("form1", 0), ("udfylder", 2), ("x", 0)]
+export pure func xffSegs(path: string) -> [(string, int)] =
+  map(\s. {
+    let b = find(s, "[");
+    if b < 0 then (s, 0)
+    else (substring(s, 0, b), getOrElse(stringToInt(substring(s, b + 1, length(s) - 1)), 0))
+  }, filter(\s. length(s) > 0, split(path, ".")))
+
+pure func xffNewXml(segs: [(string, int)], inner: string) -> string =
+  match reverse(segs) {
+    [] => inner,
+    _ => foldl(\acc s. match s { (n, _) => "<${n}>${acc}</${n}>" }, inner, reverse(segs))
+  }
+
+pure func xffSplice(xml: string, from: int, to: int, insert: string) -> string =
+  "${substring(xml, 0, from)}${insert}${substring(xml, to, length(xml))}"
+
+-- The element's start tag rewritten so it is no longer self-closing.
+pure func xffOpenTag(xml: string, e: XffEl) -> string {
+  let t = trim(substring(xml, e.open0, e.open1 - 2));
+  "${t}>"
+}
+
+-- Put `value` at `path` (indexed, relative to <xfa:data>), creating the
+-- elements on the way that are not there yet.
+export func xffSetData(xml: string, path: string, value: string) -> Result[string, string] =
+  match xffScan(xml) {
+    Err(e) => Err(e),
+    Ok(els) => match filter(\e. xffLocal(e.name) == "data", xffSortById(els)) {
+      [] => Err("the datasets packet has no <xfa:data> element"),
+      d :: _ => xffSetUnder(xml, els, d, xffSegs(path), escapeXml(value))
+    }
+  }
+
+func xffSetUnder(xml: string, els: [XffEl], cur: XffEl, segs: [(string, int)], esc: string) -> Result[string, string] =
+  match segs {
+    [] =>
+      if any(\e. e.parent == cur.id, els) then Err("the data at this path is a group of values, not one value")
+      else if cur.selfClosing then Ok(xffSplice(xml, cur.open0, cur.open1, "${xffOpenTag(xml, cur)}${esc}</${cur.name}>"))
+      else Ok(xffSplice(xml, cur.open1, cur.close0, esc)),
+    s :: rest => match s {
+      (name, idx) => {
+        let kids = xffKidsNamed(els, cur.id, name);
+        match xffElAt(kids, idx) {
+          Some(k) => xffSetUnder(xml, els, k, rest, esc),
+          None =>
+            if idx != listLength(kids) then Err("${name}[${intToStr(idx)}] would leave a gap: the data has ${intToStr(listLength(kids))} of them")
+            else {
+              let fresh = xffNewXml(segs, esc);
+              if cur.selfClosing then Ok(xffSplice(xml, cur.open0, cur.open1, "${xffOpenTag(xml, cur)}${fresh}</${cur.name}>"))
+              else Ok(xffSplice(xml, cur.close0, cur.close0, fresh))
+            }
+        }
+      }
+    }
+  }
+
+-- ============================================================
+-- Fill
+-- ============================================================
+
+type XffPlan = { sets: [(string, string)], report: XfaFillReport }
+
+pure func xffPlan(fields: Map[string, XfaField], values: [(string, string)]) -> XffPlan =
+  foldl(\p kvp. match kvp {
+    (path, v) => match mapLookup(fields, path) {
+      None => { sets: p.sets, report: { filled: p.report.filled, unknown: path :: p.report.unknown, rejected: p.report.rejected,
+                                        computed: p.report.computed, conditional: p.report.conditional } },
+      Some(f) => match xffNormalise(f, v) {
+        Err(why) => { sets: p.sets, report: { filled: p.report.filled, unknown: p.report.unknown,
+                                              rejected: { path: path, reason: why } :: p.report.rejected,
+                                              computed: p.report.computed, conditional: p.report.conditional } },
+        Ok(stored) => { sets: (f.dataPath, stored) :: p.sets,
+                        report: { filled: path :: p.report.filled, unknown: p.report.unknown, rejected: p.report.rejected,
+                                  computed: if f.computed then path :: p.report.computed else p.report.computed,
+                                  conditional: if f.conditional then path :: p.report.conditional else p.report.conditional } }
+      }
+    }
+  }, { sets: [], report: { filled: [], unknown: [], rejected: [], computed: [], conditional: [] } }, values)
+
+func xffApply(xml: string, sets: [(string, string)]) -> Result[string, string] =
+  match sets {
+    [] => Ok(xml),
+    s :: rest => match s {
+      (dp, v) => match xffSetData(xml, dp, v) {
+        Err(e) => Err("${dp}: ${e}"),
+        Ok(x2) => xffApply(x2, rest)
+      }
+    }
+  }
+
+pure func xffRev(r: XfaFillReport) -> XfaFillReport =
+  { filled: reverse(r.filled), unknown: reverse(r.unknown), rejected: reverse(r.rejected),
+    computed: reverse(r.computed), conditional: reverse(r.conditional) }
+
+pure func xffDatasets(packets: [XfaPacket]) -> Option[XfaPacket] =
+  match filter(\p. p.name == "datasets", packets) { [] => None, p :: _ => Some(p) }
+
+-- Fill the form in a PDF (base64) with (SOM path, value) pairs, as
+-- --form-schema lists the paths. Nothing is written when any value is
+-- unknown or rejected unless `partial` is set; then those are skipped and
+-- reported. Returns the filled PDF (base64) and the report.
+export func xfaFill(pdfBase64: string, values: [(string, string)], partial: bool)
+  -> Result[{ pdf: string, report: XfaFillReport }, string] =
+  match pdfXfaPackets(pdfBase64) {
+    Err(e) => Err(e),
+    Ok(x) => match x.packets {
+      [] => Err("this PDF is not an XFA form"),
+      _ => match xffDatasets(x.packets) {
+        None => Err("the form keeps no separate datasets packet; filling a single-stream XDP form is not supported yet"),
+        Some(ds) => match xfaParse(x.packets) {
+          Err(e) => Err(e),
+          Ok(form) => {
+            let plan = xffPlan(fromList(map(\f. (f.path, f), form.fields)), values);
+            let report = xffRev(plan.report);
+            if not partial && (listLength(report.unknown) > 0 || listLength(report.rejected) > 0)
+            then Err("${xfaFillReportText(report, false)}Pass --allow-partial to write the valid values and skip the rest.")
+            else match xffApply(ds.xml, reverse(plan.sets)) {
+              Err(e) => Err(e),
+              Ok(newXml) => match deflateZlib(toBase64(bfrom(newXml)), 6) {
+                Err(e) => Err("could not compress the datasets packet: ${e}"),
+                Ok(z) => match pdfAppendStreams(pdfBase64, [{ num: ds.ref, dict: "/Filter /FlateDecode", data: z }]) {
+                  Err(e) => Err(e),
+                  Ok(pdf) => Ok({ pdf: pdf, report: report })
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+-- Values from a JSON object: strings as given, true/false as "true"/"false",
+-- numbers in plain notation, null as "".
+pure func xffJsonValue(j: Json) -> Option[string] =
+  match j {
+    JString(s) => Some(s),
+    JBool(b) => Some(if b then "true" else "false"),
+    JInt(i) => Some(intToStr(i)),
+    JNumber(f) => Some(show(f)),
+    JNull => Some(""),
+    _ => None
+  }
+
+@allow_empty_ok("the fold starts from no values; an empty JSON object is a valid, empty fill")
+export pure func xfaValuesFromJson(text: string) -> Result[[(string, string)], string] =
+  match decode(text) {
+    Err(e) => Err("the values file is not JSON: ${e}"),
+    Ok(j) => match asObject(j) {
+      None => Err("the values file must be one JSON object of \"path\": value"),
+      Some(kvs) => foldl(\acc kv. match acc {
+        Err(e) => Err(e),
+        Ok(xs) => match xffJsonValue(kv.value) {
+          None => Err("${kv.key}: a value must be a string, number, true/false or null"),
+          Some(v) => Ok(concat(xs, [(kv.key, v)]))
+        }
+      }, Ok([]), kvs)
+    }
+  }
+
+-- `written` says whether the file was written: the same report explains a
+-- refusal (nothing written) and a fill.
+export pure func xfaFillReportText(r: XfaFillReport, written: bool) -> string {
+  let line = \label. \xs. if listLength(xs) == 0 then "" else "${label} (${intToStr(listLength(xs))}):\n${join("\n", map(\x. "  ${x}", xs))}\n";
+  join("", [
+    line(if written then "Filled" else "Valid, would be filled")(r.filled),
+    line("Unknown path, not written")(r.unknown),
+    line("Rejected, not written")(map(\x. "${x.path}: ${x.reason}", r.rejected)),
+    line(if written then "Written, but a form script sets this field" else "Valid, but a form script sets this field")(r.computed),
+    line("Inside a part the form shows only for certain answers (answer the question that opens it too)")(r.conditional)
+  ])
+}
