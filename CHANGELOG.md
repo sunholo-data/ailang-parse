@@ -9,6 +9,27 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## Unreleased
+
+**Requires AILANG >= 1.0.0** (unchanged). XFA PDF forms — the dynamic forms only Adobe Reader opens (insurer, pension, bank and government forms) — are read and filled. Design: [v0_74_0_xfa_forms.md](design_docs/planned/v0_74_0/v0_74_0_xfa_forms.md). New modules: `docparse/services/pdf_xfa`, `pdf_xfa_fill`, `xfa_cli`.
+
+### Reading
+- **Detection on every PDF.** A PDF with an `/AcroForm /XFA` entry used to parse to its placeholder page ("requires Adobe Reader 8 or higher") with no hint that the form was missing. The form is now read from its XFA template: a dynamic form (`/NeedsRendering true`, or a placeholder page) becomes the document; a static form's fields follow its page text in an `xfa-form` section. A warning says which, and that form scripts were not run.
+- **The form in order:** question text (rich text flattened, embedded floating fields shown as `[name]`), and one `form-field` section per field rendered as `Name: ____`, `☐ Office work`, `○ Nej  ○ Ja`. Parts a script shows only for certain answers are wrapped in `xfa-conditional` sections, labelled in Markdown.
+- **`--form-schema`** prints every field as JSON: SOM path, kind, caption, the question it answers (`context`), options (`value=label`), current value, the datasets path it binds to (`dataRef`, `$record`, `bind none`, normal binding), and whether a script sets it (`computed`) or it starts hidden (`conditional`). A real 1.4 MB insurer form: 2,614 fields in ~5 s.
+- `pdf_pages`: `pdfXfaPackets` reads the packets (array or single stream, catalog and AcroForm in object streams included).
+
+### Filling
+- **`--fill values.json --out filled.pdf`** writes answers into the datasets packet and appends it as an incremental update: the original bytes are kept exactly, so the result is what Adobe itself would save. Checkbox, radio and list values are checked against the form's items (labels accepted, any case); numbers must parse; fields the form does not save are refused. Any unknown path or refused value writes nothing (exit 1) unless `--allow-partial`. The report also lists values a script will overwrite and values inside conditional parts.
+- The datasets XML is edited in place (tags located by scan, only the targeted elements change), because a parse/serialize round trip through `std/xml` drops namespace declarations.
+- `pdf_pages`: `pdfAppendStreams` (incremental update; classic table after a table, cross-reference stream after a stream; `pdfpgBeByte` Z3-verified).
+
+### Tests
+- `tests/test_xfa_forms.sh` (TST-XFA-01..08) on synthetic forms from `tests/fixtures/xfa/make_xfa_fixtures.ail`; set `DOCPARSE_XFA_LOCAL` to a folder of real forms to run fill + read-back on them too. Real forms are never committed.
+
+### Not yet
+- Filling single-stream XDP forms, globally bound fields, repeating-subform instances beyond the first, and static-XFA widget appearances.
+
 ## [v0.73.0](https://github.com/sunholo-data/ailang-parse/compare/v0.72.0...v0.73.0) — 2026-12-16
 
 **Requires AILANG >= 1.0.0** (unchanged). Deterministic offline image OCR with pixel coordinates (`--image-backend rapidocr`, `docparse-ocr/v1`) and CAD/BIM Z3 contract & edge-case coverage.

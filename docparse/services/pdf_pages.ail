@@ -27,10 +27,10 @@ module docparse/services/pdf_pages
 -- is given is rendered from the original and from its split file, and the two
 -- images must be identical.
 
-import std/bytes (fromBase64, toBase64, toString as bstr, fromString as bfrom, sliceLen, byteAt, length as blen, toInts, concatList)
+import std/bytes (fromBase64, toBase64, toString as bstr, fromString as bfrom, sliceLen, byteAt, length as blen, toInts, fromInts, concatList)
 import std/deflate (inflateZlib)
 import std/string (length, substring, find, trim, split, stringToInt, intToStr, charAt, contains, join)
-import std/list (map, filter, reverse, length as llen, concat, flatMap, nthOr, any)
+import std/list (map, filter, foldl, reverse, length as llen, concat, flatMap, nthOr, any)
 import std/map (fromList, lookup as mapLookup, values as mapValues)
 import std/option (Option, Some, None, getOrElse)
 import std/result (Result, Ok, Err)
@@ -619,7 +619,7 @@ pure func pdfpgPairs(entries: [PdfpgEntry], acc: [(int, PdfpgEntry)]) -> [(int, 
 pure func pdfpgFlatten(sections: [[PdfpgEntry]], acc: [PdfpgEntry]) -> [PdfpgEntry] =
   match sections { [] => acc, s :: rest => pdfpgFlatten(rest, concat(acc, s)) }
 
-type PdfpgOpened = { doc: PdfpgDoc, pages: [int] }
+type PdfpgOpened = { doc: PdfpgDoc, pages: [int], root: int }
 
 func pdfpgOpen(data: bytes) -> Result[PdfpgOpened, string] {
   let n = blen(data);
@@ -637,7 +637,7 @@ func pdfpgOpen(data: bytes) -> Result[PdfpgOpened, string] {
       let stmPairs = map(\s. (s, pdfpgLoadStm(data, xmap, s)), pdfpgStmNums(entries, fromList([]), []));
       let doc = { data: data, x: xmap, stms: fromList(stmPairs), top: pdfpgMaxNum(entries, 0) };
       let pages = pdfpgPagesOf(doc, pdfpgDictRef(pdfpgObjText(doc, x.root), "/Pages"), 0);
-      if llen(pages) == 0 then Err("no pages found") else Ok({ doc: doc, pages: pages })
+      if llen(pages) == 0 then Err("no pages found") else Ok({ doc: doc, pages: pages, root: x.root })
     }
   }
 }
@@ -790,5 +790,288 @@ export func pdfPackedObjects(pdfBase64: string) -> Result[string, string] =
     Some(data) => match pdfpgOpen(data) {
       Err(e) => Err(e),
       Ok(o) => Ok(join("", pdfpgPackedText(o.doc, mapValues(o.doc.x), [])))
+    }
+  }
+
+-- ============================================================
+-- XFA form packets
+-- ============================================================
+--
+-- An XFA form keeps its real content as XML in the /AcroForm /XFA entry of
+-- the catalog: one stream, or an array of (name) stream pairs — preamble,
+-- config, template, datasets, ... A dynamic XFA form's page is only a
+-- placeholder saying "requires Adobe Reader"; the template holds the form.
+
+-- End of the literal string whose body starts at i: the index of its
+-- closing ")". Nested parentheses balance; a backslash escapes one character.
+pure func pdfpgLitEnd(d: string, i: int, depth: int) -> int =
+  if i >= length(d) then length(d)
+  else {
+    let c = charAt(d, i);
+    if c == "\\" then pdfpgLitEnd(d, i + 2, depth)
+    else if c == "(" then pdfpgLitEnd(d, i + 1, depth + 1)
+    else if c == ")" then (if depth == 0 then i else pdfpgLitEnd(d, i + 1, depth - 1))
+    else pdfpgLitEnd(d, i + 1, depth)
+  }
+
+-- After a packet's name, its "N G R". Stops (keeping what it has) at anything else.
+pure func pdfpgXfaRef(d: string, nameEnd: int, name: string, acc: [{ name: string, ref: int }]) -> [{ name: string, ref: int }] {
+  let a = pdfpgIntAt(d, nameEnd);
+  let g = if a.next >= 0 then pdfpgIntAt(d, a.next) else { v: 0, next: -1 };
+  let r = if g.next >= 0 then pdfpgSkipWs(d, g.next) else -1;
+  if r >= 0 && r < length(d) && charAt(d, r) == "R" then pdfpgXfaArray(d, r + 1, { name: name, ref: a.v } :: acc)
+  else reverse(acc)
+}
+
+-- The (name, object number) pairs of an /XFA array, in order.
+pure func pdfpgXfaArray(d: string, i: int, acc: [{ name: string, ref: int }]) -> [{ name: string, ref: int }] {
+  let s = pdfpgSkipWs(d, i);
+  if s >= length(d) then reverse(acc)
+  else {
+    let c = charAt(d, s);
+    if c == "[" then pdfpgXfaArray(d, s + 1, acc)
+    else if c == "(" then { let e = pdfpgLitEnd(d, s + 1, 0); pdfpgXfaRef(d, e + 1, substring(d, s + 1, e), acc) }
+    else if c == "<" then {
+      let e = find(substring(d, s, length(d)), ">");
+      if e < 0 then reverse(acc) else pdfpgXfaRef(d, s + e + 1, substring(d, s + 1, s + e), acc)
+    }
+    else reverse(acc)
+  }
+}
+
+export pure func pdfXfaArrayTestShape(d: string) -> string
+  tests [
+    ("[(preamble) 45 0 R (template) 47 0 R (datasets) 48 0 R]", "preamble=45|template=47|datasets=48"),
+    ("[ (a\\)b) 3 0 R ]", "a\\)b=3"),
+    ("[(x(y)z) 9 0 R (broken) 10]", "x(y)z=9"),
+    ("[]", "")
+  ]
+{
+  join("|", map(\p. "${p.name}=${intToStr(p.ref)}", pdfpgXfaArray(d, 0, [])))
+}
+
+-- True when a stream's /Filter is absent or FlateDecode alone.
+export pure func pdfpgFlateOnly(f: string) -> bool
+  tests [("", true), ("/FlateDecode", true), ("[/FlateDecode]", true), ("[ /FlateDecode ]", true),
+         ("/DCTDecode", false), ("[/ASCII85Decode /FlateDecode]", false)]
+{
+  length(f) == 0 || (contains(f, "/FlateDecode") && llen(split(f, "/")) == 2)
+}
+
+func pdfpgXfaStream(doc: PdfpgDoc, num: int) -> Result[string, string] {
+  let e = pdfpgEntry(doc.x, num);
+  if e.kind != 1 then Err("XFA packet object ${intToStr(num)} is not a stream stored in the file")
+  else {
+    let t = pdfpgDictAt(doc.data, e.a);
+    let d = pdfpgBareDict(t);
+    let f = pdfpgDictValue(d, "/Filter");
+    if not pdfpgFlateOnly(f) then Err("XFA packet object ${intToStr(num)} uses filter ${f}, which this reader does not decode")
+    else if pdfpgDictInt(d, "/Predictor") >= 2 then Err("XFA packet object ${intToStr(num)} uses a predictor this reader does not handle")
+    else match pdfpgStreamBytes(doc.data, e.a, pdfpgStreamLen(doc.data, doc.x, t)) {
+      None => Err("XFA packet object ${intToStr(num)} has no stream data"),
+      Some(raw) =>
+        if length(f) == 0 then Ok(bstr(raw))
+        else match pdfpgInflate(raw) {
+          None => Err("XFA packet object ${intToStr(num)} would not inflate"),
+          Some(b) => Ok(bstr(b))
+        }
+    }
+  }
+}
+
+-- One XFA packet: its name, its XML, and the object that holds it (what a
+-- fill replaces).
+export type XfaPacket = { name: string, xml: string, ref: int }
+
+func pdfpgXfaRead(doc: PdfpgDoc, pairs: [{ name: string, ref: int }], acc: [XfaPacket]) -> Result[[XfaPacket], string] =
+  match pairs {
+    [] => Ok(reverse(acc)),
+    p :: rest => match pdfpgXfaStream(doc, p.ref) {
+      Err(e) => Err(e),
+      Ok(x) => pdfpgXfaRead(doc, rest, { name: p.name, xml: x, ref: p.ref } :: acc)
+    }
+  }
+
+-- The /XFA value as an array of pairs, or a single stream named "xdp".
+func pdfpgXfaPairs(doc: PdfpgDoc, af: string) -> [{ name: string, ref: int }] {
+  let xRef = pdfpgDictRef(af, "/XFA");
+  if xRef < 0 then pdfpgXfaArray(pdfpgDictValue(af, "/XFA"), 0, [])
+  else {
+    let t = pdfpgObjText(doc, xRef);
+    let o = find(t, "obj");
+    let body = trim(if pdfpgEntry(doc.x, xRef).kind == 1 && o >= 0 then substring(t, o + 3, length(t)) else t);
+    if substring(body, 0, 1) == "[" then pdfpgXfaArray(body, 0, []) else [{ name: "xdp", ref: xRef }]
+  }
+}
+
+-- What an XFA form's PDF holds: its packets, and whether the catalog says
+-- the viewer must build the pages from the template (/NeedsRendering true —
+-- a dynamic form, whose page is only a placeholder).
+export type PdfXfa = { packets: [XfaPacket], needsRendering: bool }
+
+@allow_empty_ok("Ok([]) is the answer for a PDF that is not an XFA form; a form whose packets cannot be read is Err")
+func pdfpgXfa(doc: PdfpgDoc, cat: string) -> Result[[XfaPacket], string] {
+  let afRef = pdfpgDictRef(cat, "/AcroForm");
+  let af = if afRef >= 0 then pdfpgBareDict(pdfpgObjText(doc, afRef)) else pdfpgDictValue(cat, "/AcroForm");
+  if length(af) == 0 || pdfpgKeyPos(af, "/XFA", 0) < 0 then Ok([])
+  else {
+    let pairs = pdfpgXfaPairs(doc, af);
+    if llen(pairs) == 0 then Err("the form's /XFA entry could not be read") else pdfpgXfaRead(doc, pairs, [])
+  }
+}
+
+-- The XFA packets of a PDF form, in file order, each { name, xml } with the
+-- stream inflated; packets is [] when the PDF is not an XFA form. Err when it
+-- is one but a packet cannot be read, or the file cannot be followed at all.
+export func pdfXfaPackets(pdfBase64: string) -> Result[PdfXfa, string] =
+  match fromBase64(pdfBase64) {
+    None => Err("input is not base64"),
+    Some(data) => match pdfpgOpen(data) {
+      Err(e) => Err(e),
+      Ok(o) => {
+        let cat = pdfpgBareDict(pdfpgObjText(o.doc, o.root));
+        match pdfpgXfa(o.doc, cat) {
+          Err(e) => Err(e),
+          Ok(ps) => Ok({ packets: ps, needsRendering: pdfpgDictValue(cat, "/NeedsRendering") == "true" })
+        }
+      }
+    }
+  }
+
+-- ============================================================
+-- Incremental update: new versions of stream objects, appended
+-- ============================================================
+--
+-- The original bytes are kept exactly; the new objects, a cross-reference
+-- section for them and a trailer whose /Prev points at the old one are
+-- written after them. Every reader follows the newest section first, so the
+-- new objects replace the old ones, and anything that checks the original
+-- bytes (a usage-rights signature, a hash of what was sent) still can.
+--
+-- The section is written in the style of the file's newest one: a classic
+-- table after a table, a cross-reference stream after a stream (readers that
+-- predate PDF 1.5 cannot follow a stream, and readers do not all accept a
+-- table chained to a stream).
+
+type PdfpgTrailer = { off: int, dict: string, isStream: bool }
+
+func pdfpgLastTrailer(data: bytes) -> Result[PdfpgTrailer, string] {
+  let n = blen(data);
+  let sx = pdfpgFindBytesBack(data, pdfpgKwStartxref(), n - 9, if n > 65536 then n - 65536 else 0);
+  if sx < 0 then Err("not a PDF this reader can follow: no startxref")
+  else {
+    let off = pdfpgIntAt(pdfpgSliceStr(data, sx + 9, sx + 40), 0).v;
+    if find(pdfpgSliceStr(data, off, off + 5), "xref") == 0 then {
+      let t = pdfpgFindBytes(data, pdfpgKwTrailer(), off, n);
+      if t < 0 then Err("cross-reference table without a trailer")
+      else {
+        let tr = pdfpgSliceStr(data, t, t + 4000);
+        let e = find(tr, "startxref");
+        Ok({ off: off, dict: pdfpgBareDict(if e >= 0 then substring(tr, 0, e) else tr), isStream: false })
+      }
+    }
+    else Ok({ off: off, dict: pdfpgBareDict(pdfpgDictAt(data, off)), isStream: true })
+  }
+}
+
+-- Generation number of an object stored in the file ("N G obj").
+func pdfpgGenAt(doc: PdfpgDoc, num: int) -> int {
+  let e = pdfpgEntry(doc.x, num);
+  if e.kind != 1 then 0
+  else { let t = pdfpgDictAt(doc.data, e.a); let a = pdfpgIntAt(t, 0); let g = pdfpgIntAt(t, a.next); if g.next < 0 then 0 else g.v }
+}
+
+-- "/Key value" for each key the trailer has, in this order.
+pure func pdfpgCarry(d: string, keys: [string], acc: string) -> string =
+  match keys {
+    [] => acc,
+    k :: rest => { let v = pdfpgDictValue(d, k); pdfpgCarry(d, rest, if length(v) > 0 then "${acc} ${k} ${v}" else acc) }
+  }
+
+-- One byte of a big-endian field: (v / place) mod 256, Z3-verified to be a
+-- byte, so a cross-reference row can never carry a value fromInts would reject.
+export pure func pdfpgBeByte(v: int, place: int) -> int
+  requires { v >= 0 && place > 0 }
+  ensures { result >= 0 && result < 256 }
+  tests [((1380101, 65536), 21), ((1380101, 1), 5), ((0, 256), 0)]
+{
+  v / place % 256
+}
+
+-- One cross-reference stream row, /W [1 4 2]: type 1, offset, generation.
+export pure func pdfpgXrefRow(off: int, gen: int) -> [int]
+  tests [((0, 0), [1, 0, 0, 0, 0, 0, 0]), ((1380101, 0), [1, 0, 21, 15, 5, 0, 0]), ((16909060, 258), [1, 1, 2, 3, 4, 1, 2])]
+{
+  [1, pdfpgBeByte(off, 16777216), pdfpgBeByte(off, 65536), pdfpgBeByte(off, 256), pdfpgBeByte(off, 1),
+   pdfpgBeByte(gen, 256), pdfpgBeByte(gen, 1)]
+}
+
+type PdfpgNewObj = { num: int, gen: int, off: int }
+
+func pdfpgEmitStreams(doc: PdfpgDoc, objs: [{ num: int, dict: string, data: string }], pos: int,
+                      parts: [bytes], placed: [PdfpgNewObj]) -> Result[{ parts: [bytes], placed: [PdfpgNewObj], pos: int }, string] =
+  match objs {
+    [] => Ok({ parts: parts, placed: reverse(placed), pos: pos }),
+    o :: rest => match fromBase64(o.data) {
+      None => Err("object ${intToStr(o.num)}: its data is not base64"),
+      Some(body) => {
+        let gen = pdfpgGenAt(doc, o.num);
+        let head = bfrom("${intToStr(o.num)} ${intToStr(gen)} obj\n<< /Length ${intToStr(blen(body))} ${o.dict} >>\nstream\n");
+        let tail = bfrom("\nendstream\nendobj\n");
+        let b = concatList([head, body, tail]);
+        pdfpgEmitStreams(doc, rest, pos + blen(b), b :: parts, { num: o.num, gen: gen, off: pos } :: placed)
+      }
+    }
+  }
+
+pure func pdfpgTableRows(objs: [PdfpgNewObj], acc: string) -> string =
+  match objs { [] => acc, o :: rest => pdfpgTableRows(rest, "${acc}${intToStr(o.num)} 1\n${pdfpgPad10(o.off)} ${substring("00000", 0, 5 - length(intToStr(o.gen)))}${intToStr(o.gen)} n \n") }
+
+pure func pdfpgSortObjs(objs: [PdfpgNewObj]) -> [PdfpgNewObj] =
+  match objs {
+    [] => [],
+    p :: rest => concat(pdfpgSortObjs(filter(\o. o.num < p.num, rest)), p :: pdfpgSortObjs(filter(\o. o.num >= p.num, rest)))
+  }
+
+-- Append new versions of stream objects to a PDF (see above). Each object is
+-- { num, dict, data }: its number (an existing object is replaced, keeping
+-- its generation), the dictionary entries other than /Length (for example
+-- "/Filter /FlateDecode"), and the stream bytes in base64. Returns the whole
+-- updated file in base64.
+export func pdfAppendStreams(pdfBase64: string, objs: [{ num: int, dict: string, data: string }]) -> Result[string, string] =
+  match fromBase64(pdfBase64) {
+    None => Err("input is not base64"),
+    Some(data) => match pdfpgOpen(data) {
+      Err(e) => Err(e),
+      Ok(o) => match pdfpgLastTrailer(data) {
+        Err(e) => Err(e),
+        Ok(tr) => {
+          let n = blen(data);
+          let lead = if getOrElse(byteAt(data, n - 1), 0) == 10 then bfrom("") else bfrom("\n");
+          match pdfpgEmitStreams(o.doc, objs, n + blen(lead), [], []) {
+            Err(e) => Err(e),
+            Ok(w) => {
+              let placed = pdfpgSortObjs(w.placed);
+              let size0 = pdfpgDictInt(tr.dict, "/Size");
+              let top = foldl(\m p. if p.num + 1 > m then p.num + 1 else m, if size0 > 0 then size0 else o.doc.top + 1, placed);
+              let carried = pdfpgCarry(tr.dict, ["/Root", "/Info", "/ID", "/Encrypt"], "");
+              let section =
+                if not tr.isStream then
+                  bfrom("xref\n${pdfpgTableRows(placed, "")}trailer\n<< /Size ${intToStr(top)}${carried} /Prev ${intToStr(tr.off)} >>\nstartxref\n${intToStr(w.pos)}\n%%EOF\n")
+                else {
+                  let xnum = top;
+                  let all = concat(placed, [{ num: xnum, gen: 0, off: w.pos }]);
+                  let rows = fromInts(flatMap(\p. pdfpgXrefRow(p.off, p.gen), all));
+                  let index = join(" ", map(\p. "${intToStr(p.num)} 1", all));
+                  concatList([
+                    bfrom("${intToStr(xnum)} 0 obj\n<< /Type /XRef /Size ${intToStr(xnum + 1)} /Index [${index}] /W [1 4 2]${carried} /Prev ${intToStr(tr.off)} /Length ${intToStr(blen(rows))} >>\nstream\n"),
+                    rows,
+                    bfrom("\nendstream\nendobj\nstartxref\n${intToStr(w.pos)}\n%%EOF\n")])
+                };
+              Ok(toBase64(concatList(concat(data :: lead :: reverse(w.parts), [section]))))
+            }
+          }
+        }
+      }
     }
   }

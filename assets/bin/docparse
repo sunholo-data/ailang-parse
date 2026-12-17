@@ -70,6 +70,9 @@ MODULES=(
   docparse/services/pdf_ai_pages.ail
   docparse/services/pdf_pages.ail
   docparse/services/pdf_pages_tool.ail
+  docparse/services/pdf_xfa.ail
+  docparse/services/pdf_xfa_fill.ail
+  docparse/services/xfa_cli.ail
   docparse/services/pdf_backend_external.ail
   docparse/services/pdf_router.ail
   docparse/services/pdf_furniture.ail
@@ -240,6 +243,8 @@ TEST_MODULES=(
   docparse/services/odt_generator.ail
   docparse/services/odp_generator.ail
   docparse/services/ods_generator.ail
+  docparse/services/pdf_xfa.ail
+  docparse/services/pdf_xfa_fill.ail
   docparse/services/pdf_pages.ail
   docparse/services/pdf_backend_external.ail
   docparse/services/pdf_router.ail
@@ -352,6 +357,14 @@ Options:
   --verify          Enable runtime contract verification
   --budget-report   Show capability budget usage after run
   --output-dir DIR  Copy output files to DIR after parsing
+  --form-schema     XFA PDF forms (the kind only Adobe Reader opens): print
+                    the field list as JSON — path, kind, caption, the
+                    question it answers, options, current value
+  --fill F --out O  Fill an XFA form from F, a JSON object of "path": value
+                    (paths from --form-schema), and write O. The original
+                    bytes are kept; answers are appended as an incremental
+                    update. Any unknown path or disallowed value stops the
+                    fill unless --allow-partial is given
   -r, --recursive   Folder inputs include their subfolders
   --no-attachment-data  EML/MBOX: omit attachment-data/attachment-ext base64
                     blocks from output (attachment-meta is kept)
@@ -607,6 +620,10 @@ THREADED_REQUESTED=false
 NO_ATTACHMENT_DATA_REQUESTED=false
 DXF_ENTITIES_REQUESTED=false
 CONVERT_TARGET=""
+FORM_SCHEMA=false
+FILL_VALUES=""
+FILL_OUT=""
+FILL_PARTIAL=0
 GENERATE_TARGET=""
 PROMPT_TEXT=""
 REFERENCE_DOC=""
@@ -722,6 +739,31 @@ while [ $# -gt 0 ]; do
     # input document — so `--convert out.html` died with "File or folder not
     # found: out.html" and still exited 0. Every example in
     # docs/examples/cli/convert.sh was broken this way.
+    # XFA forms (docparse/services/xfa_cli.ail): read the field list, or fill.
+    --form-schema)
+      FORM_SCHEMA=true
+      shift
+      ;;
+    --fill)
+      if [ $# -lt 2 ]; then
+        echo "Error: --fill requires a JSON file of \"field path\": value (see --form-schema)" >&2
+        exit 2
+      fi
+      FILL_VALUES="$2"
+      shift 2
+      ;;
+    --out)
+      if [ $# -lt 2 ]; then
+        echo "Error: --out requires the path to write the filled PDF to" >&2
+        exit 2
+      fi
+      FILL_OUT="$2"
+      shift 2
+      ;;
+    --allow-partial)
+      FILL_PARTIAL=1
+      shift
+      ;;
     --convert)
       if [ $# -lt 2 ]; then
         echo "Error: --convert requires an output path (e.g. --convert out.docx)" >&2
@@ -999,6 +1041,35 @@ if [ ${#EXPANDED_FILES[@]} -eq 0 ]; then
 fi
 
 RESOLVED_FILES=("${EXPANDED_FILES[@]}")
+
+# --- XFA forms: --form-schema / --fill run their own entry, {IO, FS, Env} only ---
+if $FORM_SCHEMA || [ -n "$FILL_VALUES" ] || [ -n "$FILL_OUT" ]; then
+  if [ ${#RESOLVED_FILES[@]} -ne 1 ]; then
+    echo "Error: --form-schema and --fill take a single PDF (got ${#RESOLVED_FILES[@]})." >&2
+    exit 2
+  fi
+  form_pdf="${RESOLVED_FILES[0]}"
+  [[ "$form_pdf" = /* ]] || form_pdf="$(pwd)/$form_pdf"
+  if $FORM_SCHEMA; then
+    cd "$PROJECT_DIR"
+    exec ailang run --quiet --entry main --caps IO,FS,Env --max-recursion-depth 50000 \
+      docparse/services/xfa_cli.ail schema "$form_pdf"
+  fi
+  if [ -z "$FILL_VALUES" ] || [ -z "$FILL_OUT" ]; then
+    echo "Error: --fill VALUES.json and --out FILLED.pdf go together." >&2
+    exit 2
+  fi
+  [[ "$FILL_VALUES" = /* ]] || FILL_VALUES="$(pwd)/$FILL_VALUES"
+  [[ "$FILL_OUT" = /* ]] || FILL_OUT="$(pwd)/$FILL_OUT"
+  if [ "$FILL_OUT" = "$form_pdf" ]; then
+    echo "Error: --out must be a new file; the original form is kept unchanged." >&2
+    exit 2
+  fi
+  mkdir -p "$(dirname "$FILL_OUT")"
+  cd "$PROJECT_DIR"
+  exec ailang run --quiet --entry main --caps IO,FS,Env --max-recursion-depth 50000 \
+    docparse/services/xfa_cli.ail fill "$form_pdf" "$FILL_VALUES" "$FILL_OUT" "$FILL_PARTIAL"
+fi
 
 # --- Output layout: keep folders when flat names would be lost ---
 # Outputs are named after the input file, so a/Proposal.docx and

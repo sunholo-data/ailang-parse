@@ -99,6 +99,8 @@ import docparse/services/pdf_backend_external (parsePdfChecked, parsePdfLadder, 
 import docparse/services/image_size (imagePixelSize)
 import docparse/services/pdf_router (pdfAuditsFromTextLayer, pdfAuditsWithWords, pdfRoutePages, pdfPagesForEngine, pdfParsePageSpec, pdfFilterBlockPages)
 import docparse/services/pdf_furniture (pdfFurnitureApply)
+import docparse/services/pdf_pages (pdfXfaPackets, pdfPagesCount)
+import docparse/services/pdf_xfa (xfaParse, XfaForm)
 import docparse/services/pdf_annotations (scanAnnotations, scanAnnotationsDetailed, annotationsAsBlocks, annotationsAsBlocksAnchored)
 import docparse/services/pdf_ai_pages (parsePdfPagedResult)
 import docparse/services/direct_ai_parser (
@@ -1262,12 +1264,80 @@ func orchResolveTexSource(filepath: string)
                    warnings: ["Archive extraction failed: ${msg}"]}
     }
 
+-- PDF: an XFA form first (see orchPdfXfa), otherwise the backend ladder.
+func orchPdf(filepath: string, opts: ParseOptions)
+  -> Result[ParseOutcome, AIError] ! {IO, FS, AI, Env, Net, Process, Clock} =
+  match orchPdfXfa(filepath) {
+    XfaNone => orchPdfBackends(filepath, opts),
+    XfaUnreadable(reason) => match orchPdfBackends(filepath, opts) {
+      Err(e) => Err(e),
+      Ok(o) => Ok(orchAddWarnings(o, ["PDF is an XFA form, but its form data could not be read (${reason}); only the page text is shown"]))
+    },
+    XfaFound(x) =>
+      if x.needsRendering then Ok(orchXfaOutcome(filepath, x.form, x.pages, [], true))
+      else match orchPdfBackends(filepath, opts) {
+        Err(_) => Ok(orchXfaOutcome(filepath, x.form, x.pages, [], true)),
+        Ok(o) =>
+          -- A form without /NeedsRendering can still ship only a placeholder page.
+          if orchIsXfaPlaceholder(o.document.blocks) then Ok(orchXfaOutcome(filepath, x.form, x.pages, [], true))
+          else Ok(orchXfaOutcome(filepath, x.form, x.pages, o.document.blocks, false))
+      }
+  }
+
+type OrchXfa = XfaNone | XfaUnreadable(string) | XfaFound({ form: XfaForm, needsRendering: bool, pages: int })
+
+-- Every PDF is checked for an /AcroForm /XFA entry. The check reads the
+-- cross-reference data and the catalog (which may sit in an object stream).
+func orchPdfXfa(filepath: string) -> OrchXfa ! {FS} =
+  match readFileBase64(filepath) {
+    Err(_) => XfaNone,
+    Ok(b64) => match pdfXfaPackets(b64) {
+      -- A file the structure reader cannot follow is left to the backends,
+      -- which report on it themselves.
+      Err(_) => XfaNone,
+      Ok(x) => match x.packets {
+        [] => XfaNone,
+        _ => match xfaParse(x.packets) {
+          Err(e) => XfaUnreadable(e),
+          Ok(form) => XfaFound({ form: form, needsRendering: x.needsRendering, pages: pdfPagesCount(b64) })
+        }
+      }
+    }
+  }
+
+-- The texts dynamic XFA forms carry for viewers that cannot render them.
+pure func orchIsXfaPlaceholder(blocks: [Block]) -> bool {
+  let text = join(" ", map(\b. match b { TextBlock(t) => t.text, _ => "" }, blocks));
+  listLength(blocks) <= 12 && (contains(text, "requires Adobe Reader") || contains(text, "may not be able to display this type of document")
+    || contains(text, "Please wait..."))
+}
+
+pure func orchAddWarnings(o: ParseOutcome, ws: [string]) -> ParseOutcome =
+  { document: o.document, warnings: concat(o.warnings, ws), notes: o.notes, aiCallsUsed: o.aiCallsUsed }
+
+-- A dynamic form's page is a placeholder, so the form is the document. A
+-- static form's pages are real; its fields follow them in an "xfa-form" section.
+pure func orchXfaOutcome(filepath: string, form: XfaForm, pages: int, pageBlocks: [Block], dynamic: bool) -> ParseOutcome {
+  let nFields = listLength(form.fields);
+  let nComputed = listLength(filter(\f. f.computed, form.fields));
+  let nConditional = listLength(filter(\f. f.conditional, form.fields));
+  let blocks = if dynamic then form.blocks else concat(pageBlocks, [mkNamedSection("xfa-form", "form", form.blocks)]);
+  let lead = if dynamic
+    then "PDF is a dynamic XFA form: its page is a placeholder for viewers without XFA support. The form was read from its XFA template instead."
+    else "PDF is a static XFA form: the page text is followed by the form's fields.";
+  let scriptNote = if nComputed + nConditional == 0 then []
+    else ["Form scripts were not run: ${show(nComputed)} fields are set by a script and ${show(nConditional)} start hidden until a script shows them (marked in --form-schema)"];
+  mkOutcome("pdf", filepath, { title: "", author: "", created: "", modified: "", pageCount: pages }, blocks,
+    ["Parsed XFA form: ${show(nFields)} fields, ${show(countBlocks(blocks))} blocks"],
+    concat([lead], concat(scriptNote, form.warnings)), 0)
+}
+
 -- PDF: backend ladder, then annotations merged on EVERY path.
 --
 -- Annotations live in the /Annots object layer, which no text-extraction
 -- backend reports. Merging them only on the AI path (the old CLI behaviour)
 -- meant a reviewer's comments vanished silently on the default backend.
-func orchPdf(filepath: string, opts: ParseOptions)
+func orchPdfBackends(filepath: string, opts: ParseOptions)
   -> Result[ParseOutcome, AIError] ! {IO, FS, AI, Env, Net, Process, Clock} = {
   -- An EMPTY pdfBackend means "the default ladder". Anything else — including
   -- "pdftotext" itself — is an explicit choice the caller made. This
