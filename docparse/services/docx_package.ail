@@ -4,7 +4,7 @@ import std/string (length, intToStr, split, contains)
 import std/list (length as listLength)
 import docparse/types/document (DocMetadata)
 import docparse/services/xml_helpers (xmlEscape, xmlAttrEscape, xmlDecl, docxNs, docxRun, docxParagraph)
-import docparse/services/docx_template (DocxRefDoc, docxTplInsertBefore, docxTplInsertBeforeFirst, docxTplDropElems, docxTplDroppedParts)
+import docparse/services/docx_template (DocxRefDoc, docxTplInsertBefore, docxTplInsertBeforeFirst, docxTplDropElems, docxTplDroppedParts, docxTplDropCommentOverrides, docxTplDropCommentRels)
 import docparse/services/docx_runs (docxLinkRelId, docxImageRelId, docxIsW3CDTF, docxDateAttr)
 
 -- The OPC parts of a generated DOCX other than word/document.xml:
@@ -65,7 +65,7 @@ export pure func docxNeedsNumbering(parts: DocxOptParts, ref: DocxRefDoc) -> boo
 -- re-deriving that list from parts we never look at is not possible.
 export pure func docxContentTypesPart(parts: DocxOptParts, ref: DocxRefDoc, needNum: bool) -> string =
   if docxCanMerge(ref.contentTypesXml, "</Types>")
-  then docxCtMerge(docxDropOverridesFor(ref.contentTypesXml, docxTplDroppedParts()), parts, ref, needNum)
+  then docxCtMerge(docxTplDropCommentOverrides(docxDropOverridesFor(ref.contentTypesXml, docxTplDroppedParts())), parts, ref, needNum)
   else "${xmlDecl()}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>${docxCtImageDefaults(parts.images, "", "")}${docxCtOverrides(parts, ref, needNum)}</Types>"
 
 pure func docxCtMerge(ct: string, parts: DocxOptParts, ref: DocxRefDoc, needNum: bool) -> string {
@@ -238,7 +238,7 @@ export type DocxImage = { idx: int, data: string, mime: string, ext: string }
 -- appended id can land on one of the template's rId1..rIdN.
 export pure func docxDocumentRelsPart(parts: DocxOptParts, ref: DocxRefDoc, needNum: bool) -> string =
   if docxCanMerge(ref.documentRelsXml, "</Relationships>")
-  then docxTplInsertBefore(docxDropRelsFor(ref.documentRelsXml, docxTplDroppedParts()),
+  then docxTplInsertBefore(docxTplDropCommentRels(docxDropRelsFor(ref.documentRelsXml, docxTplDroppedParts())),
                            "</Relationships>", docxRelsBody(parts, ref, needNum))
   else "${xmlDecl()}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${docxRelsBody(parts, ref, needNum)}</Relationships>"
 

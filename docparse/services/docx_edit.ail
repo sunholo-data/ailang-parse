@@ -1,0 +1,716 @@
+module docparse/services/docx_edit
+
+-- Local in-place DOCX editing preserving the OOXML package byte-for-byte.
+--
+-- Every untouched ZIP entry (styles, numbering, rsids, theme, media, customXml,
+-- docProps, untouched headers/footers) is copied verbatim via readEntryBytes.
+-- Only parts actually modified by an op are re-encoded; dropped parts
+-- (word/comments*.xml, word/people.xml under --strip-comments) are omitted
+-- together with their relationships and [Content_Types].xml overrides.
+--
+-- Safety:
+--   - Refuses in-place overwrite (inPath == outPath)
+--   - Refuses passing both --accept-changes and --reject-changes
+--   - Errors without writing outPath if any --body-sub or --header-sub matches
+--     0 times, or >1 time without --sub-all
+--   - Writes atomically via a sibling temp file + renameFileResult
+
+import std/string (length, find, substring, contains, startsWith, endsWith, intToStr, charAt, join, trim)
+import std/list (reverse, length as listLength, nthOr)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import std/zip (listEntries, readEntry, readEntryBytes, createArchiveWithBytes)
+import std/bytes (fromString, toBase64)
+import std/fs (renameFileResult, removeFileResult)
+import docparse/services/docx_template (
+  docxTplIsCommentsPart,
+  docxTplIsHdrFtrPart,
+  docxTplDropCommentOverrides,
+  docxTplDropCommentRels,
+  docxTplDropElems,
+  docxTplSubCount,
+  docxTplCollectWts,
+  docxTplConcat,
+  docxTplNextParaOpen
+)
+
+export type DocxEditOps = {
+  bodySubs: [(string, string)],
+  headerSubs: [(string, string)],
+  subAll: bool,
+  stripComments: bool,
+  acceptChanges: bool,
+  rejectChanges: bool,
+  verifyText: bool
+}
+
+export pure func docxEditEmptyOps() -> DocxEditOps = {
+  bodySubs: [],
+  headerSubs: [],
+  subAll: false,
+  stripComments: false,
+  acceptChanges: false,
+  rejectChanges: false,
+  verifyText: false
+}
+
+export pure func docxEditHasOps(ops: DocxEditOps) -> bool =
+  listLength(ops.bodySubs) > 0
+  || listLength(ops.headerSubs) > 0
+  || ops.stripComments
+  || ops.acceptChanges
+  || ops.rejectChanges
+
+export type DocxEditOutcome = {
+  report: [string],
+  diffLines: [string]
+}
+
+-- ============================================================
+-- Low-level tag-boundary XML helpers
+-- ============================================================
+
+pure func isTagBoundary(s: string, pos: int) -> bool =
+  if pos >= length(s) then false
+  else {
+    let c = charAt(s, pos);
+    c == ">" || c == " " || c == "/" || c == "\t" || c == "\n" || c == "\r"
+  }
+
+-- Find next <tag opening at or after `from` with an XML tag boundary so
+-- <w:ins never matches <w:insideH or <w:instrText, and <w:del never matches
+-- <w:delText.
+pure func findOpenTag(xml: string, openPrefix: string, from: int) -> int {
+  if from >= length(xml) then -1
+  else {
+    let i = find(substring(xml, from, length(xml)), openPrefix);
+    if i < 0 then -1
+    else {
+      let at = from + i;
+      if isTagBoundary(xml, at + length(openPrefix)) then at
+      else findOpenTag(xml, openPrefix, at + 1)
+    }
+  }
+}
+
+-- Given a non-self-closing opening tag whose '>' ends at `from - 1`, find
+-- (innerEnd, afterClose) for the matching closeTag, tracking nested opens.
+-- Returns None on unbalanced XML so we never corrupt a package.
+pure func findMatchingClose(xml: string, openPrefix: string, closeTag: string,
+                            from: int, depth: int) -> Option[(int, int)] {
+  let nextOpen = findOpenTag(xml, openPrefix, from);
+  let nextCloseRel = if from >= length(xml) then -1
+                     else find(substring(xml, from, length(xml)), closeTag);
+  let nextClose = if nextCloseRel < 0 then -1 else from + nextCloseRel;
+  if nextClose < 0 then None
+  else if nextOpen >= 0 && nextOpen < nextClose then {
+    let gtRel = find(substring(xml, nextOpen, length(xml)), ">");
+    if gtRel < 0 then None
+    else {
+      let afterNested = nextOpen + gtRel + 1;
+      let isSelf = gtRel > 0 && charAt(xml, nextOpen + gtRel - 1) == "/";
+      findMatchingClose(xml, openPrefix, closeTag, afterNested, if isSelf then depth else depth + 1)
+    }
+  }
+  else if depth == 1 then Some((nextClose, nextClose + length(closeTag)))
+  else findMatchingClose(xml, openPrefix, closeTag, nextClose + length(closeTag), depth - 1)
+}
+
+-- Remove every occurrence of a single tag (self-closing or paired), returning
+-- the updated XML and how many elements were removed.
+pure func removeTagCount(xml: string, openPrefix: string, closeTag: string) -> { xml: string, count: int } =
+  removeTagScan(xml, openPrefix, closeTag, 0, 0, [])
+
+pure func removeTagScan(xml: string, openPrefix: string, closeTag: string,
+                        from: int, count: int, acc: [string]) -> { xml: string, count: int } {
+  let at = findOpenTag(xml, openPrefix, from);
+  if at < 0 then {
+    if count == 0 then { xml: xml, count: 0 }
+    else { xml: join("", reverse(substring(xml, from, length(xml)) :: acc)), count: count }
+  }
+  else {
+    let before = substring(xml, from, at);
+    let gtRel = find(substring(xml, at, length(xml)), ">");
+    if gtRel < 0 then { xml: join("", reverse(substring(xml, from, length(xml)) :: acc)), count: count }
+    else {
+      let afterOpen = at + gtRel + 1;
+      if gtRel > 0 && charAt(xml, at + gtRel - 1) == "/"
+      then removeTagScan(xml, openPrefix, closeTag, afterOpen, count + 1, before :: acc)
+      else match findMatchingClose(xml, openPrefix, closeTag, afterOpen, 1) {
+        Some((_, afterClose)) => removeTagScan(xml, openPrefix, closeTag, afterClose, count + 1, before :: acc),
+        None => removeTagScan(xml, openPrefix, closeTag, afterOpen, count, substring(xml, from, afterOpen) :: acc)
+      }
+    }
+  }
+}
+
+-- ============================================================
+-- Comment stripping (--strip-comments)
+-- ============================================================
+
+-- Parts dropped when --strip-comments is set: every word/comments*.xml plus
+-- word/people.xml (comment authors/presence).
+export pure func docxEditIsDroppedForStrip(name: string) -> bool =
+  docxTplIsCommentsPart(name) || name == "word/people.xml"
+
+export pure func docxEditDropCommentsFromRels(rels: string) -> string =
+  docxTplDropElems(docxTplDropCommentRels(rels), "<Relationship ", "Target=\"people.xml\"")
+
+export pure func docxEditDropCommentsFromContentTypes(ct: string) -> string =
+  docxTplDropElems(docxTplDropCommentOverrides(ct), "<Override ", "PartName=\"/word/people.xml\"")
+
+-- True if a <w:r> inner body contains nothing beyond optional <w:rPr> and
+-- whitespace, so removing its <w:commentReference/> leaves an empty wrapper
+-- run that should be dropped cleanly (never drops runs holding <w:t>, <w:tab/>,
+-- <w:br/>, <w:drawing>, etc.).
+pure func isEmptyRunInner(inner: string) -> bool {
+  let t = trim(inner);
+  if length(t) == 0 then true
+  else if startsWith(t, "<w:rPr/>") then length(trim(substring(t, 8, length(t)))) == 0
+  else if startsWith(t, "<w:rPr ") || startsWith(t, "<w:rPr>") then {
+    let close = find(t, "</w:rPr>");
+    if close < 0 then false
+    else length(trim(substring(t, close + 8, length(t)))) == 0
+  }
+  else false
+}
+
+-- Remove <w:commentReference> elements inside <w:r> runs, dropping the whole
+-- <w:r> wrapper when nothing else remains in it besides <w:rPr>.
+pure func stripCommentRefsInRuns(xml: string, from: int, count: int, acc: [string]) -> { xml: string, count: int } {
+  let at = findOpenTag(xml, "<w:r", from);
+  if at < 0 then {
+    if count == 0 then { xml: xml, count: 0 }
+    else { xml: join("", reverse(substring(xml, from, length(xml)) :: acc)), count: count }
+  }
+  else {
+    let before = substring(xml, from, at);
+    let gtRel = find(substring(xml, at, length(xml)), ">");
+    if gtRel < 0 then { xml: join("", reverse(substring(xml, from, length(xml)) :: acc)), count: count }
+    else {
+      let afterOpen = at + gtRel + 1;
+      if gtRel > 0 && charAt(xml, at + gtRel - 1) == "/"
+      then stripCommentRefsInRuns(xml, afterOpen, count, substring(xml, from, afterOpen) :: acc)
+      else {
+        let closeRel = find(substring(xml, afterOpen, length(xml)), "</w:r>");
+        if closeRel < 0 then { xml: join("", reverse(substring(xml, from, length(xml)) :: acc)), count: count }
+        else {
+          let innerEnd = afterOpen + closeRel;
+          let afterClose = innerEnd + 6;
+          let inner = substring(xml, afterOpen, innerEnd);
+          let r = removeTagCount(inner, "<w:commentReference", "</w:commentReference>");
+          if r.count == 0
+          then stripCommentRefsInRuns(xml, afterClose, count, substring(xml, from, afterClose) :: acc)
+          else if isEmptyRunInner(r.xml)
+          then stripCommentRefsInRuns(xml, afterClose, count + r.count, before :: acc)
+          else {
+            let openTag = substring(xml, at, afterOpen);
+            stripCommentRefsInRuns(xml, afterClose, count + r.count, "</w:r>" :: r.xml :: openTag :: before :: acc)
+          }
+        }
+      }
+    }
+  }
+}
+
+-- Strip comment range markers and comment references (plus their empty wrapper
+-- runs) from a DOCX XML part (word/document.xml, headers, or footers).
+export pure func docxEditStripCommentsXml(xml: string) -> { xml: string, removed: int } {
+  let r1 = stripCommentRefsInRuns(xml, 0, 0, []);
+  let r2 = removeTagCount(r1.xml, "<w:commentReference", "</w:commentReference>");
+  let r3 = removeTagCount(r2.xml, "<w:commentRangeStart", "</w:commentRangeStart>");
+  let r4 = removeTagCount(r3.xml, "<w:commentRangeEnd", "</w:commentRangeEnd>");
+  { xml: r4.xml, removed: r1.count + r2.count + r3.count + r4.count }
+}
+
+-- ============================================================
+-- Tracked changes resolution (--accept-changes / --reject-changes)
+-- ============================================================
+
+-- Convert <w:delText ...>...</w:delText> and <w:delText/> into <w:t ...>...</w:t>
+-- / <w:t/> when rejecting a deletion, preserving attributes like xml:space.
+export pure func docxEditDelTextToT(xml: string) -> string =
+  delTextScan(xml, 0, [])
+
+pure func delTextScan(xml: string, from: int, acc: [string]) -> string {
+  let at = findOpenTag(xml, "<w:delText", from);
+  if at < 0 then join("", reverse(substring(xml, from, length(xml)) :: acc))
+  else {
+    let before = substring(xml, from, at);
+    let gtRel = find(substring(xml, at, length(xml)), ">");
+    if gtRel < 0 then join("", reverse(substring(xml, from, length(xml)) :: acc))
+    else {
+      let afterOpen = at + gtRel + 1;
+      let attrs = substring(xml, at + 10, at + gtRel);
+      if gtRel > 0 && charAt(xml, at + gtRel - 1) == "/"
+      then delTextScan(xml, afterOpen, "<w:t${attrs}>" :: before :: acc)
+      else {
+        let closeRel = find(substring(xml, afterOpen, length(xml)), "</w:delText>");
+        if closeRel < 0 then delTextScan(xml, afterOpen, "<w:t${attrs}>" :: before :: acc)
+        else {
+          let inner = substring(xml, afterOpen, afterOpen + closeRel);
+          delTextScan(xml, afterOpen + closeRel + 12, "</w:t>" :: inner :: "<w:t${attrs}>" :: before :: acc)
+        }
+      }
+    }
+  }
+}
+
+export type ResolveResult = { xml: string, insCount: int, delCount: int }
+
+-- Resolve <w:ins> and <w:del> elements in word/document.xml:
+--   accept = true:  unwrap <w:ins> (keep children), remove <w:del>
+--   accept = false: remove <w:ins>, unwrap <w:del> (converting w:delText -> w:t)
+export pure func docxEditResolveChanges(xml: string, accept: bool) -> ResolveResult =
+  resolveScan(xml, accept, 0, 0, 0, [])
+
+pure func resolveScan(xml: string, accept: bool, from: int,
+                      insCount: int, delCount: int, acc: [string]) -> ResolveResult {
+  let nextIns = findOpenTag(xml, "<w:ins", from);
+  let nextDel = findOpenTag(xml, "<w:del", from);
+  let pickIns = nextIns >= 0 && (nextDel < 0 || nextIns < nextDel);
+  let at = if pickIns then nextIns else nextDel;
+  if at < 0 then {
+    if insCount == 0 && delCount == 0
+    then { xml: xml, insCount: 0, delCount: 0 }
+    else { xml: join("", reverse(substring(xml, from, length(xml)) :: acc)), insCount: insCount, delCount: delCount }
+  }
+  else {
+    let before = substring(xml, from, at);
+    let openPrefix = if pickIns then "<w:ins" else "<w:del";
+    let closeTag = if pickIns then "</w:ins>" else "</w:del>";
+    let gtRel = find(substring(xml, at, length(xml)), ">");
+    if gtRel < 0 then { xml: join("", reverse(substring(xml, from, length(xml)) :: acc)), insCount: insCount, delCount: delCount }
+    else {
+      let afterOpen = at + gtRel + 1;
+      let isSelf = gtRel > 0 && charAt(xml, at + gtRel - 1) == "/";
+      let newIns = insCount + (if pickIns then 1 else 0);
+      let newDel = delCount + (if pickIns then 0 else 1);
+      if isSelf then
+        resolveScan(xml, accept, afterOpen, newIns, newDel, before :: acc)
+      else match findMatchingClose(xml, openPrefix, closeTag, afterOpen, 1) {
+        None =>
+          resolveScan(xml, accept, afterOpen, insCount, delCount, substring(xml, from, afterOpen) :: acc),
+        Some((innerEnd, afterClose)) => {
+          let keep = (pickIns && accept) || ((not pickIns) && (not accept));
+          if not keep then
+            resolveScan(xml, accept, afterClose, newIns, newDel, before :: acc)
+          else {
+            let inner = substring(xml, afterOpen, innerEnd);
+            let innerRes = resolveScan(inner, accept, 0, 0, 0, []);
+            let unwrapped = if pickIns then innerRes.xml else docxEditDelTextToT(innerRes.xml);
+            resolveScan(xml, accept, afterClose,
+                        newIns + innerRes.insCount,
+                        newDel + innerRes.delCount,
+                        unwrapped :: before :: acc)
+          }
+        }
+      }
+    }
+  }
+}
+
+-- ============================================================
+-- Plain-text diff summary (--verify-text)
+-- ============================================================
+
+-- Extract plain text of every <w:p> element in document order.
+export pure func docxEditExtractParaTexts(xml: string) -> [string] =
+  extractParaTextsFrom(xml, 0, [])
+
+pure func extractParaTextsFrom(xml: string, from: int, acc: [string]) -> [string] {
+  if from >= length(xml) then reverse(acc)
+  else {
+    let i = docxTplNextParaOpen(xml, from);
+    if i < 0 then reverse(acc)
+    else {
+      let gtRel = find(substring(xml, i, length(xml)), ">");
+      if gtRel < 0 then reverse(acc)
+      else {
+        let afterOpen = i + gtRel + 1;
+        if gtRel > 0 && charAt(xml, i + gtRel - 1) == "/"
+        then extractParaTextsFrom(xml, afterOpen, "" :: acc)
+        else {
+          let closeRel = find(substring(xml, afterOpen, length(xml)), "</w:p>");
+          if closeRel < 0 then reverse(acc)
+          else {
+            let inner = substring(xml, afterOpen, afterOpen + closeRel);
+            let text = docxTplConcat(inner, docxTplCollectWts(inner, 0, []));
+            extractParaTextsFrom(xml, afterOpen + closeRel + 6, text :: acc)
+          }
+        }
+      }
+    }
+  }
+}
+
+-- Compare plain-text paragraphs of beforeXml and afterXml for one part.
+-- Returns human-readable diff lines for --verify-text.
+export pure func docxEditTextDiff(partName: string, beforeXml: string, afterXml: string) -> [string] {
+  let b = docxEditExtractParaTexts(beforeXml);
+  let a = docxEditExtractParaTexts(afterXml);
+  let r = diffParasWalk(b, a, 1, 0, 0, []);
+  if r.changed == 0 then []
+  else {
+    let header = "--- Text diff (${partName}) ---";
+    let footer = "(${intToStr(r.changed)} paragraph(s) changed; ${intToStr(r.unchanged)} unchanged)";
+    header :: appendLines(r.lines, [footer])
+  }
+}
+
+pure func diffParasWalk(b: [string], a: [string], idx: int, changed: int, unchanged: int, acc: [string])
+  -> { lines: [string], changed: int, unchanged: int } =
+  match (b, a) {
+    ([], []) => { lines: reverse(acc), changed: changed, unchanged: unchanged },
+    (x :: xs, y :: ys) =>
+      if x == y
+      then diffParasWalk(xs, ys, idx + 1, changed, unchanged + 1, acc)
+      else diffParasWalk(xs, ys, idx + 1, changed + 1, unchanged,
+                         "    + ${y}" :: "    - ${x}" :: "  Para ${intToStr(idx)}:" :: acc),
+    (x :: xs, []) =>
+      diffParasWalk(xs, [], idx + 1, changed + 1, unchanged,
+                    "    - ${x}" :: "  Para ${intToStr(idx)} (removed):" :: acc),
+    ([], y :: ys) =>
+      diffParasWalk([], ys, idx + 1, changed + 1, unchanged,
+                    "    + ${y}" :: "  Para ${intToStr(idx)} (added):" :: acc)
+  }
+
+pure func appendLines(a: [string], b: [string]) -> [string] =
+  match a {
+    [] => b,
+    x :: rest => x :: appendLines(rest, b)
+  }
+
+-- ============================================================
+-- Package-level application (byte-for-byte preservation)
+-- ============================================================
+
+pure func listContains(xs: [string], target: string) -> bool =
+  match xs {
+    [] => false,
+    x :: rest => if x == target then true else listContains(rest, target)
+  }
+
+pure func hdrFtrNames(names: [string]) -> [string] =
+  match names {
+    [] => [],
+    n :: rest => if docxTplIsHdrFtrPart(n) then n :: hdrFtrNames(rest) else hdrFtrNames(rest)
+  }
+
+pure func lookupOverride(overrides: [(string, string)], name: string) -> Option[string] =
+  match overrides {
+    [] => None,
+    (k, v) :: rest => if k == name then Some(v) else lookupOverride(rest, name)
+  }
+
+pure func setOverride(overrides: [(string, string)], name: string, val: string) -> [(string, string)] =
+  match overrides {
+    [] => [(name, val)],
+    (k, v) :: rest => if k == name then (k, val) :: rest else (k, v) :: setOverride(rest, name, val)
+  }
+
+pure func matchWord(n: int) -> string = if n == 1 then "match" else "matches"
+
+-- Apply one list of --body-sub pairs to word/document.xml, accumulating
+-- per-op report lines and whether any op failed (0 matches or >1 without --sub-all).
+pure func applyBodySubs(xml: string, subs: [(string, string)], subAll: bool,
+                        reportRev: [string], failed: bool)
+  -> { xml: string, reportRev: [string], failed: bool } =
+  match subs {
+    [] => { xml: xml, reportRev: reportRev, failed: failed },
+    (old, new) :: rest => {
+      let r = docxTplSubCount(xml, old, new);
+      let bad = r.count == 0 || (r.count > 1 && not subAll);
+      let note = if r.count == 0 then " (error: no match)"
+                 else if r.count > 1 && not subAll then " (error: ambiguous; pass --sub-all to replace all)"
+                 else "";
+      let line = "body-sub '${old}'->'${new}': ${intToStr(r.count)} ${matchWord(r.count)}${note}";
+      applyBodySubs(r.xml, rest, subAll, line :: reportRev, failed || bad)
+    }
+  }
+
+-- Apply one (old, new) pair across all header/footer XML parts, returning the
+-- updated map of parts and total match count.
+pure func applyOneHdrSub(parts: [(string, string)], old: string, new: string)
+  -> { parts: [(string, string)], count: int } =
+  match parts {
+    [] => { parts: [], count: 0 },
+    (name, xml) :: rest => {
+      let r = docxTplSubCount(xml, old, new);
+      let tail = applyOneHdrSub(rest, old, new);
+      { parts: (name, r.xml) :: tail.parts, count: r.count + tail.count }
+    }
+  }
+
+pure func applyHeaderSubs(parts: [(string, string)], subs: [(string, string)], subAll: bool,
+                          reportRev: [string], failed: bool)
+  -> { parts: [(string, string)], reportRev: [string], failed: bool } =
+  match subs {
+    [] => { parts: parts, reportRev: reportRev, failed: failed },
+    (old, new) :: rest => {
+      let r = applyOneHdrSub(parts, old, new);
+      let bad = r.count == 0 || (r.count > 1 && not subAll);
+      let note = if r.count == 0 then " (error: no match)"
+                 else if r.count > 1 && not subAll then " (error: ambiguous; pass --sub-all to replace all)"
+                 else "";
+      let line = "header-sub '${old}'->'${new}': ${intToStr(r.count)} ${matchWord(r.count)}${note}";
+      applyHeaderSubs(r.parts, rest, subAll, line :: reportRev, failed || bad)
+    }
+  }
+
+pure func stripHdrFtrs(parts: [(string, string)], removed: int)
+  -> { parts: [(string, string)], removed: int } =
+  match parts {
+    [] => { parts: [], removed: removed },
+    (name, xml) :: rest => {
+      let r = docxEditStripCommentsXml(xml);
+      let tail = stripHdrFtrs(rest, removed + r.removed);
+      { parts: (name, r.xml) :: tail.parts, removed: tail.removed }
+    }
+  }
+
+pure func collectChangedParts(orig: [(string, string)], updated: [(string, string)], acc: [(string, string)])
+  -> [(string, string)] =
+  match (orig, updated) {
+    ((n, o) :: rs, (_, u) :: us) =>
+      if o == u
+      then collectChangedParts(rs, us, acc)
+      else collectChangedParts(rs, us, setOverride(acc, n, u)),
+    _ => acc
+  }
+
+pure func collectHdrFtrDiffs(orig: [(string, string)], updated: [(string, string)]) -> [string] =
+  match (orig, updated) {
+    ((n, o) :: rs, (_, u) :: us) =>
+      if o == u
+      then collectHdrFtrDiffs(rs, us)
+      else appendLines(docxEditTextDiff(n, o, u), collectHdrFtrDiffs(rs, us)),
+    _ => []
+  }
+
+func readTextParts(path: string, names: [string]) -> Result[[(string, string)], string] ! {FS} =
+  match names {
+    [] => Ok([]),
+    n :: rest => match readEntry(path, n) {
+      Err(e) => Err("cannot read ${n}: ${e}"),
+      Ok(xml) => match readTextParts(path, rest) {
+        Err(e) => Err(e),
+        Ok(tail) => Ok((n, xml) :: tail)
+      }
+    }
+  }
+
+func countDropped(names: [string]) -> int =
+  match names {
+    [] => 0,
+    n :: rest => (if docxEditIsDroppedForStrip(n) then 1 else 0) + countDropped(rest)
+  }
+
+-- Build output ZIP entries: dropped parts omitted, modified parts encoded as
+-- UTF-8 base64, and every untouched entry copied verbatim via readEntryBytes.
+@allow_empty_ok("base case of recursion over archive entries")
+func buildOutEntries(inPath: string, names: [string], dropComments: bool,
+                     overrides: [(string, string)])
+  -> Result[[{name: string, data: string}], string] ! {FS} =
+  match names {
+    [] => Ok([]),
+    n :: rest =>
+      if dropComments && docxEditIsDroppedForStrip(n)
+      then buildOutEntries(inPath, rest, dropComments, overrides)
+      else {
+        let entryRes = match lookupOverride(overrides, n) {
+          Some(xml) => Ok({ name: n, data: toBase64(fromString(xml)) }),
+          None => match readEntryBytes(inPath, n) {
+            Err(e) => Err("cannot copy ${n}: ${e}"),
+            Ok(b64) => Ok({ name: n, data: b64 })
+          }
+        };
+        match entryRes {
+          Err(e) => Err(e),
+          Ok(entry) => match buildOutEntries(inPath, rest, dropComments, overrides) {
+            Err(e) => Err(e),
+            Ok(tail) => Ok(entry :: tail)
+          }
+        }
+      }
+  }
+
+-- Read a part only if it exists in the archive; return "" otherwise.
+func readIfPresent(path: string, names: [string], name: string) -> string ! {FS} =
+  if listContains(names, name)
+  then match readEntry(path, name) { Ok(s) => s, Err(_) => "" }
+  else ""
+
+-- Apply the requested edits to inPath and write the result atomically to outPath.
+-- On any validation failure, nothing is written to outPath.
+export func docxEditApply(inPath: string, outPath: string, ops: DocxEditOps)
+  -> Result[DocxEditOutcome, string] ! {FS}
+{
+  if inPath == outPath then
+    Err("refusing in-place overwrite: output path must differ from input path (${inPath})")
+  else if ops.acceptChanges && ops.rejectChanges then
+    Err("--accept-changes and --reject-changes are mutually exclusive")
+  else if not docxEditHasOps(ops) then
+    Err("no edit operations specified (use --body-sub, --header-sub, --strip-comments, --accept-changes, or --reject-changes)")
+  else match listEntries(inPath) {
+    Err(e) => Err("cannot open ${inPath}: ${e}"),
+    Ok(names) =>
+      if not listContains(names, "word/document.xml") then
+        Err("${inPath} has no word/document.xml — not a DOCX")
+      else match readEntry(inPath, "word/document.xml") {
+        Err(e) => Err("cannot read word/document.xml: ${e}"),
+        Ok(origDocXml) => {
+          let hfNames = hdrFtrNames(names);
+          match readTextParts(inPath, hfNames) {
+            Err(e) => Err(e),
+            Ok(origHf) => {
+              -- 1. Tracked changes (--accept-changes / --reject-changes)
+              let tcRes = if ops.acceptChanges then docxEditResolveChanges(origDocXml, true)
+                          else if ops.rejectChanges then docxEditResolveChanges(origDocXml, false)
+                          else { xml: origDocXml, insCount: 0, delCount: 0 };
+              let rep1 = if ops.acceptChanges
+                         then ["accept-changes: accepted ${intToStr(tcRes.insCount)} w:ins, removed ${intToStr(tcRes.delCount)} w:del"]
+                         else if ops.rejectChanges
+                         then ["reject-changes: removed ${intToStr(tcRes.insCount)} w:ins, restored ${intToStr(tcRes.delCount)} w:del"]
+                         else [];
+
+              -- 2. Comment stripping (--strip-comments)
+              let docCmt = if ops.stripComments
+                           then docxEditStripCommentsXml(tcRes.xml)
+                           else { xml: tcRes.xml, removed: 0 };
+              let hfCmt = if ops.stripComments
+                          then stripHdrFtrs(origHf, 0)
+                          else { parts: origHf, removed: 0 };
+              let droppedParts = if ops.stripComments then countDropped(names) else 0;
+              let rep2 = if ops.stripComments
+                         then ("strip-comments: removed ${intToStr(docCmt.removed + hfCmt.removed)} marker(s), dropped ${intToStr(droppedParts)} part(s)") :: rep1
+                         else rep1;
+
+              -- 3. Body substitutions (--body-sub)
+              let bodySubRes = applyBodySubs(docCmt.xml, ops.bodySubs, ops.subAll, rep2, false);
+
+              -- 4. Header/footer substitutions (--header-sub)
+              let hdrSubRes = applyHeaderSubs(hfCmt.parts, ops.headerSubs, ops.subAll, bodySubRes.reportRev, bodySubRes.failed);
+
+              let reportLines = reverse(hdrSubRes.reportRev);
+              if hdrSubRes.failed then
+                Err(join("\n", reportLines))
+              else {
+                let ov0 = if bodySubRes.xml != origDocXml
+                          then [("word/document.xml", bodySubRes.xml)]
+                          else [];
+                let ov1 = collectChangedParts(origHf, hdrSubRes.parts, ov0);
+                let ov2 = if ops.stripComments then {
+                  let relsPath = "word/_rels/document.xml.rels";
+                  let relsOrig = readIfPresent(inPath, names, relsPath);
+                  let relsNew = if length(relsOrig) > 0 then docxEditDropCommentsFromRels(relsOrig) else "";
+                  let withRels = if relsNew != relsOrig then setOverride(ov1, relsPath, relsNew) else ov1;
+                  let ctPath = "[Content_Types].xml";
+                  let ctOrig = readIfPresent(inPath, names, ctPath);
+                  let ctNew = if length(ctOrig) > 0 then docxEditDropCommentsFromContentTypes(ctOrig) else "";
+                  if ctNew != ctOrig then setOverride(withRels, ctPath, ctNew) else withRels
+                } else ov1;
+
+                match buildOutEntries(inPath, names, ops.stripComments, ov2) {
+                  Err(e) => Err(e),
+                  Ok(outEntries) => {
+                    let tmpPath = "${outPath}.docparse-edit-tmp";
+                    match createArchiveWithBytes(tmpPath, outEntries) {
+                      Err(e) => {
+                        let _ = removeFileResult(tmpPath);
+                        Err("cannot write ${tmpPath}: ${e}")
+                      },
+                      Ok(_) => match renameFileResult(tmpPath, outPath) {
+                        Err(e) => {
+                          let _ = removeFileResult(tmpPath);
+                          Err("cannot move ${tmpPath} to ${outPath}: ${e}")
+                        },
+                        Ok(_) => {
+                          let diffs = if ops.verifyText then {
+                            let bodyDiff = if bodySubRes.xml != origDocXml
+                                           then docxEditTextDiff("word/document.xml", origDocXml, bodySubRes.xml)
+                                           else [];
+                            appendLines(bodyDiff, collectHdrFtrDiffs(origHf, hdrSubRes.parts))
+                          } else [];
+                          Ok({ report: reportLines, diffLines: diffs })
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+  }
+}
+
+-- ============================================================
+-- Inline unit tests (single-argument seams)
+-- ============================================================
+
+pure func testStripComments(xml: string) -> string tests [
+  ("<w:p><w:r><w:t>Hello </w:t></w:r><w:commentRangeStart w:id=\"0\"/><w:r><w:t>world</w:t></w:r><w:commentRangeEnd w:id=\"0\"/><w:r><w:rPr><w:rStyle w:val=\"CommentReference\"/></w:rPr><w:commentReference w:id=\"0\"/></w:r></w:p>",
+   "<w:p><w:r><w:t>Hello </w:t></w:r><w:r><w:t>world</w:t></w:r></w:p>"),
+  ("<w:p><w:r><w:tab/></w:r><w:r><w:t>keep</w:t><w:commentReference w:id=\"1\"/></w:r></w:p>",
+   "<w:p><w:r><w:tab/></w:r><w:r><w:t>keep</w:t></w:r></w:p>")
+]
+{ docxEditStripCommentsXml(xml).xml }
+
+pure func testAcceptChanges(xml: string) -> string tests [
+  ("<w:p><w:r><w:t>A </w:t></w:r><w:ins w:id=\"1\"><w:r><w:t>new </w:t></w:r></w:ins><w:del w:id=\"2\"><w:r><w:delText>old </w:delText></w:r></w:del><w:r><w:t>B</w:t></w:r></w:p>",
+   "<w:p><w:r><w:t>A </w:t></w:r><w:r><w:t>new </w:t></w:r><w:r><w:t>B</w:t></w:r></w:p>"),
+  ("<w:tblPr><w:tblBorders><w:insideH w:val=\"single\"/></w:tblBorders></w:tblPr><w:r><w:instrText> PAGE </w:instrText></w:r>",
+   "<w:tblPr><w:tblBorders><w:insideH w:val=\"single\"/></w:tblBorders></w:tblPr><w:r><w:instrText> PAGE </w:instrText></w:r>")
+]
+{ docxEditResolveChanges(xml, true).xml }
+
+pure func testRejectChanges(xml: string) -> string tests [
+  ("<w:p><w:r><w:t>A </w:t></w:r><w:ins w:id=\"1\"><w:r><w:t>new </w:t></w:r></w:ins><w:del w:id=\"2\"><w:r><w:delText>old </w:delText></w:r></w:del><w:r><w:t>B</w:t></w:r></w:p>",
+   "<w:p><w:r><w:t>A </w:t></w:r><w:r><w:t>old </w:t></w:r><w:r><w:t>B</w:t></w:r></w:p>"),
+  ("<w:del w:id=\"3\"><w:r><w:delText xml:space=\"preserve\">hi </w:delText></w:r></w:del>",
+   "<w:r><w:t xml:space=\"preserve\">hi </w:t></w:r>")
+]
+{ docxEditResolveChanges(xml, false).xml }
+
+pure func testDropCommentsRels(rels: string) -> string tests [
+  ("<Relationships><Relationship Id=\"r1\" Target=\"styles.xml\"/><Relationship Id=\"r2\" Target=\"commentsExtensible.xml\"/><Relationship Id=\"r3\" Target=\"people.xml\"/></Relationships>",
+   "<Relationships><Relationship Id=\"r1\" Target=\"styles.xml\"/></Relationships>")
+]
+{ docxEditDropCommentsFromRels(rels) }
+
+pure func testDropCommentsCt(ct: string) -> string tests [
+  ("<Types><Override PartName=\"/word/styles.xml\" ContentType=\"a\"/><Override PartName=\"/word/comments.xml\" ContentType=\"b\"/><Override PartName=\"/word/commentsExtensible.xml\" ContentType=\"c\"/><Override PartName=\"/word/people.xml\" ContentType=\"d\"/></Types>",
+   "<Types><Override PartName=\"/word/styles.xml\" ContentType=\"a\"/></Types>")
+]
+{ docxEditDropCommentsFromContentTypes(ct) }
+
+pure func testDroppedForStrip(name: string) -> bool tests [
+  ("word/comments.xml", true),
+  ("word/commentsExtended.xml", true),
+  ("word/commentsIds.xml", true),
+  ("word/commentsExtensible.xml", true),
+  ("word/commentsNext.xml", true),
+  ("word/people.xml", true),
+  ("word/styles.xml", false),
+  ("word/document.xml", false)
+]
+{ docxEditIsDroppedForStrip(name) }
+
+pure func testNestedChanges(xml: string) -> string tests [
+  ("<w:ins w:id=\"1\"><w:r><w:t>keep </w:t></w:r><w:del w:id=\"2\"><w:r><w:delText>drop</w:delText></w:r></w:del></w:ins>",
+   "<w:r><w:t>keep </w:t></w:r>")
+]
+{ docxEditResolveChanges(xml, true).xml }
+
+pure func testTextDiffCount(pair: string) -> int tests [
+  ("<w:p><w:r><w:t>hello</w:t></w:r></w:p>|||<w:p><w:r><w:t>hello</w:t></w:r></w:p>", 0),
+  ("<w:p><w:r><w:t>xtagreed</w:t></w:r></w:p>|||<w:p><w:r><w:t>agreed</w:t></w:r></w:p>", 5)
+]
+{
+  let sep = find(pair, "|||");
+  let a = substring(pair, 0, sep);
+  let b = substring(pair, sep + 3, length(pair));
+  listLength(docxEditTextDiff("word/document.xml", a, b))
+}

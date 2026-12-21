@@ -1,0 +1,76 @@
+module docparse/services/docx_edit_cli
+
+-- Command-line entry for local in-place DOCX editing, run by bin/docparse:
+--
+--   docparse in.docx --edit out.docx [ops...]
+--
+-- Arguments arrive as:
+--   <in.docx> <out.docx> [--body-sub OLD=NEW ...] [--header-sub OLD=NEW ...]
+--   [--sub-all] [--strip-comments] [--accept-changes] [--reject-changes]
+--   [--verify-text]
+--
+-- Only {IO, FS, Env}: no AI, network, or subprocess is involved.
+
+import std/io (println, exit)
+import std/env (getArgs)
+import std/string (length, find, substring)
+import std/list (reverse)
+import std/result (Ok, Err)
+import docparse/services/docx_edit (DocxEditOps, docxEditEmptyOps, docxEditApply)
+
+func fail(msg: string, code: int) -> () ! {IO} = {
+  println("Error: ${msg}");
+  exit(code)
+}
+
+func printLines(lines: [string]) -> () ! {IO} =
+  match lines {
+    [] => (),
+    l :: rest => { println(l); printLines(rest) }
+  }
+
+pure func parsePair(v: string) -> Result[(string, string), string] {
+  let eq = find(v, "=");
+  if eq <= 0 then Err("expected OLD=NEW (got: ${v})")
+  else Ok((substring(v, 0, eq), substring(v, eq + 1, length(v))))
+}
+
+pure func parseFlags(args: [string], ops: DocxEditOps) -> Result[DocxEditOps, string] =
+  match args {
+    [] => Ok({ ops | bodySubs: reverse(ops.bodySubs), headerSubs: reverse(ops.headerSubs) }),
+    "--body-sub" :: v :: rest => match parsePair(v) {
+      Err(e) => Err("--body-sub: ${e}"),
+      Ok(p) => parseFlags(rest, { ops | bodySubs: p :: ops.bodySubs })
+    },
+    "--header-sub" :: v :: rest => match parsePair(v) {
+      Err(e) => Err("--header-sub: ${e}"),
+      Ok(p) => parseFlags(rest, { ops | headerSubs: p :: ops.headerSubs })
+    },
+    "--sub-all" :: rest => parseFlags(rest, { ops | subAll: true }),
+    "--strip-comments" :: rest => parseFlags(rest, { ops | stripComments: true }),
+    "--accept-changes" :: rest => parseFlags(rest, { ops | acceptChanges: true }),
+    "--reject-changes" :: rest => parseFlags(rest, { ops | rejectChanges: true }),
+    "--verify-text" :: rest => parseFlags(rest, { ops | verifyText: true }),
+    flag :: _ => Err("unknown or incomplete edit flag: ${flag}")
+  }
+
+export func main() -> () ! {IO, FS, Env} =
+  match getArgs() {
+    inPath :: outPath :: rest =>
+      match parseFlags(rest, docxEditEmptyOps()) {
+        Err(e) => fail(e, 2),
+        Ok(ops) =>
+          match docxEditApply(inPath, outPath, ops) {
+            Err(e) => fail("nothing written.\n${e}", 1),
+            Ok(outcome) => {
+              printLines(outcome.report);
+              match outcome.diffLines {
+                [] => (),
+                lines => { println(""); printLines(lines) }
+              };
+              println("Wrote ${outPath} (untouched ZIP parts preserved byte-for-byte)")
+            }
+          }
+      },
+    _ => fail("usage: docx_edit_cli <in.docx> <out.docx> [--body-sub OLD=NEW] [--header-sub OLD=NEW] [--sub-all] [--strip-comments] [--accept-changes|--reject-changes] [--verify-text]", 2)
+  }
