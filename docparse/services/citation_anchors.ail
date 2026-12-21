@@ -1,0 +1,904 @@
+module docparse/services/citation_anchors
+
+import std/crypto (sha256Hex)
+import std/json (Json, jo, kv, js, jnum, ja, jb)
+import std/list (map, foldl, reverse, length as listLength, concat)
+import std/map (empty as emptyMap, lookup as mapLookup, insert as mapInsert)
+import std/math (intToFloat)
+import std/option (Some, None, getOrElse)
+import std/string (length, substring, toLower, intToStr, stringToInt, fromCharCode, find, join, startsWith, split, trim)
+import docparse/types/document (
+  Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock,
+  AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock,
+  TableCell, InlineRun, ParsedDocument
+)
+
+-- Citation Anchors
+-- Assigns deterministic block/cell/item IDs, format-aware source locations,
+-- canonical whole-document plainText, character offset spans, and resolved
+-- comment anchor spans — without modifying the Block ADT.
+--
+-- ID scheme: "blk_" + first 12 lowercase hex chars of sha256(part + "#" + path).
+-- CommentBlock keeps its existing `id` (preserving parentId threading) and gains
+-- `blockId`, `anchorBlockId`, `anchorCharStart`, and `anchorCharEnd`.
+
+export type SourceLoc = {
+  part: string,
+  path: string,
+  page: int
+}
+
+export type AnnotatedDocument = {
+  plainText: string,
+  blocksJson: [Json]
+}
+
+-- Span of a block/cell in plainText, kept for comment anchor resolution.
+type AnchorRef = {
+  id: string,
+  charStart: int,
+  charEnd: int,
+  text: string
+}
+
+-- Resolved comment anchor target.
+type CommentTarget = {
+  blockId: string,
+  charStart: int,
+  charEnd: int
+}
+
+-- Counters for deterministic sibling paths within one container scope.
+type PathCounters = {
+  p: int,
+  tbl: int,
+  lst: int,
+  img: int,
+  aud: int,
+  vid: int,
+  chg: int,
+  lnk: int,
+  cmt: int,
+  b: int,
+  secByKind: Map[string, int]
+}
+
+-- Container context inherited when walking into a SectionBlock.
+type WalkCtx = {
+  fmt: string,
+  part: string,
+  prefix: string,
+  page: int,
+  useBIdx: bool,
+  xlsxSheetPrefix: string
+}
+
+-- Mutable-style accumulator threaded across the document walk.
+type WalkState = {
+  revChunks: [string],
+  cursor: int,
+  pendingSep: string,
+  bodyIdx: int,
+  bodyRefs: Map[int, AnchorRef],
+  cellRefs: Map[string, AnchorRef],
+  lastSlideRef: AnchorRef,
+  lastSlideNo: int,
+  lastSheetNo: int
+}
+
+-- Public entry point used by output_formatter.documentToJson.
+export pure func annotateDocument(doc: ParsedDocument) -> AnnotatedDocument {
+  let ctx = initialCtx(doc.format);
+  let st0 = initialState();
+  let emptyRef = {id: "", charStart: 0 - 1, charEnd: 0 - 1, text: ""};
+  let (st1, revNodes) = walkBlocksPass1(doc.blocks, ctx, initialCounters(), true, st0, []);
+  let plainText = join("", reverse(st1.revChunks));
+  let nodes = reverse(revNodes);
+  let blocksJson = map(\n. resolveNode(n, st1), nodes);
+  { plainText: plainText, blocksJson: blocksJson }
+}
+
+-- Deterministic 12-hex-char block ID derived from source part + path.
+export pure func makeBlockId(part: string, path: string) -> string
+  ensures { startsWith(result, "blk_") && length(result) == 16 }
+{
+  "blk_${substring(sha256Hex("${part}#${path}"), 0, 12)}"
+}
+
+-- Convert 0-based column index to Excel A1 column letters (0 -> "A", 26 -> "AA").
+export pure func colToA1(col: int) -> string =
+  if col < 0 then "A"
+  else if col < 26 then fromCharCode(65 + col)
+  else "${colToA1((col / 26) - 1)}${fromCharCode(65 + (col % 26))}"
+
+-- Intermediate tree holding computed IDs, sources, and offsets so comments
+-- can resolve forward/backward references in a second pure pass.
+type PendingNode
+  = ReadyJson(Json)
+  | PendingSection({
+      fields: [{key: string, value: Json}],
+      children: [PendingNode]
+    })
+  | PendingComment({
+      fields: [{key: string, value: Json}],
+      comment: {id: string, author: string, date: string, text: string,
+                anchorText: string, anchorKind: string, anchored: bool,
+                anchorBlockIndex: int, parentId: string, resolved: bool},
+      slideRef: AnchorRef,
+      sheetNo: int
+    })
+
+pure func resolveNode(node: PendingNode, st: WalkState) -> Json =
+  match node {
+    ReadyJson(j) => j,
+    PendingSection(s) =>
+      jo(concat(s.fields, [kv("blocks", ja(map(\c. resolveNode(c, st), s.children)))])),
+    PendingComment(pc) => {
+      let target = resolveCommentTarget(pc.comment, pc.slideRef, pc.sheetNo, st);
+      jo(concat(pc.fields, [
+        kv("anchorBlockId", js(target.blockId)),
+        kv("anchorCharStart", jnum(intToFloat(target.charStart))),
+        kv("anchorCharEnd", jnum(intToFloat(target.charEnd)))
+      ]))
+    }
+  }
+
+pure func resolveCommentTarget(
+  c: {id: string, author: string, date: string, text: string,
+      anchorText: string, anchorKind: string, anchored: bool,
+      anchorBlockIndex: int, parentId: string, resolved: bool},
+  slideRef: AnchorRef,
+  sheetNo: int,
+  st: WalkState
+) -> CommentTarget =
+  if not c.anchored then {blockId: "", charStart: 0 - 1, charEnd: 0 - 1}
+  else if c.anchorKind == "cell" && sheetNo > 0 then
+    resolveCellAnchor(c.anchorText, sheetNo, st.cellRefs)
+  else if c.anchorKind == "slide" && length(slideRef.id) > 0 then
+    {blockId: slideRef.id, charStart: slideRef.charStart, charEnd: slideRef.charEnd}
+  else if c.anchorBlockIndex >= 0 then
+    match mapLookup(st.bodyRefs, c.anchorBlockIndex) {
+      Some(ref) => resolveTextInRef(c.anchorText, ref),
+      None => {blockId: "", charStart: 0 - 1, charEnd: 0 - 1}
+    }
+  else {blockId: "", charStart: 0 - 1, charEnd: 0 - 1}
+
+pure func resolveCellAnchor(anchorText: string, sheetNo: int, cellRefs: Map[string, AnchorRef]) -> CommentTarget {
+  let colon = find(anchorText, ":");
+  let cellRef = trim(if colon >= 0 then substring(anchorText, 0, colon) else anchorText);
+  if length(cellRef) == 0 then {blockId: "", charStart: 0 - 1, charEnd: 0 - 1}
+  else match mapLookup(cellRefs, "sheet[${intToStr(sheetNo)}]!${cellRef}") {
+    Some(ref) => {blockId: ref.id, charStart: ref.charStart, charEnd: ref.charEnd},
+    None => {blockId: "", charStart: 0 - 1, charEnd: 0 - 1}
+  }
+}
+
+pure func resolveTextInRef(anchorText: string, ref: AnchorRef) -> CommentTarget {
+  if length(anchorText) == 0 then {blockId: ref.id, charStart: ref.charStart, charEnd: ref.charEnd}
+  else {
+    let pos = find(ref.text, anchorText);
+    if pos >= 0 then {
+      let s = ref.charStart + pos;
+      {blockId: ref.id, charStart: s, charEnd: s + length(anchorText)}
+    } else {
+      {blockId: ref.id, charStart: ref.charStart, charEnd: ref.charEnd}
+    }
+  }
+}
+
+-- Initial format context
+pure func initialCtx(fmtRaw: string) -> WalkCtx {
+  let fmt = toLower(trim(fmtRaw));
+  if fmt == "docx" then {fmt: fmt, part: "word/document.xml", prefix: "body", page: 0, useBIdx: false, xlsxSheetPrefix: ""}
+  else if fmt == "pptx" then {fmt: fmt, part: "ppt/presentation.xml", prefix: "deck", page: 0, useBIdx: true, xlsxSheetPrefix: ""}
+  else if fmt == "xlsx" then {fmt: fmt, part: "xl/workbook.xml", prefix: "workbook", page: 0, useBIdx: false, xlsxSheetPrefix: ""}
+  else if fmt == "pdf" then {fmt: fmt, part: "pdf", prefix: "doc", page: 0, useBIdx: true, xlsxSheetPrefix: ""}
+  else if fmt == "odt" then {fmt: fmt, part: "content.xml", prefix: "body", page: 0, useBIdx: false, xlsxSheetPrefix: ""}
+  else if fmt == "odp" then {fmt: fmt, part: "content.xml", prefix: "deck", page: 0, useBIdx: true, xlsxSheetPrefix: ""}
+  else if fmt == "ods" then {fmt: fmt, part: "content.xml", prefix: "workbook", page: 0, useBIdx: false, xlsxSheetPrefix: ""}
+  else {
+    let part = if length(fmt) > 0 then fmt else "document";
+    {fmt: fmt, part: part, prefix: "body", page: 0, useBIdx: false, xlsxSheetPrefix: ""}
+  }
+}
+
+pure func initialCounters() -> PathCounters =
+  {p: 0, tbl: 0, lst: 0, img: 0, aud: 0, vid: 0, chg: 0, lnk: 0, cmt: 0, b: 0, secByKind: emptyMap()}
+
+pure func initialState() -> WalkState =
+  {
+    revChunks: [],
+    cursor: 0,
+    pendingSep: "",
+    bodyIdx: 0,
+    bodyRefs: emptyMap(),
+    cellRefs: emptyMap(),
+    lastSlideRef: {id: "", charStart: 0 - 1, charEnd: 0 - 1, text: ""},
+    lastSlideNo: 0,
+    lastSheetNo: 0
+  }
+
+-- Append a non-empty text chunk to plainText accumulator, returning (newState, charStart, charEnd).
+pure func appendChunk(st: WalkState, text: string, nextSep: string) -> (WalkState, int, int) =
+  if length(text) == 0 then (st, st.cursor, st.cursor)
+  else {
+    let (chunks1, cur1) =
+      if st.cursor > 0 && length(st.pendingSep) > 0
+      then (st.pendingSep :: st.revChunks, st.cursor + length(st.pendingSep))
+      else (st.revChunks, st.cursor);
+    let startPos = cur1;
+    let endPos = cur1 + length(text);
+    let st2 = { st | revChunks: text :: chunks1, cursor: endPos, pendingSep: nextSep };
+    (st2, startPos, endPos)
+  }
+
+pure func nextStartOffset(st: WalkState, hasText: bool) -> int =
+  if hasText && st.cursor > 0 && length(st.pendingSep) > 0
+  then st.cursor + length(st.pendingSep)
+  else st.cursor
+
+pure func blockHasText(block: Block) -> bool =
+  match block {
+    TextBlock(b) => length(b.text) > 0,
+    HeadingBlock(b) => length(b.text) > 0,
+    TableBlock(b) => rowHasText(b.headers) || rowsHaveText(b.rows),
+    ListBlock(b) => anyNonEmptyStr(b.items),
+    ImageBlock(b) => length(b.description) > 0,
+    AudioBlock(b) => length(b.transcription) > 0,
+    VideoBlock(b) => length(b.description) > 0,
+    SectionBlock(b) => blocksHaveText(b.blocks),
+    ChangeBlock(b) => length(b.text) > 0,
+    LinkBlock(b) => length(b.text) > 0,
+    CommentBlock(b) => length(b.text) > 0
+  }
+
+pure func blocksHaveText(blocks: [Block]) -> bool =
+  match blocks {
+    [] => false,
+    b :: rest => if blockHasText(b) then true else blocksHaveText(rest)
+  }
+
+pure func anyNonEmptyStr(xs: [string]) -> bool =
+  match xs {
+    [] => false,
+    x :: rest => if length(x) > 0 then true else anyNonEmptyStr(rest)
+  }
+
+pure func rowHasText(cells: [TableCell]) -> bool =
+  match cells {
+    [] => false,
+    c :: rest => if length(c.text) > 0 then true else rowHasText(rest)
+  }
+
+pure func rowsHaveText(rows: [[TableCell]]) -> bool =
+  match rows {
+    [] => false,
+    r :: rest => if rowHasText(r) then true else rowsHaveText(rest)
+  }
+
+pure func isDocxNonBodySection(block: Block) -> bool =
+  match block {
+    SectionBlock(s) =>
+      s.kind == "header" || s.kind == "footer" || s.kind == "footnote"
+      || s.kind == "endnote" || s.kind == "comment",
+    _ => false
+  }
+
+pure func recordBodyRef(ctx: WalkCtx, isTop: bool, block: Block, ref: AnchorRef, st: WalkState) -> WalkState =
+  if not isTop then st
+  else if ctx.fmt == "docx" && isDocxNonBodySection(block) then st
+  else if ctx.fmt != "docx" && isCommentSection(block) then st
+  else { st | bodyIdx: st.bodyIdx + 1, bodyRefs: mapInsert(st.bodyRefs, st.bodyIdx, ref) }
+
+pure func isCommentSection(block: Block) -> bool =
+  match block {
+    SectionBlock(s) => s.kind == "comment",
+    _ => false
+  }
+
+pure func parseTrailingInt(s: string, fallback: int) -> int {
+  let parts = split(trim(s), " ");
+  match reverse(parts) {
+    last :: _ => match stringToInt(last) {
+      Some(n) => if n > 0 then n else fallback,
+      None => fallback
+    },
+    [] => fallback
+  }
+}
+
+pure func sectionContext(parent: WalkCtx, kind: string, name: string, kIdx: int, st: WalkState) -> WalkCtx {
+  if parent.fmt == "docx" then {
+    if kind == "header" then {parent | part: "word/header.xml", prefix: "header[${intToStr(kIdx)}]"}
+    else if kind == "footer" then {parent | part: "word/footer.xml", prefix: "footer[${intToStr(kIdx)}]"}
+    else if kind == "footnote" then {parent | part: "word/footnotes.xml", prefix: "footnote[${intToStr(kIdx)}]"}
+    else if kind == "endnote" then {parent | part: "word/endnotes.xml", prefix: "endnote[${intToStr(kIdx)}]"}
+    else if kind == "comment" then {parent | part: "word/comments.xml", prefix: "comment[${intToStr(kIdx)}]"}
+    else if kind == "textbox" then {parent | part: "word/document.xml", prefix: "textbox[${intToStr(kIdx)}]"}
+    else if kind == "embedded" then {parent | part: "word/document.xml", prefix: "embedded[${intToStr(kIdx)}]"}
+    else {parent | prefix: "${parent.prefix}/${kind}[${intToStr(kIdx)}]"}
+  }
+  else if parent.fmt == "pptx" then {
+    if kind == "slide" then {
+      let slideNo = kIdx + 1;
+      {parent | part: "ppt/slides/slide${intToStr(slideNo)}.xml", prefix: "slide[${intToStr(slideNo)}]", page: slideNo, useBIdx: true}
+    }
+    else if kind == "notes" then {
+      let nNo = parseTrailingInt(name, if st.lastSlideNo > 0 then st.lastSlideNo else kIdx + 1);
+      {parent | part: "ppt/notesSlides/notesSlide${intToStr(nNo)}.xml", prefix: "slide[${intToStr(nNo)}]/notes", page: nNo, useBIdx: true}
+    }
+    else if kind == "comment" then {
+      let cNo = if st.lastSlideNo > 0 then st.lastSlideNo else kIdx + 1;
+      {parent | part: "ppt/comments/comment${intToStr(cNo)}.xml", prefix: "slide[${intToStr(cNo)}]/comment[${intToStr(kIdx)}]", page: cNo, useBIdx: true}
+    }
+    else {parent | prefix: "${parent.prefix}/${kind}[${intToStr(kIdx)}]"}
+  }
+  else if parent.fmt == "xlsx" then {
+    if kind == "sheet" then {
+      let sheetNo = kIdx + 1;
+      let sp = "sheet[${intToStr(sheetNo)}]";
+      {parent | part: "xl/worksheets/sheet${intToStr(sheetNo)}.xml", prefix: sp, xlsxSheetPrefix: sp}
+    }
+    else if kind == "comment" then {
+      let cNo = if st.lastSheetNo > 0 then st.lastSheetNo else kIdx + 1;
+      {parent | part: "xl/comments${intToStr(cNo)}.xml", prefix: "sheet[${intToStr(cNo)}]/comment[${intToStr(kIdx)}]"}
+    }
+    else {parent | prefix: "${parent.prefix}/${kind}[${intToStr(kIdx)}]"}
+  }
+  else if parent.fmt == "pdf" then {
+    if kind == "page" then {
+      let pageNo = parseTrailingInt(name, kIdx + 1);
+      {parent | part: "pdf", prefix: "page[${intToStr(pageNo)}]", page: pageNo, useBIdx: true}
+    }
+    else if kind == "page-break" then {
+      let pageNo = parseTrailingInt(name, kIdx + 1);
+      {parent | part: "pdf", prefix: "page-break[${intToStr(pageNo)}]", page: pageNo, useBIdx: true}
+    }
+    else {parent | prefix: "${parent.prefix}/${kind}[${intToStr(kIdx)}]"}
+  }
+  else if parent.fmt == "odt" then {
+    if kind == "header" then {parent | part: "styles.xml", prefix: "header[${intToStr(kIdx)}]"}
+    else if kind == "footer" then {parent | part: "styles.xml", prefix: "footer[${intToStr(kIdx)}]"}
+    else if kind == "footnote" then {parent | part: "content.xml", prefix: "footnote[${intToStr(kIdx)}]"}
+    else if kind == "textbox" then {parent | part: "content.xml", prefix: "textbox[${intToStr(kIdx)}]"}
+    else {parent | prefix: "${parent.prefix}/${kind}[${intToStr(kIdx)}]"}
+  }
+  else if parent.fmt == "odp" then {
+    if kind == "slide" then {
+      let slideNo = kIdx + 1;
+      {parent | part: "content.xml", prefix: "slide[${intToStr(slideNo)}]", page: slideNo, useBIdx: true}
+    }
+    else if kind == "notes" then {
+      let nNo = parseTrailingInt(name, if st.lastSlideNo > 0 then st.lastSlideNo else kIdx + 1);
+      {parent | part: "content.xml", prefix: "slide[${intToStr(nNo)}]/notes", page: nNo, useBIdx: true}
+    }
+    else {parent | prefix: "${parent.prefix}/${kind}[${intToStr(kIdx)}]"}
+  }
+  else if parent.fmt == "ods" then {
+    if kind == "sheet" then {
+      let sheetNo = kIdx + 1;
+      let sp = "sheet[${intToStr(sheetNo)}]";
+      {parent | part: "content.xml", prefix: sp, xlsxSheetPrefix: sp}
+    }
+    else {parent | prefix: "${parent.prefix}/${kind}[${intToStr(kIdx)}]"}
+  }
+  else {
+    if kind == "chapter" then {parent | prefix: "chapter[${intToStr(kIdx + 1)}]"}
+    else if kind == "mbox-message" then {parent | prefix: "msg[${intToStr(kIdx + 1)}]"}
+    else {parent | prefix: "${parent.prefix}/${kind}[${intToStr(kIdx)}]"}
+  }
+}
+
+-- Main recursive block walk (pass 1)
+pure func walkBlocksPass1(
+  blocks: [Block],
+  ctx: WalkCtx,
+  cnt: PathCounters,
+  isTop: bool,
+  st: WalkState,
+  acc: [PendingNode]
+) -> (WalkState, [PendingNode]) =
+  match blocks {
+    [] => (st, acc),
+    block :: rest => {
+      let (st1, cnt1, node, ctx1) = walkOneBlock(block, ctx, cnt, isTop, st);
+      walkBlocksPass1(rest, ctx1, cnt1, isTop, st1, node :: acc)
+    }
+  }
+
+pure func walkOneBlock(
+  block: Block,
+  ctx: WalkCtx,
+  cnt: PathCounters,
+  isTop: bool,
+  st: WalkState
+) -> (WalkState, PathCounters, PendingNode, WalkCtx) =
+  match block {
+    TextBlock(b) => {
+      let (path, cnt1) = if ctx.useBIdx
+        then ("${ctx.prefix}/b[${intToStr(cnt.b)}]", { cnt | b: cnt.b + 1 })
+        else ("${ctx.prefix}/p[${intToStr(cnt.p)}]", { cnt | p: cnt.p + 1 });
+      let src = {part: ctx.part, path: path, page: ctx.page};
+      let id = makeBlockId(src.part, src.path);
+      let (st1, cs, ce) = appendChunk(st, b.text, "\n\n");
+      let st2 = recordBodyRef(ctx, isTop, block, {id: id, charStart: cs, charEnd: ce, text: b.text}, st1);
+      let base = [
+        kv("type", js("text")),
+        kv("id", js(id)),
+        kv("source", sourceToJson(src)),
+        kv("charStart", jnum(intToFloat(cs))),
+        kv("charEnd", jnum(intToFloat(ce))),
+        kv("text", js(b.text)),
+        kv("style", js(b.style)),
+        kv("level", jnum(intToFloat(b.level)))
+      ];
+      let fields = if listLength(b.runs) > 0 then concat(base, [kv("runs", ja(caRunsToJson(b.runs)))]) else base;
+      (st2, cnt1, ReadyJson(jo(fields)), ctx)
+    },
+    HeadingBlock(b) => {
+      let (path, cnt1) = if ctx.useBIdx
+        then ("${ctx.prefix}/b[${intToStr(cnt.b)}]", { cnt | b: cnt.b + 1 })
+        else ("${ctx.prefix}/p[${intToStr(cnt.p)}]", { cnt | p: cnt.p + 1 });
+      let src = {part: ctx.part, path: path, page: ctx.page};
+      let id = makeBlockId(src.part, src.path);
+      let (st1, cs, ce) = appendChunk(st, b.text, "\n\n");
+      let st2 = recordBodyRef(ctx, isTop, block, {id: id, charStart: cs, charEnd: ce, text: b.text}, st1);
+      let base = [
+        kv("type", js("heading")),
+        kv("id", js(id)),
+        kv("source", sourceToJson(src)),
+        kv("charStart", jnum(intToFloat(cs))),
+        kv("charEnd", jnum(intToFloat(ce))),
+        kv("text", js(b.text)),
+        kv("level", jnum(intToFloat(b.level)))
+      ];
+      let fields = if listLength(b.runs) > 0 then concat(base, [kv("runs", ja(caRunsToJson(b.runs)))]) else base;
+      (st2, cnt1, ReadyJson(jo(fields)), ctx)
+    },
+    TableBlock(b) => {
+      let path = "${ctx.prefix}/tbl[${intToStr(cnt.tbl)}]";
+      let cnt1 = { cnt | tbl: cnt.tbl + 1 };
+      let src = {part: ctx.part, path: path, page: ctx.page};
+      let id = makeBlockId(src.part, src.path);
+      let hasText = rowHasText(b.headers) || rowsHaveText(b.rows);
+      let tblStart = nextStartOffset(st, hasText);
+      let hasHeaders = listLength(b.headers) > 0;
+      let (st1, hdrJson) =
+        if hasHeaders
+        then walkTableRow(b.headers, ctx, path, 0, st, [])
+        else (st, []);
+      let stAfterHdr = if hasHeaders && rowHasText(b.headers) && rowsHaveText(b.rows)
+        then { st1 | pendingSep: "\n" }
+        else st1;
+      let bodyStartRow = if hasHeaders then 1 else 0;
+      let (st2, rowsJson) = walkTableRows(b.rows, ctx, path, bodyStartRow, stAfterHdr, []);
+      let tblEnd = st2.cursor;
+      let st3 = if hasText then { st2 | pendingSep: "\n\n" } else st2;
+      let st4 = recordBodyRef(ctx, isTop, block, {id: id, charStart: tblStart, charEnd: tblEnd, text: ""}, st3);
+      let base = [
+        kv("type", js("table")),
+        kv("id", js(id)),
+        kv("source", sourceToJson(src)),
+        kv("charStart", jnum(intToFloat(tblStart))),
+        kv("charEnd", jnum(intToFloat(tblEnd))),
+        kv("headers", ja(hdrJson)),
+        kv("rows", ja(rowsJson))
+      ];
+      let fields = if length(b.caption) > 0 then concat(base, [kv("caption", js(b.caption))]) else base;
+      (st4, cnt1, ReadyJson(jo(fields)), ctx)
+    },
+    ListBlock(b) => {
+      let path = "${ctx.prefix}/list[${intToStr(cnt.lst)}]";
+      let cnt1 = { cnt | lst: cnt.lst + 1 };
+      let src = {part: ctx.part, path: path, page: ctx.page};
+      let id = makeBlockId(src.part, src.path);
+      let hasText = anyNonEmptyStr(b.items);
+      let lstStart = nextStartOffset(st, hasText);
+      let (st1, itemAnchorsJson) = walkListItems(b.items, ctx, path, 0, st, []);
+      let lstEnd = st1.cursor;
+      let st2 = if hasText then { st1 | pendingSep: "\n\n" } else st1;
+      let st3 = recordBodyRef(ctx, isTop, block, {id: id, charStart: lstStart, charEnd: lstEnd, text: join("\n", b.items)}, st2);
+      let base = [
+        kv("type", js("list")),
+        kv("id", js(id)),
+        kv("source", sourceToJson(src)),
+        kv("charStart", jnum(intToFloat(lstStart))),
+        kv("charEnd", jnum(intToFloat(lstEnd))),
+        kv("items", ja(caStringsToJson(b.items))),
+        kv("ordered", jb(b.ordered)),
+        kv("itemAnchors", ja(itemAnchorsJson))
+      ];
+      let withRuns = if listLength(b.itemRuns) > 0
+        then concat(base, [kv("itemRuns", ja(map(\rs. ja(caRunsToJson(rs)), b.itemRuns)))])
+        else base;
+      let fields = if listLength(b.itemLevels) > 0
+        then concat(withRuns, [kv("itemLevels", ja(map(\n. jnum(intToFloat(n)), b.itemLevels)))])
+        else withRuns;
+      (st3, cnt1, ReadyJson(jo(fields)), ctx)
+    },
+    ImageBlock(b) => {
+      let (path, cnt1) = if ctx.useBIdx
+        then ("${ctx.prefix}/b[${intToStr(cnt.b)}]", { cnt | b: cnt.b + 1 })
+        else ("${ctx.prefix}/img[${intToStr(cnt.img)}]", { cnt | img: cnt.img + 1 });
+      let src = {part: ctx.part, path: path, page: ctx.page};
+      let id = makeBlockId(src.part, src.path);
+      let (st1, cs, ce) = appendChunk(st, b.description, "\n\n");
+      let st2 = recordBodyRef(ctx, isTop, block, {id: id, charStart: cs, charEnd: ce, text: b.description}, st1);
+      let fields = concat(
+        [
+          kv("type", js("image")),
+          kv("id", js(id)),
+          kv("source", sourceToJson(src)),
+          kv("charStart", jnum(intToFloat(cs))),
+          kv("charEnd", jnum(intToFloat(ce)))
+        ],
+        caImageFields(b)
+      );
+      (st2, cnt1, ReadyJson(jo(fields)), ctx)
+    },
+    AudioBlock(b) => {
+      let (path, cnt1) = if ctx.useBIdx
+        then ("${ctx.prefix}/b[${intToStr(cnt.b)}]", { cnt | b: cnt.b + 1 })
+        else ("${ctx.prefix}/audio[${intToStr(cnt.aud)}]", { cnt | aud: cnt.aud + 1 });
+      let src = {part: ctx.part, path: path, page: ctx.page};
+      let id = makeBlockId(src.part, src.path);
+      let (st1, cs, ce) = appendChunk(st, b.transcription, "\n\n");
+      let st2 = recordBodyRef(ctx, isTop, block, {id: id, charStart: cs, charEnd: ce, text: b.transcription}, st1);
+      let fields = concat(
+        [
+          kv("type", js("audio")),
+          kv("id", js(id)),
+          kv("source", sourceToJson(src)),
+          kv("charStart", jnum(intToFloat(cs))),
+          kv("charEnd", jnum(intToFloat(ce)))
+        ],
+        caMediaTailOrdered("transcription", b.transcription, b.data, b.mime)
+      );
+      (st2, cnt1, ReadyJson(jo(fields)), ctx)
+    },
+    VideoBlock(b) => {
+      let (path, cnt1) = if ctx.useBIdx
+        then ("${ctx.prefix}/b[${intToStr(cnt.b)}]", { cnt | b: cnt.b + 1 })
+        else ("${ctx.prefix}/video[${intToStr(cnt.vid)}]", { cnt | vid: cnt.vid + 1 });
+      let src = {part: ctx.part, path: path, page: ctx.page};
+      let id = makeBlockId(src.part, src.path);
+      let (st1, cs, ce) = appendChunk(st, b.description, "\n\n");
+      let st2 = recordBodyRef(ctx, isTop, block, {id: id, charStart: cs, charEnd: ce, text: b.description}, st1);
+      let fields = concat(
+        [
+          kv("type", js("video")),
+          kv("id", js(id)),
+          kv("source", sourceToJson(src)),
+          kv("charStart", jnum(intToFloat(cs))),
+          kv("charEnd", jnum(intToFloat(ce)))
+        ],
+        caMediaTailOrdered("description", b.description, b.data, b.mime)
+      );
+      (st2, cnt1, ReadyJson(jo(fields)), ctx)
+    },
+    ChangeBlock(b) => {
+      let (path, cnt1) = if ctx.useBIdx
+        then ("${ctx.prefix}/b[${intToStr(cnt.b)}]", { cnt | b: cnt.b + 1 })
+        else ("${ctx.prefix}/chg[${intToStr(cnt.chg)}]", { cnt | chg: cnt.chg + 1 });
+      let src = {part: ctx.part, path: path, page: ctx.page};
+      let id = makeBlockId(src.part, src.path);
+      let (st1, cs, ce) = appendChunk(st, b.text, "\n\n");
+      let st2 = recordBodyRef(ctx, isTop, block, {id: id, charStart: cs, charEnd: ce, text: b.text}, st1);
+      let fields = [
+        kv("type", js("change")),
+        kv("id", js(id)),
+        kv("source", sourceToJson(src)),
+        kv("charStart", jnum(intToFloat(cs))),
+        kv("charEnd", jnum(intToFloat(ce))),
+        kv("changeType", js(b.changeType)),
+        kv("author", js(b.author)),
+        kv("date", js(b.date)),
+        kv("text", js(b.text))
+      ];
+      (st2, cnt1, ReadyJson(jo(fields)), ctx)
+    },
+    LinkBlock(b) => {
+      let (path, cnt1) = if ctx.useBIdx
+        then ("${ctx.prefix}/b[${intToStr(cnt.b)}]", { cnt | b: cnt.b + 1 })
+        else ("${ctx.prefix}/link[${intToStr(cnt.lnk)}]", { cnt | lnk: cnt.lnk + 1 });
+      let src = {part: ctx.part, path: path, page: ctx.page};
+      let id = makeBlockId(src.part, src.path);
+      let (st1, cs, ce) = appendChunk(st, b.text, "\n\n");
+      let st2 = recordBodyRef(ctx, isTop, block, {id: id, charStart: cs, charEnd: ce, text: b.text}, st1);
+      let fields = [
+        kv("type", js("link")),
+        kv("id", js(id)),
+        kv("source", sourceToJson(src)),
+        kv("charStart", jnum(intToFloat(cs))),
+        kv("charEnd", jnum(intToFloat(ce))),
+        kv("text", js(b.text)),
+        kv("href", js(b.href)),
+        kv("title", js(b.title))
+      ];
+      (st2, cnt1, ReadyJson(jo(fields)), ctx)
+    },
+    CommentBlock(b) => {
+      let path = "${ctx.prefix}/cmt[${intToStr(cnt.cmt)}]";
+      let cnt1 = { cnt | cmt: cnt.cmt + 1 };
+      let src = {part: ctx.part, path: path, page: ctx.page};
+      let blockId = makeBlockId(src.part, src.path);
+      let (st1, cs, ce) = appendChunk(st, b.text, "\n\n");
+      let base = [
+        kv("type", js("comment")),
+        kv("id", js(b.id)),
+        kv("blockId", js(blockId)),
+        kv("source", sourceToJson(src)),
+        kv("charStart", jnum(intToFloat(cs))),
+        kv("charEnd", jnum(intToFloat(ce))),
+        kv("author", js(b.author)),
+        kv("date", js(b.date)),
+        kv("text", js(b.text)),
+        kv("anchorText", js(b.anchorText)),
+        kv("anchorKind", js(b.anchorKind)),
+        kv("anchored", jb(b.anchored)),
+        kv("anchorBlockIndex", jnum(intToFloat(b.anchorBlockIndex))),
+        kv("parentId", js(b.parentId)),
+        kv("resolved", jb(b.resolved))
+      ];
+      (st1, cnt1, PendingComment({fields: base, comment: b, slideRef: st1.lastSlideRef, sheetNo: st1.lastSheetNo}), ctx)
+    },
+    SectionBlock(b) => {
+      let kIdx = getOrElse(mapLookup(cnt.secByKind, b.kind), 0);
+      let cnt1 = { cnt | secByKind: mapInsert(cnt.secByKind, b.kind, kIdx + 1) };
+      let childCtx = sectionContext(ctx, b.kind, b.name, kIdx, st);
+      let src = {part: childCtx.part, path: childCtx.prefix, page: childCtx.page};
+      let id = makeBlockId(src.part, src.path);
+      let hasText = blocksHaveText(b.blocks);
+      let secStart = nextStartOffset(st, hasText);
+      let (st1, revChildren) = walkBlocksPass1(b.blocks, childCtx, initialCounters(), false, st, []);
+      let secEnd = st1.cursor;
+      let st2 = if hasText then { st1 | pendingSep: "\n\n" } else st1;
+      let st3 =
+        if (ctx.fmt == "pptx" || ctx.fmt == "odp") && b.kind == "slide"
+        then { st2 | lastSlideRef: {id: id, charStart: secStart, charEnd: secEnd, text: ""}, lastSlideNo: kIdx + 1 }
+        else if (ctx.fmt == "xlsx" || ctx.fmt == "ods") && b.kind == "sheet"
+        then { st2 | lastSheetNo: kIdx + 1 }
+        else st2;
+      let st4 = recordBodyRef(ctx, isTop, block, {id: id, charStart: secStart, charEnd: secEnd, text: ""}, st3);
+      -- For flat PDF streams with page-break markers, advance current page for following siblings.
+      let nextCtx =
+        if ctx.fmt == "pdf" && b.kind == "page-break"
+        then { ctx | page: childCtx.page }
+        else ctx;
+      let base = [
+        kv("type", js("section")),
+        kv("id", js(id)),
+        kv("source", sourceToJson(src)),
+        kv("charStart", jnum(intToFloat(secStart))),
+        kv("charEnd", jnum(intToFloat(secEnd))),
+        kv("kind", js(b.kind))
+      ];
+      let fields = if length(b.name) > 0 then concat(base, [kv("name", js(b.name))]) else base;
+      (st4, cnt1, PendingSection({fields: fields, children: reverse(revChildren)}), nextCtx)
+    }
+  }
+
+pure func walkListItems(
+  items: [string],
+  ctx: WalkCtx,
+  listPath: string,
+  idx: int,
+  st: WalkState,
+  acc: [Json]
+) -> (WalkState, [Json]) =
+  match items {
+    [] => (st, reverse(acc)),
+    item :: rest => {
+      let itemPath = "${listPath}/li[${intToStr(idx)}]";
+      let src = {part: ctx.part, path: itemPath, page: ctx.page};
+      let id = makeBlockId(src.part, src.path);
+      let (st1, cs, ce) = appendChunk(st, item, "\n");
+      let entry = jo([
+        kv("id", js(id)),
+        kv("source", sourceToJson(src)),
+        kv("charStart", jnum(intToFloat(cs))),
+        kv("charEnd", jnum(intToFloat(ce)))
+      ]);
+      walkListItems(rest, ctx, listPath, idx + 1, st1, entry :: acc)
+    }
+  }
+
+pure func walkTableRows(
+  rows: [[TableCell]],
+  ctx: WalkCtx,
+  tblPath: string,
+  rowIdx: int,
+  st: WalkState,
+  acc: [Json]
+) -> (WalkState, [Json]) =
+  match rows {
+    [] => (st, reverse(acc)),
+    row :: rest => {
+      let (st1, rowJson) = walkTableRow(row, ctx, tblPath, rowIdx, st, []);
+      let st2 = if rowHasText(row) && rowsHaveText(rest) then { st1 | pendingSep: "\n" } else st1;
+      walkTableRows(rest, ctx, tblPath, rowIdx + 1, st2, ja(rowJson) :: acc)
+    }
+  }
+
+pure func walkTableRow(
+  cells: [TableCell],
+  ctx: WalkCtx,
+  tblPath: string,
+  rowIdx: int,
+  st: WalkState,
+  acc: [Json]
+) -> (WalkState, [Json]) =
+  walkTableCells(cells, ctx, tblPath, rowIdx, 0, st, acc)
+
+pure func walkTableCells(
+  cells: [TableCell],
+  ctx: WalkCtx,
+  tblPath: string,
+  rowIdx: int,
+  colIdx: int,
+  st: WalkState,
+  acc: [Json]
+) -> (WalkState, [Json]) =
+  match cells {
+    [] => (st, reverse(acc)),
+    cell :: rest => {
+      let cellPath = if length(ctx.xlsxSheetPrefix) > 0
+        then "${ctx.xlsxSheetPrefix}!${colToA1(colIdx)}${intToStr(rowIdx + 1)}"
+        else "${tblPath}/tr[${intToStr(rowIdx)}]/tc[${intToStr(colIdx)}]";
+      let src = {part: ctx.part, path: cellPath, page: ctx.page};
+      let id = makeBlockId(src.part, src.path);
+      let (st1, cs, ce) = appendChunk(st, cell.text, "\t");
+      let st2 = if length(ctx.xlsxSheetPrefix) > 0
+        then { st1 | cellRefs: mapInsert(st1.cellRefs, cellPath, {id: id, charStart: cs, charEnd: ce, text: cell.text}) }
+        else st1;
+      let cellJson = caCellJson(cell, id, src, cs, ce);
+      walkTableCells(rest, ctx, tblPath, rowIdx, colIdx + 1, st2, cellJson :: acc)
+    }
+  }
+
+-- JSON field helpers (kept local to avoid circular imports with output_formatter)
+
+pure func sourceToJson(src: SourceLoc) -> Json =
+  if src.page > 0
+  then jo([kv("part", js(src.part)), kv("path", js(src.path)), kv("page", jnum(intToFloat(src.page)))])
+  else jo([kv("part", js(src.part)), kv("path", js(src.path))])
+
+pure func caCellJson(cell: TableCell, id: string, src: SourceLoc, cs: int, ce: int) -> Json {
+  let base = [
+    kv("text", js(cell.text)),
+    kv("id", js(id)),
+    kv("source", sourceToJson(src)),
+    kv("charStart", jnum(intToFloat(cs))),
+    kv("charEnd", jnum(intToFloat(ce))),
+    kv("colSpan", jnum(intToFloat(cell.colSpan))),
+    kv("merged", jb(cell.merged))
+  ];
+  let withRowSpan = if cell.rowSpan > 1 then concat(base, [kv("rowSpan", jnum(intToFloat(cell.rowSpan)))]) else base;
+  let withScope = if length(cell.scope) > 0 then concat(withRowSpan, [kv("scope", js(cell.scope))]) else withRowSpan;
+  let withAlign = if length(cell.align) > 0 then concat(withScope, [kv("align", js(cell.align))]) else withScope;
+  let withFill = if length(cell.fill) > 0 then concat(withAlign, [kv("fill", js(cell.fill))]) else withAlign;
+  let withColor = if length(cell.color) > 0 then concat(withFill, [kv("color", js(cell.color))]) else withFill;
+  let withFormula = if length(cell.formula) > 0 then concat(withColor, [kv("formula", js(cell.formula))]) else withColor;
+  let withRuns = if listLength(cell.runs) > 0 then concat(withFormula, [kv("runs", ja(caRunsToJson(cell.runs)))]) else withFormula;
+  jo(withRuns)
+}
+
+pure func caRunsToJson(runs: [InlineRun]) -> [Json] =
+  map(\r. jo(caRunFields(r)), runs)
+
+pure func caRunFields(r: InlineRun) -> [{key: string, value: Json}] {
+  let base = [kv("text", js(r.text))];
+  let w1 = if r.bold then concat(base, [kv("bold", jb(true))]) else base;
+  let w2 = if r.italic then concat(w1, [kv("italic", jb(true))]) else w1;
+  let w3 = if r.underline then concat(w2, [kv("underline", jb(true))]) else w2;
+  let w4 = if r.strike then concat(w3, [kv("strike", jb(true))]) else w3;
+  let w5 = if r.code then concat(w4, [kv("code", jb(true))]) else w4;
+  let w6 = if length(r.vertAlign) > 0 then concat(w5, [kv("vertAlign", js(r.vertAlign))]) else w5;
+  let w7 = if length(r.color) > 0 then concat(w6, [kv("color", js(r.color))]) else w6;
+  if length(r.href) > 0 then concat(w7, [kv("href", js(r.href))]) else w7
+}
+
+pure func caMediaTailOrdered(descKey: string, descText: string, data: string, mime: string) -> [{key: string, value: Json}] {
+  let dataLen = length(data);
+  let base = [
+    kv(descKey, js(descText)),
+    kv("mime", js(mime)),
+    kv("dataLength", jnum(intToFloat(dataLen)))
+  ];
+  if dataLen > 0 && dataLen <= 2048 then concat(base, [kv("src", js(data))]) else base
+}
+
+pure func caImageFields(b: {data: string, description: string, mime: string, width: int, height: int, srcset: string, title: string, loading: string}) -> [{key: string, value: Json}] {
+  let base = caMediaTailOrdered("description", b.description, b.data, b.mime);
+  let w = if b.width > 0 then [kv("width", jnum(intToFloat(b.width)))] else [];
+  let h = if b.height > 0 then [kv("height", jnum(intToFloat(b.height)))] else [];
+  let s = if length(b.srcset) > 0 then [kv("srcset", js(b.srcset))] else [];
+  let t = if length(b.title) > 0 then [kv("title", js(b.title))] else [];
+  let l = if length(b.loading) > 0 then [kv("loading", js(b.loading))] else [];
+  let opts = concat(concat(concat(concat(w, h), s), t), l);
+  if listLength(opts) == 0 then base else concat(base, opts)
+}
+
+pure func caStringsToJson(strs: [string]) -> [Json] =
+  map(js, strs)
+
+-- Inline unit tests
+
+pure func testMakeBlockIdFormat(mode: int) -> bool
+  tests [(0, true), (1, true), (2, true)]
+{
+  if mode == 0 then {
+    let id = makeBlockId("word/document.xml", "body/p[0]");
+    startsWith(id, "blk_") && length(id) == 16 && id == makeBlockId("word/document.xml", "body/p[0]")
+  } else if mode == 1 then {
+    makeBlockId("word/document.xml", "body/p[0]") != makeBlockId("word/document.xml", "body/p[1]")
+  } else {
+    makeBlockId("word/document.xml", "body/p[0]") != makeBlockId("word/header.xml", "body/p[0]")
+  }
+}
+
+pure func testColToA1(col: int) -> string
+  tests [
+    (0, "A"),
+    (1, "B"),
+    (25, "Z"),
+    (26, "AA"),
+    (27, "AB"),
+    (51, "AZ"),
+    (52, "BA"),
+    (701, "ZZ"),
+    (702, "AAA")
+  ]
+{
+  colToA1(col)
+}
+
+pure func testPlainTextAndOffsets(dummy: int) -> bool
+  tests [(0, true)]
+{
+  let blocks = [
+    HeadingBlock({text: "Title — café", level: 1, runs: []}),
+    TextBlock({text: "Hello naïve world.", level: 0, style: "normal", runs: []}),
+    ListBlock({items: ["First", "Second"], ordered: false, itemRuns: [], itemLevels: []})
+  ];
+  let doc = {
+    format: "docx",
+    filename: "sample.docx",
+    metadata: {title: "", author: "", created: "", modified: "", pageCount: 0, properties: []},
+    blocks: blocks
+  };
+  let res = annotateDocument(doc);
+  let pt = res.plainText;
+  -- "Title — café" (12 runes) + "\n\n" (2) + "Hello naïve world." (18) + "\n\n" (2) + "First" (5) + "\n" (1) + "Second" (6)
+  substring(pt, 0, 12) == "Title — café" &&
+  substring(pt, 14, 32) == "Hello naïve world." &&
+  substring(pt, 34, 39) == "First" &&
+  substring(pt, 40, 46) == "Second" &&
+  listLength(res.blocksJson) == 3
+}
+
+pure func testCommentAnchorResolution(dummy: int) -> bool
+  tests [(0, true)]
+{
+  let blocks = [
+    SectionBlock({kind: "header", name: "", blocks: [TextBlock({text: "Header", style: "normal", level: 0, runs: []})]}),
+    TextBlock({text: "Clause alpha beta gamma.", style: "normal", level: 0, runs: []}),
+    SectionBlock({kind: "comment", name: "", blocks: [
+      CommentBlock({
+        id: "7", author: "Alice", date: "2026-01-01", text: "Check beta",
+        anchorText: "beta", anchorKind: "range", anchored: true,
+        anchorBlockIndex: 0, parentId: "", resolved: false
+      })
+    ]})
+  ];
+  let doc = {
+    format: "docx",
+    filename: "contract.docx",
+    metadata: {title: "", author: "", created: "", modified: "", pageCount: 0, properties: []},
+    blocks: blocks
+  };
+  let res = annotateDocument(doc);
+  -- Header (6) + "\n\n" (2) + "Clause alpha beta gamma." (bodyIdx 0 starts at 8, "beta" at 8+13=21..25)
+  substring(res.plainText, 21, 25) == "beta" &&
+  listLength(res.blocksJson) == 3
+}
