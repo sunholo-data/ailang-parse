@@ -9,6 +9,28 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.75.0](https://github.com/sunholo-data/ailang-parse/compare/v0.74.0...v0.75.0) — 2026-12-21
+
+**Requires AILANG >= 1.3.0.** Full AILANG `v1.3.0` feature adoption across CLI, browser WASM, AI error handling, and pure schema validation.
+
+### Added
+- **CLI `--stdout md|json` pipe mode & `--read-only` (`FS[mode=read]`) (#239):**
+  - `docparse <file> --stdout md|json` streams clean Markdown or JSON directly to stdout with zero banner lines and zero sidecar files written to disk (ignoring `DOCPARSE_OUTPUT_DIR`).
+  - `--read-only` executes under AILANG `v1.3.0`'s runtime-enforced `--caps IO,FS[mode=read],Env` capability mode (`E_FS_READ_ONLY` verified live across 7 formats).
+  - Updated `docs/selfhost.html` Zero Telemetry & Air-Gapped section and added `tests/test_stdout_readonly.sh` (27 assertions).
+- **Pure `std/jsonschema` spec validators (`docparse/services/spec_schema.ail`):**
+  - Exported pure (`! {}`) Draft 2020-12 JSON Schema validators for `docparse-cad/v1` (DXF), `docparse-bim/v1` (IFC), and XFA `--fill values.json` with 34 inline tests.
+- **Offline `$0` AI stub test suite (`tests/test_ai_stub.sh`, `tests/fixtures/ai_stub_fixtures.json`):**
+  - Exercises both fixture HIT replay and fixture MISS fail-soft handling across all AI-backed services without live API calls (15 assertions).
+
+### Changed
+- **Non-throwing `std/ai` `Result` APIs:** Migrated `docparse/services/layout_ai.ail`, `docparse/services/direct_ai_parser.ail`, and `docparse/services/ai_generator.ail` to `callMediaResult`, `callJsonResult`, `callJsonSimpleResult`, and `callResult` with fail-soft error handling and zero exported signature changes.
+- **Browser WASM runtime bumped to AILANG `v1.3.0`:** Refreshed `docs/wasm/ailang.wasm`, `docs/wasm/.ailang-version`, `docs/js/site-data.js`, and `docs/js/wasm-demo.js` — **4.81× faster cold boot** (`3,037ms → 632ms`), **4.23× fewer boot steps**, and **0 budget warnings** (Playwright 15/15 PASS).
+- **CI / MCP Registry reliability:** Guarded `jq` polling in `.github/workflows/publish-mcp-registry.yml` against non-object npm/PyPI propagation responses so transient 404 strings retry cleanly.
+- **Cleaned stale comments:** Removed obsolete `#607`/`#616`/`#755–#757` workaround comments in `docparse/main.ail`, `assets/bin/docparse`, and `docparse/services/orchestrator.ail` (all closed in AILANG v1.1–v1.3).
+
+---
+
 ## [v0.74.0](https://github.com/sunholo-data/ailang-parse/compare/v0.73.0...v0.74.0) — 2026-12-21
 
 **Requires AILANG >= 1.1.0** (bumped from `>=1.0.0` for `sunholo/external_backend@0.2.1` 3-arg `std/process.Timeout`). Citation anchors across core/CLI/API/MCP/SDKs, local in-place DOCX editing, document properties, embedded documents, XFA PDF forms, batch memory limits (`--max-memory 384MB`), and law-firm-ready Apache-2.0 licensing under Holosun ApS.
