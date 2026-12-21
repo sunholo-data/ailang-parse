@@ -6,7 +6,6 @@ import std/string (length, replaceMany, startsWith, substring, repeat)
 import std/math (intToFloat)
 import std/list (map, foldl, filter, length as listLength, forEachE, concat)
 import docparse/services/markdown_writer (renderMarkdown, renderBlockMd, headingPrefix)
-import docparse/services/citation_anchors (annotateDocument)
 import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, TableCell, InlineRun, plainRun, simpleCell, ParsedDocument, ExtractionResult, DocMetadata, DocProperty, countBlocks, filterHeadings, filterTables, filterImages, filterChanges, filterSections, cellText)
 
 -- Output Formatter
@@ -38,15 +37,16 @@ pure func resultToJson(result: ExtractionResult) -> Json {
   ])
 }
 
--- Convert ParsedDocument to JSON value
+-- Convert ParsedDocument to JSON value (unannotated browser-safe core;
+-- CLI and MCP/API use citation_anchors.formatResult to attach stable block IDs,
+-- source locations, and plainText character offsets without loading the
+-- 900-line citation module into the browser WASM boot bundle).
 pure func documentToJson(doc: ParsedDocument) -> Json {
-  let ann = annotateDocument(doc);
   jo([
     kv("format", js(doc.format)),
     kv("filename", js(doc.filename)),
     kv("metadata", metadataToJson(doc.metadata)),
-    kv("plainText", js(ann.plainText)),
-    kv("blocks", ja(ann.blocksJson)),
+    kv("blocks", ja(blocksToJson(doc.blocks))),
     kv("summary", summaryToJson(doc.blocks))
   ])
 }

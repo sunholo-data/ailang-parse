@@ -1,16 +1,17 @@
 module docparse/services/citation_anchors
 
 import std/crypto (sha256Hex)
-import std/json (Json, jo, kv, js, jnum, ja, jb)
+import std/json (Json, encode, jo, kv, js, jnum, ja, jb)
 import std/list (map, foldl, reverse, length as listLength, concat)
 import std/map (empty as emptyMap, lookup as mapLookup, insert as mapInsert)
 import std/math (intToFloat)
 import std/option (Some, None, getOrElse)
 import std/string (length, substring, toLower, intToStr, stringToInt, fromCharCode, find, join, startsWith, split, trim)
+import docparse/services/output_formatter (metadataToJson, summaryToJson, stringsToJson)
 import docparse/types/document (
   Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock,
   AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock,
-  TableCell, InlineRun, ParsedDocument
+  TableCell, InlineRun, ParsedDocument, ExtractionResult
 )
 
 -- Citation Anchors
@@ -86,7 +87,30 @@ type WalkState = {
   lastSheetNo: int
 }
 
--- Public entry point used by output_formatter.documentToJson.
+-- Format a full extraction result as JSON with deterministic citation anchors
+-- (`plainText`, block/cell/item `id`, `source`, `charStart`/`charEnd`, and
+-- comment `anchorBlockId`/`anchorCharStart`/`anchorCharEnd`).
+-- Kept here (rather than output_formatter) so browser WASM boot stays lean.
+export func formatResult(result: ExtractionResult) -> string ! {}
+  ensures { length(result) > 100 }
+{
+  let doc = result.document;
+  let ann = annotateDocument(doc);
+  encode(jo([
+    kv("document", jo([
+      kv("format", js(doc.format)),
+      kv("filename", js(doc.filename)),
+      kv("metadata", metadataToJson(doc.metadata)),
+      kv("plainText", js(ann.plainText)),
+      kv("blocks", ja(ann.blocksJson)),
+      kv("summary", summaryToJson(doc.blocks))
+    ])),
+    kv("warnings", ja(stringsToJson(result.warnings))),
+    kv("aiCallsUsed", jnum(intToFloat(result.aiCallsUsed)))
+  ]))
+}
+
+-- Public entry point for attaching citation anchors to a ParsedDocument.
 export pure func annotateDocument(doc: ParsedDocument) -> AnnotatedDocument {
   let ctx = initialCtx(doc.format);
   let st0 = initialState();
