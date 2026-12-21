@@ -63,8 +63,9 @@
     // xml_helpers: small, and imported by both the ODF parsers and the DOCX
     // generator modules docs/lab pages load, so it is core rather than lazy.
     { name: 'docparse/services/xml_helpers', path: 'docparse/services/xml_helpers.ail' },
-    // markdown_writer before output_formatter — the latter imports it.
+    // markdown_writer and citation_anchors before output_formatter — it imports both.
     { name: 'docparse/services/markdown_writer', path: 'docparse/services/markdown_writer.ail' },
+    { name: 'docparse/services/citation_anchors', path: 'docparse/services/citation_anchors.ail' },
     { name: 'docparse/services/output_formatter', path: 'docparse/services/output_formatter.ail' },
     // A2UI: vendored package + formatter (dependencies before dependents)
     { name: 'pkg/sunholo/a2ui/components', path: 'pkg/sunholo/a2ui/components.ail' },

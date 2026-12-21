@@ -144,6 +144,7 @@ MODULES=(
   "services/ods_parser.ail"
   "services/epub_parser.ail"
   "services/markdown_writer.ail"
+  "services/citation_anchors.ail"
   "services/output_formatter.ail"
   "services/a2ui_formatter.ail"
   "services/docx_layout.ail"
