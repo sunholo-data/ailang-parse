@@ -386,6 +386,12 @@ Options:
   --verify          Enable runtime contract verification
   --budget-report   Show capability budget usage after run
   --output-dir DIR  Copy output files to DIR after parsing
+  --stdout FMT      Emit pure md or json to stdout with no banner/summary and
+                    zero sidecar files written (single input only; runs under
+                    AILANG FS[mode=read] on deterministic formats)
+  --read-only       Enforce read-only filesystem access via AILANG FS[mode=read]
+                    (cannot combine with --output-dir, --convert, --edit,
+                    --fill, or --generate)
   --form-schema     XFA PDF forms (the kind only Adobe Reader opens): print
                     the field list as JSON — path, kind, caption, the
                     question it answers, options, current value
@@ -606,13 +612,13 @@ do_prove() {
   echo "─────────────────────────────────────────────"
   echo "verified:   $total_verified"
   echo "skipped:    $total_skipped   (outside Z3's decidable fragment)"
-  echo "errors:     $total_errors   (encoder bugs upstream: sunholo-data/ailang#755-757)"
+  echo "errors:     $total_errors   (SMT encoder errors)"
   echo "violations: $total_violations"
 
   # Gate on VIOLATIONs only. A violation means a contract we wrote is false —
-  # a real regression. Skips are the decidable fragment being narrow, and the
-  # errors are AILANG encoder bugs we have filed and cannot fix from here;
-  # gating on either would make this permanently red and therefore ignored.
+  # a real regression. Skips are the decidable fragment being narrow, and SMT
+  # encoder errors are solver-encoding limits rather than contract failures;
+  # gating on either would obscure real violations.
   #
   # This used to always return 0 — the counters above were declared, never
   # incremented and never checked — so --prove could not fail no matter what.
@@ -633,6 +639,8 @@ AI_MODEL="$DEFAULT_AI_MODEL"
 VERIFY=false
 BUDGET=false
 OUTPUT_DIR=""
+STDOUT_FMT=""
+READ_ONLY=false
 RECURSIVE=false
 # Empty means "the default PDF ladder" (see orchestrator.orchPdf): pdftotext,
 # escalating automatically to docling when the PDF has no text layer, never AI.
@@ -771,6 +779,25 @@ while [ $# -gt 0 ]; do
     --output-dir)
       OUTPUT_DIR="$2"
       shift 2
+      ;;
+    --stdout)
+      if [ $# -lt 2 ]; then
+        echo "Error: --stdout requires 'md' or 'json'" >&2
+        exit 2
+      fi
+      STDOUT_FMT="$2"
+      case "$STDOUT_FMT" in
+        md|json) ;;
+        *)
+          echo "Error: --stdout must be 'md' or 'json' (got: $STDOUT_FMT)" >&2
+          exit 2
+          ;;
+      esac
+      shift 2
+      ;;
+    --read-only)
+      READ_ONLY=true
+      shift
       ;;
     # Module flags that take a value. Without explicit cases these hit the `-*`
     # catch-all below and go to EXTRA_FLAGS (passed to `ailang`, ahead of the
@@ -1038,6 +1065,49 @@ if [ -n "$REFERENCE_DOC" ]; then
   fi
 fi
 
+# --- Read-only & stdout pipe mode validations ---
+if $READ_ONLY; then
+  if [ -n "$OUTPUT_DIR" ]; then
+    echo "Error: --read-only cannot be combined with --output-dir" >&2
+    exit 2
+  fi
+  if [ -n "$CONVERT_TARGET" ]; then
+    echo "Error: --read-only cannot be combined with --convert" >&2
+    exit 2
+  fi
+  if [ -n "$EDIT_TARGET" ] || $EDIT_HAS_OP; then
+    echo "Error: --read-only cannot be combined with --edit" >&2
+    exit 2
+  fi
+  if [ -n "$FILL_VALUES" ] || [ -n "$FILL_OUT" ]; then
+    echo "Error: --read-only cannot be combined with --fill" >&2
+    exit 2
+  fi
+  if [ -n "$GENERATE_TARGET" ]; then
+    echo "Error: --read-only cannot be combined with --generate" >&2
+    exit 2
+  fi
+fi
+
+if [ -n "$STDOUT_FMT" ]; then
+  if [ -n "$CONVERT_TARGET" ]; then
+    echo "Error: --stdout cannot be combined with --convert" >&2
+    exit 2
+  fi
+  if [ -n "$EDIT_TARGET" ] || $EDIT_HAS_OP; then
+    echo "Error: --stdout cannot be combined with --edit" >&2
+    exit 2
+  fi
+  if [ -n "$FILL_VALUES" ] || [ -n "$FILL_OUT" ]; then
+    echo "Error: --stdout cannot be combined with --fill" >&2
+    exit 2
+  fi
+  if [ -n "$GENERATE_TARGET" ]; then
+    echo "Error: --stdout cannot be combined with --generate" >&2
+    exit 2
+  fi
+fi
+
 # --- AI generation mode: no input document, needs AI + a prompt ---
 if [ -n "$GENERATE_TARGET" ]; then
   if [ -z "$PROMPT_TEXT" ]; then
@@ -1074,7 +1144,11 @@ for f in "${FILES[@]}"; do
     f="$(pwd)/$f"
   fi
   if [ ! -f "$f" ] && [ ! -d "$f" ]; then
-    echo "Error: File or folder not found: $f"
+    if [ -n "$STDOUT_FMT" ]; then
+      echo "Error: File or folder not found: $f" >&2
+    else
+      echo "Error: File or folder not found: $f"
+    fi
     exit 1
   fi
   RESOLVED_FILES+=("$f")
@@ -1121,11 +1195,20 @@ for f in "${RESOLVED_FILES[@]}"; do
 done
 
 if [ ${#EXPANDED_FILES[@]} -eq 0 ]; then
-  echo "Error: No supported files found."
+  if [ -n "$STDOUT_FMT" ]; then
+    echo "Error: No supported files found." >&2
+  else
+    echo "Error: No supported files found."
+  fi
   exit 1
 fi
 
 RESOLVED_FILES=("${EXPANDED_FILES[@]}")
+
+if [ -n "$STDOUT_FMT" ] && [ ${#RESOLVED_FILES[@]} -ne 1 ]; then
+  echo "Error: --stdout takes a single input file (got ${#RESOLVED_FILES[@]})." >&2
+  exit 2
+fi
 
 # --- Local in-place DOCX edit: runs its own entry, {IO, FS, Env} only ---
 if [ -n "$EDIT_TARGET" ] || $EDIT_HAS_OP; then
@@ -1159,8 +1242,12 @@ if $FORM_SCHEMA || [ -n "$FILL_VALUES" ] || [ -n "$FILL_OUT" ]; then
   form_pdf="${RESOLVED_FILES[0]}"
   [[ "$form_pdf" = /* ]] || form_pdf="$(pwd)/$form_pdf"
   if $FORM_SCHEMA; then
+    XFA_CAPS="IO,FS,Env"
+    if $READ_ONLY; then
+      XFA_CAPS="IO,FS[mode=read],Env"
+    fi
     cd "$PROJECT_DIR"
-    exec ailang run --quiet --entry main --caps IO,FS,Env --max-recursion-depth 50000 \
+    exec ailang run --quiet --entry main --caps "$XFA_CAPS" --max-recursion-depth 50000 \
       docparse/services/xfa_cli.ail schema "$form_pdf"
   fi
   if [ -z "$FILL_VALUES" ] || [ -z "$FILL_OUT" ]; then
@@ -1266,7 +1353,15 @@ fi
 # --- Build ailang command ---
 
 # Grant only what this run can reach (see BASE_CAPS above).
+# Use AILANG v1.3.0 FS[mode=read] whenever --read-only is requested, or when
+# --stdout md|json runs on deterministic formats with no write target, so any
+# mutating FS/tar/zip operation is refused at runtime with E_FS_READ_ONLY.
 CAPS="$BASE_CAPS"
+if $READ_ONLY; then
+  CAPS="IO,FS[mode=read],Env"
+elif [ -n "$STDOUT_FMT" ] && ! $USE_AI && ! $NEEDS_PROCESS && [ -z "$CONVERT_TARGET" ] && [ -z "$GENERATE_TARGET" ]; then
+  CAPS="IO,FS[mode=read],Env"
+fi
 if $USE_AI; then
   CAPS="${CAPS},${AI_CAPS}"
 fi
@@ -1347,6 +1442,12 @@ fi
 if $SUMMARIZE; then
   AILANG_ARGS+=(summarize)
 fi
+if [ -n "$STDOUT_FMT" ]; then
+  AILANG_ARGS+=(--stdout "$STDOUT_FMT")
+fi
+if $READ_ONLY; then
+  AILANG_ARGS+=(--read-only)
+fi
 if [ -n "$CONVERT_TARGET" ]; then
   # One output path cannot receive N inputs — in batch mode AILANG_ARGS is
   # repeated per file, so every file would write over the same target and only
@@ -1391,8 +1492,11 @@ AILANG_ARGS+=(${FURNITURE_ARGS[@]+"${FURNITURE_ARGS[@]}"})
 # A --convert writes only the file it names: with no --output-dir and no
 # DOCPARSE_OUTPUT_DIR, OUTPUT_DIR stays empty and main.ail skips the
 # .json/.md sidecars (they used to land in the cwd beside the converted file).
+# --stdout and --read-only never write sidecar files.
 
-if [ -z "$OUTPUT_DIR" ]; then
+if [ -n "$STDOUT_FMT" ] || $READ_ONLY; then
+  OUTPUT_DIR=""
+elif [ -z "$OUTPUT_DIR" ]; then
   if [ -n "$CONVERT_TARGET" ] && [ -z "${DOCPARSE_OUTPUT_DIR:-}" ]; then
     OUTPUT_DIR=""
   else
