@@ -295,19 +295,37 @@ if err != nil {
 
 ## Block Types
 
-All 9 block types in the `Block` struct:
+All 11 block types in the `Block` struct:
 
 | Type | Key Fields |
 |------|-----------|
 | `text` | `Text`, `Style`, `Level` |
 | `heading` | `Text`, `Level` (1-6) |
 | `table` | `Headers`, `Rows` ([][]Cell) |
-| `list` | `Items`, `Ordered` |
+| `list` | `Items`, `Ordered`, `ItemAnchors` |
 | `image` | `Description`, `Mime`, `DataLength` |
 | `audio` | `Transcription`, `Mime` |
 | `video` | `Description`, `Mime` |
 | `section` | `Kind`, `Children` ([]Block) |
 | `change` | `ChangeType`, `Author`, `Date`, `Text` |
+| `link` | `Text`, `Runs` |
+| `comment` | `ID`, `BlockID`, `ParentID`, `AnchorBlockID`, `AnchorCharStart`, `AnchorCharEnd` |
+
+## Citation Anchors
+
+Every parsed block, table cell, and list item carries a deterministic `blk_<12-hex>` ID, a `SourceLocation` (`Part`, `Path`, optional `Page`/`BBox`), and 0-based Unicode code-point offsets (`CharStart`, `CharEnd`) into `result.PlainText`:
+
+```go
+runes := []rune(result.PlainText)
+for _, b := range result.Blocks {
+	if b.CharStart != nil && b.CharEnd != nil && *b.CharStart >= 0 {
+		quote := string(runes[*b.CharStart:*b.CharEnd])
+		fmt.Printf("[%s] (%s#%s) %s\n", b.ID, b.Source.Part, b.Source.Path, quote)
+	}
+}
+```
+
+On `comment` blocks, `ID` remains the comment ID (preserving `ParentID` threading), while `BlockID` holds the `blk_<12-hex>` anchor ID and `AnchorBlockID` / `AnchorCharStart` / `AnchorCharEnd` point to the annotated span.
 
 ## License
 

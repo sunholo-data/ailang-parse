@@ -130,6 +130,24 @@ export class QuotaError extends DocParseError {
   }
 }
 
+// ── Citation Anchors ──
+
+/** Where a block, table cell, or list item originated inside the source document. */
+export interface SourceLocation {
+  part: string;
+  path: string;
+  page?: number;
+  bbox?: number[];
+}
+
+/** Deterministic ID, source location, and offsets into `ParseResult.plainText` for one list item. */
+export interface ItemAnchor {
+  id: string;
+  source: SourceLocation;
+  charStart: number;
+  charEnd: number;
+}
+
 // ── Cell ──
 
 export interface Cell {
@@ -144,6 +162,14 @@ export interface Cell {
   color?: string;
   /** Inline cell formatting; absent for unformatted cells. */
   runs?: InlineRun[];
+  /** Deterministic citation anchor ID (`"blk_<12-hex>"`). */
+  id?: string;
+  /** Source location within the document package. */
+  source?: SourceLocation;
+  /** Inclusive start offset within `ParseResult.plainText` (or `-1` if absent). */
+  charStart?: number;
+  /** Exclusive end offset within `ParseResult.plainText` (or `-1` if absent). */
+  charEnd?: number;
 }
 
 // ── Block (discriminated union via type field) ──
@@ -218,10 +244,13 @@ export interface Block {
   transcription?: string;
   mime?: string;
   dataLength?: number;
-  // CommentBlock. `anchorText` is the span of document text this comment
-  // annotates. When `anchored` is false the anchor could not be resolved and
-  // `anchorText` is empty — the comment has no known target, and callers must
-  // not infer one from surrounding blocks.
+  // CommentBlock. For comment blocks `id` is the comment ID (preserving
+  // `parentId` threading) and `blockId` holds the deterministic `"blk_<12-hex>"`
+  // anchor ID; for all other blocks `id` is the deterministic `"blk_<12-hex>"` ID.
+  // `anchorText` is the span of document text this comment annotates. When
+  // `anchored` is false the anchor could not be resolved and `anchorText` is
+  // empty — the comment has no known target, and callers must not infer one
+  // from surrounding blocks.
   id?: string;
   anchorText?: string;
   anchorKind?: "range" | "point" | "cell" | "slide" | "none";
@@ -229,6 +258,23 @@ export interface Block {
   anchorBlockIndex?: number;
   parentId?: string; // set on threaded replies
   resolved?: boolean;
+  // Citation anchors (offsets into `ParseResult.plainText`).
+  /** Deterministic `"blk_<12-hex>"` ID on comment blocks (keeps `id`/`parentId` threading intact). */
+  blockId?: string;
+  /** Source part and structural path within the document. */
+  source?: SourceLocation;
+  /** Inclusive start character offset within `ParseResult.plainText`. */
+  charStart?: number;
+  /** Exclusive end character offset within `ParseResult.plainText`. */
+  charEnd?: number;
+  /** Per-item citation anchors on `list` blocks, aligned 1:1 with `items`. */
+  itemAnchors?: ItemAnchor[];
+  /** Deterministic `blk_*` ID of the block annotated by this comment. */
+  anchorBlockId?: string;
+  /** Inclusive start character offset of the comment anchor within `ParseResult.plainText`. */
+  anchorCharStart?: number;
+  /** Exclusive end character offset of the comment anchor within `ParseResult.plainText`. */
+  anchorCharEnd?: number;
   /** Nesting depth per list item, parallel to `items`; absent for a flat list. */
   itemLevels?: number[];
   // SectionBlock. `name` is the container's own identity (sheet name, slide
@@ -312,6 +358,11 @@ export interface ParseResult {
    * `blocks` instead.
    */
   text: string;
+  /**
+   * Canonical whole-document plain text matching block, cell, and list-item
+   * character offsets (`charStart`/`charEnd`).
+   */
+  plainText?: string;
   /** Full rendered markdown body for `outputFormat: "markdown+metadata"`. */
   markdown: string;
   /** Heading-sliced sections for `outputFormat: "markdown+metadata"`. */

@@ -101,6 +101,55 @@ class RetryPolicy:
         return min(self.backoff_base * (2 ** attempt), self.backoff_max)
 
 
+# ── Citation anchors ──
+
+def _opt_int(val: Any) -> Optional[int]:
+    """Convert an optional JSON integer without collapsing 0 or -1."""
+    if val is None:
+        return None
+    return int(val)
+
+
+@dataclass
+class SourceLocation:
+    """Where a block, table cell, or list item originated in the source document."""
+    part: str = ""
+    path: str = ""
+    page: Optional[int] = None
+    bbox: Optional[List[float]] = None
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "SourceLocation":
+        raw_bbox = d.get("bbox")
+        bbox = [float(x) for x in raw_bbox] if isinstance(raw_bbox, list) else None
+        return cls(
+            part=d.get("part", ""),
+            path=d.get("path", ""),
+            page=_opt_int(d.get("page")),
+            bbox=bbox,
+        )
+
+
+@dataclass
+class ItemAnchor:
+    """Deterministic ID, source location, and offsets into ``ParseResult.plain_text`` for one list item."""
+    id: str = ""
+    source: SourceLocation = field(default_factory=SourceLocation)
+    char_start: int = -1
+    char_end: int = -1
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ItemAnchor":
+        raw_src = d.get("source")
+        source = SourceLocation.from_dict(raw_src) if isinstance(raw_src, dict) else SourceLocation()
+        return cls(
+            id=d.get("id", ""),
+            source=source,
+            char_start=int(d.get("charStart", -1)),
+            char_end=int(d.get("charEnd", -1)),
+        )
+
+
 # ── Cell (for tables) ──
 
 @dataclass
@@ -156,12 +205,18 @@ class Cell:
     fill: str = ""
     color: str = ""
     runs: List[InlineRun] = field(default_factory=list)
+    # Citation anchor fields (offsets into ParseResult.plain_text).
+    id: str = ""
+    source: Optional[SourceLocation] = None
+    char_start: Optional[int] = None
+    char_end: Optional[int] = None
 
     @classmethod
     def from_raw(cls, raw: Any) -> "Cell":
         if isinstance(raw, str):
             return cls(text=raw)
         if isinstance(raw, dict):
+            raw_src = raw.get("source")
             return cls(
                 text=raw.get("text", ""),
                 col_span=raw.get("colSpan", 1),
@@ -170,6 +225,10 @@ class Cell:
                 fill=raw.get("fill", ""),
                 color=raw.get("color", ""),
                 runs=[InlineRun.from_raw(r) for r in raw.get("runs", [])],
+                id=raw.get("id", ""),
+                source=SourceLocation.from_dict(raw_src) if isinstance(raw_src, dict) else None,
+                char_start=_opt_int(raw.get("charStart")),
+                char_end=_opt_int(raw.get("charEnd")),
             )
         return cls(text=str(raw))
 
@@ -211,10 +270,13 @@ class Block:
     kind: str = ""
     name: str = ""
     children: List["Block"] = field(default_factory=list)
-    # CommentBlock. anchor_text is the span of document text this comment
-    # annotates. When anchored is False the anchor could not be resolved and
-    # anchor_text is empty — the comment has no known target, and callers must
-    # not infer one from surrounding blocks.
+    # CommentBlock. For comment blocks `id` is the comment ID (preserving
+    # `parent_id` threading) and `block_id` carries the deterministic
+    # `"blk_<12-hex>"` ID; for all other blocks `id` is `"blk_<12-hex>"`.
+    # anchor_text is the span of document text this comment annotates. When
+    # anchored is False the anchor could not be resolved and anchor_text is
+    # empty — the comment has no known target, and callers must not infer one
+    # from surrounding blocks.
     id: str = ""
     anchor_text: str = ""
     anchor_kind: str = ""  # "range" | "point" | "cell" | "slide" | "none"
@@ -222,6 +284,15 @@ class Block:
     anchor_block_index: int = -1
     parent_id: str = ""  # set on threaded replies
     resolved: bool = False
+    # Citation anchors (offsets into ParseResult.plain_text).
+    block_id: str = ""
+    source: Optional[SourceLocation] = None
+    char_start: Optional[int] = None
+    char_end: Optional[int] = None
+    item_anchors: List[ItemAnchor] = field(default_factory=list)
+    anchor_block_id: str = ""
+    anchor_char_start: Optional[int] = None
+    anchor_char_end: Optional[int] = None
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Block":
@@ -249,6 +320,15 @@ class Block:
         b.anchor_block_index = d.get("anchorBlockIndex", -1)
         b.parent_id = d.get("parentId", "")
         b.resolved = d.get("resolved", False)
+        b.block_id = d.get("blockId", "")
+        raw_src = d.get("source")
+        b.source = SourceLocation.from_dict(raw_src) if isinstance(raw_src, dict) else None
+        b.char_start = _opt_int(d.get("charStart"))
+        b.char_end = _opt_int(d.get("charEnd"))
+        b.item_anchors = [ItemAnchor.from_dict(a) for a in (d.get("itemAnchors") or []) if isinstance(a, dict)]
+        b.anchor_block_id = d.get("anchorBlockId", "")
+        b.anchor_char_start = _opt_int(d.get("anchorCharStart"))
+        b.anchor_char_end = _opt_int(d.get("anchorCharEnd"))
 
         b.runs = [InlineRun.from_raw(r) for r in d.get("runs", [])]
         b.item_levels = d.get("itemLevels", [])
@@ -477,6 +557,9 @@ class ParseResult:
     #: Empty string for the default ``"blocks"`` output, which populates
     #: :attr:`blocks` instead.
     text: str = ""
+    #: Canonical whole-document plain text matching block, cell, and list-item
+    #: character offsets (``char_start`` / ``char_end``).
+    plain_text: str = ""
     #: Full rendered markdown body for ``output_format="markdown+metadata"``.
     markdown: str = ""
     #: Heading-sliced sections for ``output_format="markdown+metadata"``.
@@ -496,6 +579,7 @@ class ParseResult:
             metadata=DocMetadata.from_dict(d.get("metadata", {})),
             summary=Summary.from_dict(d.get("summary", {})),
             text=d.get("text", ""),
+            plain_text=d.get("plainText", ""),
             markdown=d.get("markdown", ""),
             sections=[Section.from_dict(s) for s in d.get("sections", [])],
         )

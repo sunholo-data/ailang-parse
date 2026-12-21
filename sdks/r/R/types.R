@@ -19,6 +19,31 @@ NULL
 .b <- function(x, default = FALSE) {
   if (is.null(x)) default else isTRUE(as.logical(x))
 }
+.opt_i <- function(x) {
+  if (is.null(x)) NA_integer_ else as.integer(x)
+}
+
+# ── Citation anchors ─────────────────────────────────────────────────────────
+
+.source_location_from_raw <- function(raw) {
+  if (is.null(raw) || !is.list(raw)) return(NULL)
+  list(
+    part = .s(raw$part),
+    path = .s(raw$path),
+    page = .opt_i(raw$page),
+    bbox = if (is.null(raw$bbox)) NULL else as.numeric(unlist(raw$bbox))
+  )
+}
+
+.item_anchor_from_raw <- function(raw) {
+  if (!is.list(raw)) return(NULL)
+  list(
+    id         = .s(raw$id),
+    source     = .source_location_from_raw(raw$source),
+    char_start = .opt_i(raw$charStart),
+    char_end   = .opt_i(raw$charEnd)
+  )
+}
 
 # ── Cell ─────────────────────────────────────────────────────────────────────
 
@@ -28,13 +53,17 @@ NULL
   }
   if (is.list(raw)) {
     return(list(
-      text     = .s(raw$text),
-      col_span = .i(raw$colSpan, 1L),
-      merged   = .b(raw$merged),
-      align    = .s(raw$align),
-      fill     = .s(raw$fill),
-      color    = .s(raw$color),
-      runs     = lapply(if (is.null(raw$runs)) list() else raw$runs, .inline_run_from_raw)
+      text       = .s(raw$text),
+      col_span   = .i(raw$colSpan, 1L),
+      merged     = .b(raw$merged),
+      align      = .s(raw$align),
+      fill       = .s(raw$fill),
+      color      = .s(raw$color),
+      runs       = lapply(if (is.null(raw$runs)) list() else raw$runs, .inline_run_from_raw),
+      id         = .s(raw$id),
+      source     = .source_location_from_raw(raw$source),
+      char_start = .opt_i(raw$charStart),
+      char_end   = .opt_i(raw$charEnd)
     ))
   }
   list(text = as.character(raw), col_span = 1L, merged = FALSE)
@@ -136,8 +165,19 @@ convert_save <- function(x, path = NULL) {
     anchor_kind   = .s(d$anchorKind),
     anchored      = .b(d$anchored),
     anchor_block_index = .i(d$anchorBlockIndex),
-    parent_id     = .s(d$parentId),
-    resolved      = .b(d$resolved),
+    parent_id         = .s(d$parentId),
+    resolved          = .b(d$resolved),
+    block_id          = .s(d$blockId),
+    source            = .source_location_from_raw(d$source),
+    char_start        = .opt_i(d$charStart),
+    char_end          = .opt_i(d$charEnd),
+    item_anchors      = Filter(Negate(is.null), lapply(
+      if (is.null(d$itemAnchors)) list() else d$itemAnchors,
+      .item_anchor_from_raw
+    )),
+    anchor_block_id   = .s(d$anchorBlockId),
+    anchor_char_start = .opt_i(d$anchorCharStart),
+    anchor_char_end   = .opt_i(d$anchorCharEnd),
     ordered       = .b(d$ordered),
     items         = if (is.null(d$items)) character() else vapply(d$items, .s, character(1)),
     runs          = lapply(if (is.null(d$runs)) list() else d$runs, .inline_run_from_raw),
@@ -302,15 +342,16 @@ as.data.frame.ailang_block_table <- function(x, row.names = NULL,
   blocks <- Filter(Negate(is.null), blocks)
   sections <- lapply(if (is.null(d$sections)) list() else d$sections, .section_from_list)
   res <- list(
-    status   = .s(d$status),
-    filename = .s(d$filename),
-    format   = .s(d$format),
-    blocks   = blocks,
-    metadata = .doc_metadata_from_list(d$metadata),
-    summary  = .summary_from_list(d$summary),
-    text     = .s(d$text),
-    markdown = .s(d$markdown),
-    sections = sections
+    status     = .s(d$status),
+    filename   = .s(d$filename),
+    format     = .s(d$format),
+    blocks     = blocks,
+    metadata   = .doc_metadata_from_list(d$metadata),
+    summary    = .summary_from_list(d$summary),
+    text       = .s(d$text),
+    plain_text = .s(d$plainText),
+    markdown   = .s(d$markdown),
+    sections   = sections
   )
   class(res) <- "ailang_parse_result"
   res
@@ -327,15 +368,16 @@ as.data.frame.ailang_block_table <- function(x, row.names = NULL,
 .build_parse_result <- function(data, output_format) {
   if (is.list(data) && !is.null(data$raw) && is.character(data$raw)) {
     res <- list(
-      status   = "ok",
-      filename = "",
-      format   = output_format,
-      blocks   = list(),
-      metadata = .doc_metadata_from_list(list()),
-      summary  = .summary_from_list(list()),
-      text     = data$raw,
-      markdown = "",
-      sections = list()
+      status     = "ok",
+      filename   = "",
+      format     = output_format,
+      blocks     = list(),
+      metadata   = .doc_metadata_from_list(list()),
+      summary    = .summary_from_list(list()),
+      text       = data$raw,
+      plain_text = "",
+      markdown   = "",
+      sections   = list()
     )
     class(res) <- "ailang_parse_result"
     return(res)

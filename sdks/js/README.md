@@ -163,10 +163,10 @@ console.log(meta.replayable);         // Whether this request can be replayed
 
 ## Block Types
 
-All 9 block types are fully typed:
+All 11 block types are fully typed:
 
 ```typescript
-import type { Block, Cell, ParseResult } from '@ailang/parse'
+import type { Block, Cell, SourceLocation, ItemAnchor, ParseResult } from '@ailang/parse'
 
 // Type narrowing via block.type
 for (const block of result.blocks) {
@@ -178,6 +178,21 @@ for (const block of result.blocks) {
   }
 }
 ```
+
+## Citation Anchors
+
+Every parsed block, table cell, and list item carries a deterministic `blk_<12-hex>` `id`, a `source` (`{ part, path, page?, bbox? }`), and character offsets (`charStart`, `charEnd`) into `result.plainText`:
+
+```typescript
+for (const b of result.blocks) {
+  if (b.charStart !== undefined && b.charEnd !== undefined && b.charStart >= 0) {
+    const quote = result.plainText?.slice(b.charStart, b.charEnd);
+    console.log(`[${b.id}] (${b.source?.part}#${b.source?.path}) ${quote}`);
+  }
+}
+```
+
+On `comment` blocks, `id` stays the comment ID (preserving `parentId` threading), while `blockId` holds the deterministic `blk_<12-hex>` ID and `anchorBlockId` / `anchorCharStart` / `anchorCharEnd` point to the annotated span.
 
 ## API Key Management
 

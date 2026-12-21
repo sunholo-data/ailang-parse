@@ -1043,6 +1043,71 @@ curl -X POST https://docparse.ailang.sunholo.com/api/v1/parse \
 
   <hr class="dp-divider">
 
+  <!-- Citation Anchors -->
+  <section class="dp-api-section reveal">
+    <h2 id="citation-anchors">Citation Anchors</h2>
+    <p>Every block, table cell, and list item returned by <code>/api/v1/parse</code> (<code>outputFormat: "blocks"</code>), the CLI, and MCP carries deterministic citation anchors:</p>
+    <ul>
+      <li><code>document.plainText</code> — canonical whole-document plain text matching all character offsets.</li>
+      <li><code>id</code> — deterministic <code>"blk_&lt;12-hex&gt;"</code> SHA-256 prefix of <code>part + "#" + path</code> for non-comment blocks (and table cells / list <code>itemAnchors</code>).</li>
+      <li><code>source</code> — <code>{"part", "path", "page"?, "bbox"?}</code> pointing back to the OOXML part, slide, sheet, or PDF page.</li>
+      <li><code>charStart</code> / <code>charEnd</code> — 0-based half-open Unicode code-point offsets into <code>document.plainText</code> (<code>0 &lt;= charStart == charEnd</code> for empty blocks).</li>
+      <li><code>comment</code> blocks keep <code>id</code> as the comment ID (preserving <code>parentId</code> threading) and add <code>blockId</code>, <code>anchorBlockId</code> (<code>""</code> when unanchored), <code>anchorCharStart</code>, and <code>anchorCharEnd</code> (<code>-1</code> when unanchored).</li>
+    </ul>
+    <pre><code class="language-json">{
+  "plainText": "Section 12. Termination\nEither party may terminate upon 30 days' written notice.\nExtend to 60 days for enterprise deals.",
+  "blocks": [
+    {
+      "type": "heading",
+      "id": "blk_a1b2c3d4e5f6",
+      "text": "Section 12. Termination",
+      "level": 2,
+      "source": { "part": "word/document.xml", "path": "body/p[0]" },
+      "charStart": 0,
+      "charEnd": 23
+    },
+    {
+      "type": "text",
+      "id": "blk_7f8e9d0c1b2a",
+      "text": "Either party may terminate upon 30 days' written notice.",
+      "source": { "part": "word/document.xml", "path": "body/p[1]" },
+      "charStart": 24,
+      "charEnd": 80
+    },
+    {
+      "type": "comment",
+      "id": "4",
+      "blockId": "blk_3c4d5e6f7a8b",
+      "text": "Extend to 60 days for enterprise deals.",
+      "anchored": true,
+      "anchorKind": "range",
+      "anchorText": "terminate",
+      "anchorBlockId": "blk_7f8e9d0c1b2a",
+      "anchorCharStart": 41,
+      "anchorCharEnd": 50,
+      "source": { "part": "word/comments.xml", "path": "comments/c[4]" },
+      "charStart": 81,
+      "charEnd": 120
+    }
+  ]
+}</code></pre>
+    <p><strong>Legal-contract citation example:</strong> verify a clause citation directly against <code>plainText</code> using <code>(block.id, charStart, charEnd)</code>:</p>
+    <pre><code class="language-python">doc = client.parse_file("msa.docx")
+by_id = {b.id: b for b in doc.blocks}
+
+clause = by_id["blk_7f8e9d0c1b2a"]
+quote = doc.plain_text[clause.char_start:clause.char_end]
+# "Either party may terminate upon 30 days' written notice."
+assert quote == clause.text
+
+# Jump straight from a comment to its annotated span
+cm = next(b for b in doc.blocks if b.type == "comment" and b.anchored)
+span = doc.plain_text[cm.anchor_char_start:cm.anchor_char_end]
+# "terminate" (inside cm.anchor_block_id == "blk_7f8e9d0c1b2a")</code></pre>
+  </section>
+
+  <hr class="dp-divider">
+
   <!-- Unstructured Migration -->
   <section class="dp-api-section reveal">
     <h2 id="unstructured">Migrating from Unstructured</h2>

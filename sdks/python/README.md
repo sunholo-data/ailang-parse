@@ -349,6 +349,19 @@ for block in result.blocks:
             print(f"  {child.type}: {child.text[:50]}")
 ```
 
+### Citation anchors
+
+Every parsed block, table cell, and list item carries a deterministic `blk_<12-hex>` `id`, a `SourceLocation` (`part`, `path`, optional `page`/`bbox`), and character offsets (`char_start`, `char_end`) into `result.plain_text`:
+
+```python
+for b in result.blocks:
+    if b.char_start is not None and b.char_end is not None and b.char_start >= 0:
+        quote = result.plain_text[b.char_start:b.char_end]
+        print(f"[{b.id}] ({b.source.part}#{b.source.path}) {quote}")
+```
+
+On `comment` blocks, `id` stays the comment ID (preserving `parent_id` threading), while `block_id` holds the deterministic `blk_<12-hex>` ID and `anchor_block_id` / `anchor_char_start` / `anchor_char_end` point to the annotated span.
+
 ## API Key Management
 
 API key resolution (checked in order):

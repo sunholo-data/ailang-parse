@@ -27,6 +27,24 @@ type InlineRun struct {
 	Color     string `json:"color,omitempty"`
 }
 
+// SourceLocation identifies where a block, table cell, or list item
+// originated inside the source document.
+type SourceLocation struct {
+	Part string    `json:"part"`
+	Path string    `json:"path"`
+	Page *int      `json:"page,omitempty"`
+	BBox []float64 `json:"bbox,omitempty"`
+}
+
+// ItemAnchor provides the deterministic ID, source location, and character
+// offsets within ParseResult.PlainText for a single list item.
+type ItemAnchor struct {
+	ID        string         `json:"id"`
+	Source    SourceLocation `json:"source"`
+	CharStart int            `json:"charStart"`
+	CharEnd   int            `json:"charEnd"`
+}
+
 type Block struct {
 	Type string `json:"type"` // text, heading, table, list, image, audio, video, section, change, link, comment
 
@@ -59,10 +77,12 @@ type Block struct {
 	Mime          string `json:"mime,omitempty"`
 	DataLength    int    `json:"dataLength,omitempty"`
 
-	// CommentBlock. AnchorText is the span of document text the comment
-	// annotates. When Anchored is false the anchor could not be resolved and
-	// AnchorText is empty — treat the comment as having no known target rather
-	// than inferring one from nearby blocks.
+	// CommentBlock. ID is the comment ID for comment blocks (so ParentID
+	// threading stays intact) and the deterministic "blk_<12-hex>" citation ID
+	// for all other block types. AnchorText is the span of document text the
+	// comment annotates. When Anchored is false the anchor could not be
+	// resolved and AnchorText is empty — treat the comment as having no known
+	// target rather than inferring one from nearby blocks.
 	ID               string `json:"id,omitempty"`
 	AnchorText       string `json:"anchorText,omitempty"`
 	AnchorKind       string `json:"anchorKind,omitempty"` // range, point, cell, slide, none
@@ -70,6 +90,18 @@ type Block struct {
 	AnchorBlockIndex int    `json:"anchorBlockIndex,omitempty"`
 	ParentID         string `json:"parentId,omitempty"` // set on threaded replies
 	Resolved         bool   `json:"resolved,omitempty"`
+
+	// Citation anchors (deterministic IDs, source coordinates, and offsets
+	// into ParseResult.PlainText). On comment blocks, ID remains the comment
+	// ID for ParentID threading while BlockID carries the "blk_<12-hex>" ID.
+	BlockID         string          `json:"blockId,omitempty"`
+	Source          *SourceLocation `json:"source,omitempty"`
+	CharStart       *int            `json:"charStart,omitempty"`
+	CharEnd         *int            `json:"charEnd,omitempty"`
+	ItemAnchors     []ItemAnchor    `json:"itemAnchors,omitempty"`
+	AnchorBlockID   string          `json:"anchorBlockId,omitempty"`
+	AnchorCharStart *int            `json:"anchorCharStart,omitempty"`
+	AnchorCharEnd   *int            `json:"anchorCharEnd,omitempty"`
 
 	// ItemLevels is the nesting depth per list item, parallel to Items;
 	// empty for a flat list.
@@ -94,6 +126,11 @@ type Cell struct {
 	Fill  string      `json:"fill,omitempty"`
 	Color string      `json:"color,omitempty"`
 	Runs  []InlineRun `json:"runs,omitempty"`
+	// Citation anchor fields for this cell (offsets into ParseResult.PlainText).
+	ID        string          `json:"id,omitempty"`
+	Source    *SourceLocation `json:"source,omitempty"`
+	CharStart *int            `json:"charStart,omitempty"`
+	CharEnd   *int            `json:"charEnd,omitempty"`
 }
 
 // UnmarshalJSON handles both string ("A") and object ({"text":"A","colSpan":2}) forms.
@@ -194,6 +231,9 @@ type ParseResult struct {
 	// Text is the raw rendered output for outputFormat="markdown" / "html".
 	// Empty for the default "blocks" output, which populates Blocks instead.
 	Text string `json:"text,omitempty"`
+	// PlainText is the canonical whole-document plain text matching block,
+	// cell, and list-item character offsets (charStart/charEnd).
+	PlainText string `json:"plainText,omitempty"`
 	// Markdown is the full rendered markdown body for outputFormat="markdown+metadata".
 	Markdown string `json:"markdown,omitempty"`
 	// Sections are heading-sliced document sections for outputFormat="markdown+metadata".

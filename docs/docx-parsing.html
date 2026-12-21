@@ -441,6 +441,43 @@ I want some text to have a comment on it.
 
       <p>See <a href="comments.html">Comment extraction</a> for the full specification.</p>
 
+      <h2 id="citation-anchors">Citation Anchors</h2>
+      <p>Every DOCX block, table cell, and list item includes a deterministic <code>blk_&lt;12-hex&gt;</code> ID, its OOXML <code>source</code> coordinate (<code>part</code> and structural <code>path</code>), and 0-based character offsets into the top-level <code>plainText</code> string. Re-parsing the same file yields identical IDs and spans across CLI, REST API, and MCP.</p>
+
+<pre><code class="language-json">{
+  "plainText": "Section 12. Termination\nEither party may terminate upon 30 days' written notice.",
+  "blocks": [
+    {
+      "type": "text",
+      "id": "blk_7f8e9d0c1b2a",
+      "text": "Either party may terminate upon 30 days' written notice.",
+      "source": { "part": "word/document.xml", "path": "body/p[1]" },
+      "charStart": 24,
+      "charEnd": 80
+    },
+    {
+      "type": "comment",
+      "id": "4",
+      "blockId": "blk_3c4d5e6f7a8b",
+      "text": "Extend to 60 days for enterprise deals.",
+      "anchored": true,
+      "anchorBlockId": "blk_7f8e9d0c1b2a",
+      "anchorCharStart": 41,
+      "anchorCharEnd": 50,
+      "source": { "part": "word/comments.xml", "path": "comments/c[4]" }
+    }
+  ]
+}</code></pre>
+
+      <p>Cite a contract clause with <code>(block.id, charStart, charEnd)</code> and verify the exact quoted text by slicing <code>document.plainText[charStart:charEnd]</code>:</p>
+
+<pre><code class="language-python">doc = client.parse_file("msa.docx")
+block = next(b for b in doc.blocks if b.id == "blk_7f8e9d0c1b2a")
+assert doc.plain_text[block.char_start:block.char_end] == block.text
+# "Either party may terminate upon 30 days' written notice."</code></pre>
+
+      <p>On <code>comment</code> blocks, <code>id</code> remains the Word comment ID (keeping <code>parentId</code> reply threading intact), while <code>blockId</code> carries the deterministic <code>blk_*</code> identifier and <code>anchorBlockId</code> points to the annotated block. See <a href="api.html#citation-anchors">API Reference: Citation Anchors</a> for the full schema.</p>
+
       <h2 id="use-cases">Use Cases</h2>
 
       <div class="dp-usecase-grid">
