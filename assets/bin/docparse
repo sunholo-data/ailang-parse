@@ -377,6 +377,11 @@ Options:
   --ai MODEL        AI model (default: gemini-3.5-flash-lite; pass a higher-
                     reasoning model explicitly only when it helps — it will
                     be slower for PDF parsing due to thinking tokens)
+  --max-memory SIZE Go soft memory limit passed to ailang (e.g. 384MB, 256MB,
+                    1GB, cgroup, or none to disable). Overrides
+                    DOCPARSE_MAX_MEMORY and AILANG_MEMLIMIT. Batch mode
+                    defaults to 384MB (~409 MB RSS vs ~1 GB unlimited at
+                    96% throughput across 8 workers); use 256MB on tight RAM.
   --verify          Enable runtime contract verification
   --budget-report   Show capability budget usage after run
   --output-dir DIR  Copy output files to DIR after parsing
@@ -641,6 +646,8 @@ MAX_TABLE_ROWS="${DOCPARSE_MAX_TABLE_ROWS:-}"
 IMAGE_BACKEND="${DOCPARSE_IMAGE_BACKEND:-}"
 OCR_MIN_CONF="${DOCPARSE_OCR_MIN_CONF:-}"
 AI_RESOLUTION="${DOCPARSE_AI_RESOLUTION:-}"
+MAX_MEMORY=""
+MAX_MEMORY_SET=false
 EXTRA_FLAGS=()
 DEEP_REQUESTED=false
 THREADED_REQUESTED=false
@@ -925,6 +932,15 @@ while [ $# -gt 0 ]; do
         exit 2
       fi
       PAGES_SPEC="$2"
+      shift 2
+      ;;
+    --max-memory)
+      if [ $# -lt 2 ]; then
+        echo "Error: --max-memory requires a size (e.g. 384MB, 256MB, 1GB, cgroup, or none)" >&2
+        exit 2
+      fi
+      MAX_MEMORY="$2"
+      MAX_MEMORY_SET=true
       shift 2
       ;;
     --max-table-rows)
@@ -1284,6 +1300,33 @@ if $USE_AI; then
   CMD+=(--ai "$AI_MODEL")
 fi
 
+# Resolve soft memory limit: --max-memory > DOCPARSE_MAX_MEMORY > AILANG_MEMLIMIT
+# > batch default (384MB). On 8 parallel workers parsing DOCX, 384MB cuts peak
+# RSS by 60% (~409 MB vs ~1,015 MB/worker) at 96% throughput; 256MB cuts 71%
+# (~292 MB) but doubles GC CPU (69% throughput at 8w); 192MB thrashes GC.
+DISABLE_MEMLIMIT=false
+if $MAX_MEMORY_SET; then
+  EFF_MAX_MEMORY="$MAX_MEMORY"
+elif [ -n "${DOCPARSE_MAX_MEMORY:-}" ]; then
+  EFF_MAX_MEMORY="$DOCPARSE_MAX_MEMORY"
+elif [ -n "${AILANG_MEMLIMIT:-}" ]; then
+  EFF_MAX_MEMORY="$AILANG_MEMLIMIT"
+elif $USE_BATCH; then
+  EFF_MAX_MEMORY="384MB"
+else
+  EFF_MAX_MEMORY=""
+fi
+case "$EFF_MAX_MEMORY" in
+  none|NONE|off|OFF|0)
+    DISABLE_MEMLIMIT=true
+    ;;
+  "")
+    ;;
+  *)
+    CMD+=(--max-memory "$EFF_MAX_MEMORY")
+    ;;
+esac
+
 if $VERIFY; then
   CMD+=(--verify-contracts)
 fi
@@ -1374,6 +1417,9 @@ if [ -n "$OUTPUT_DIR" ]; then
 fi
 if $USE_AI; then
   ENV_PREFIX+=(GOOGLE_API_KEY="")
+fi
+if $DISABLE_MEMLIMIT; then
+  ENV_PREFIX+=(AILANG_MEMLIMIT="")
 fi
 # Only forward an EXPLICIT backend choice: with the variable unset the
 # orchestrator runs its default ladder (pdftotext, escalating to docling for

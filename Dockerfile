@@ -1,7 +1,7 @@
 FROM golang:1.26.11-bookworm AS builder
 
 # Clone and build AILANG from source (pinned release — keep in sync with ailang.toml `ailang = ">=…"`)
-ARG AILANG_REF=v1.0.0-rc.5
+ARG AILANG_REF=v1.3.0
 ARG CACHE_BUST=0
 RUN git clone --depth 1 --branch ${AILANG_REF} https://github.com/sunholo-data/ailang.git /ailang
 WORKDIR /ailang
@@ -29,4 +29,4 @@ COPY --from=builder /root/.ailang/ /root/.ailang/
 # CLI-only: parse files via volume mount
 # Usage: docker run -v $(pwd):/data docparse /data/file.docx
 # AI:    docker run -e GOOGLE_API_KEY=... -v $(pwd):/data docparse --ai gemini-3.5-flash-lite /data/file.pdf
-ENTRYPOINT ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env", "docparse/main.ail"]
+ENTRYPOINT ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env", "--max-memory", "cgroup", "docparse/main.ail"]
