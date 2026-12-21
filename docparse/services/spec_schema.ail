@@ -1,0 +1,463 @@
+module docparse/services/spec_schema
+
+-- Pure-AILANG JSON Schema Draft 2020-12 validation for DocParse JSON inputs,
+-- powered by std/jsonschema (AILANG v1.3.0, #1888):
+--
+--   1. `docparse-cad/v1` — DXF writer specs (docparse/services/dxf_writer.ail)
+--   2. `docparse-bim/v1` — IFC writer specs (docparse/services/ifc_writer.ail)
+--   3. XFA `--fill` values.json maps (docparse/services/pdf_xfa_fill.ail)
+--
+-- Structural checks (required keys, unknown keys, types, enums, numeric bounds,
+-- array lengths, non-empty objects) live here declaratively and compile with
+-- std/jsonschema's fail-closed Draft 2020-12 compiler. Cross-field / geometric
+-- invariants (layer name cross-references, duplicate names case-insensitively,
+-- simple-polygon crossing checks, DXF forbidden chars, storey z-range bounds,
+-- `derive` type compatibility, duplicate JSON object keys) stay in the
+-- writer/filler modules themselves.
+--
+-- Pure (! {}): zero IO, FS, Net, Process, or Clock effects.
+
+import std/json (Json, decode, jo, kv, js, jint, jnum, jb, ja)
+import std/jsonschema (ValidationError, Schema, compile, validate, formatErrors)
+import std/result (Result, Ok, Err)
+import std/string (length, contains, startsWith)
+
+-- =====================================================================
+-- Shared schema building blocks
+-- =====================================================================
+
+pure func coordSchema() -> Json =
+  jo([
+    kv("type", js("number")),
+    kv("minimum", jnum(-1000000000.0)),
+    kv("maximum", jnum(1000000000.0))
+  ])
+
+pure func point2dSchema() -> Json =
+  jo([
+    kv("type", js("array")),
+    kv("prefixItems", ja([coordSchema(), coordSchema()])),
+    kv("items", jb(false)),
+    kv("minItems", jint(2)),
+    kv("maxItems", jint(2))
+  ])
+
+pure func point2or3dSchema() -> Json =
+  jo([
+    kv("type", js("array")),
+    kv("items", coordSchema()),
+    kv("minItems", jint(2)),
+    kv("maxItems", jint(3))
+  ])
+
+pure func refDef(name: string) -> Json =
+  jo([kv("$ref", js("#/$defs/${name}"))])
+
+-- =====================================================================
+-- 1. docparse-cad/v1 (DXF writer spec)
+-- =====================================================================
+
+pure func cadLineSchema() -> Json =
+  jo([
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("type"), js("layer"), js("start"), js("end")])),
+    kv("properties", jo([
+      kv("type", jo([kv("const", js("line"))])),
+      kv("layer", jo([kv("type", js("string")), kv("minLength", jint(1)), kv("maxLength", jint(255))])),
+      kv("start", refDef("point2d")),
+      kv("end", refDef("point2d"))
+    ]))
+  ])
+
+pure func cadPolySchema() -> Json =
+  jo([
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("type"), js("layer"), js("points")])),
+    kv("properties", jo([
+      kv("type", jo([kv("const", js("lwpolyline"))])),
+      kv("layer", jo([kv("type", js("string")), kv("minLength", jint(1)), kv("maxLength", jint(255))])),
+      kv("points", jo([
+        kv("type", js("array")),
+        kv("minItems", jint(2)),
+        kv("items", refDef("point2d"))
+      ])),
+      kv("closed", jo([kv("type", js("boolean"))]))
+    ]))
+  ])
+
+pure func cadTextSchema() -> Json =
+  jo([
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("type"), js("layer"), js("at"), js("height"), js("text")])),
+    kv("properties", jo([
+      kv("type", jo([kv("const", js("text"))])),
+      kv("layer", jo([kv("type", js("string")), kv("minLength", jint(1)), kv("maxLength", jint(255))])),
+      kv("at", refDef("point2d")),
+      kv("height", jo([kv("type", js("number")), kv("exclusiveMinimum", jnum(0.0)), kv("maximum", jnum(1000000000.0))])),
+      kv("rotation", jo([kv("type", js("number")), kv("minimum", jnum(-360.0)), kv("maximum", jnum(360.0))])),
+      kv("text", jo([kv("type", js("string")), kv("minLength", jint(1)), kv("maxLength", jint(250))]))
+    ]))
+  ])
+
+pure func cadMTextSchema() -> Json =
+  jo([
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("type"), js("layer"), js("at"), js("height"), js("text")])),
+    kv("properties", jo([
+      kv("type", jo([kv("const", js("mtext"))])),
+      kv("layer", jo([kv("type", js("string")), kv("minLength", jint(1)), kv("maxLength", jint(255))])),
+      kv("at", refDef("point2d")),
+      kv("height", jo([kv("type", js("number")), kv("exclusiveMinimum", jnum(0.0)), kv("maximum", jnum(1000000000.0))])),
+      kv("width", jo([kv("type", js("number")), kv("exclusiveMinimum", jnum(0.0)), kv("maximum", jnum(1000000000.0))])),
+      kv("text", jo([kv("type", js("string")), kv("minLength", jint(1))]))
+    ]))
+  ])
+
+pure func cadCircleSchema() -> Json =
+  jo([
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("type"), js("layer"), js("center"), js("radius")])),
+    kv("properties", jo([
+      kv("type", jo([kv("const", js("circle"))])),
+      kv("layer", jo([kv("type", js("string")), kv("minLength", jint(1)), kv("maxLength", jint(255))])),
+      kv("center", refDef("point2d")),
+      kv("radius", jo([kv("type", js("number")), kv("exclusiveMinimum", jnum(0.0)), kv("maximum", jnum(1000000000.0))]))
+    ]))
+  ])
+
+pure func cadLayerSchema() -> Json =
+  jo([
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("name")])),
+    kv("properties", jo([
+      kv("name", jo([kv("type", js("string")), kv("minLength", jint(1)), kv("maxLength", jint(255))])),
+      kv("color", jo([kv("type", js("integer")), kv("minimum", jint(1)), kv("maximum", jint(255))])),
+      kv("linetype", jo([kv("type", js("string")), kv("pattern", js("(?i)^(CONTINUOUS|DASHED|CENTER)$"))]))
+    ]))
+  ])
+
+-- Draft 2020-12 JSON Schema for `docparse-cad/v1` DXF writer specs.
+export pure func cadSpecSchema() -> Json =
+  jo([
+    kv("$schema", js("https://json-schema.org/draft/2020-12/schema")),
+    kv("title", js("docparse-cad/v1")),
+    kv("$defs", jo([
+      kv("point2d", point2dSchema())
+    ])),
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("format"), js("units"), js("layers"), js("entities")])),
+    kv("properties", jo([
+      kv("format", jo([kv("const", js("docparse-cad/v1"))])),
+      kv("units", jo([kv("enum", ja([js("in"), js("ft"), js("mm"), js("cm"), js("m")]))])),
+      kv("layers", jo([kv("type", js("array")), kv("items", cadLayerSchema())])),
+      kv("entities", jo([
+        kv("type", js("array")),
+        kv("items", jo([
+          kv("oneOf", ja([cadLineSchema(), cadPolySchema(), cadTextSchema(), cadMTextSchema(), cadCircleSchema()]))
+        ]))
+      ]))
+    ]))
+  ])
+
+-- =====================================================================
+-- 2. docparse-bim/v1 (IFC writer spec)
+-- =====================================================================
+
+pure func bimNameSchema() -> Json =
+  jo([kv("type", js("string")), kv("minLength", jint(1)), kv("maxLength", jint(255))])
+
+pure func bimTypeEnum() -> Json =
+  ja([
+    js("IfcText"), js("IfcLabel"), js("IfcIdentifier"), js("IfcInteger"),
+    js("IfcReal"), js("IfcBoolean"), js("IfcLengthMeasure"), js("IfcAreaMeasure")
+  ])
+
+pure func bimPropValueSchema() -> Json =
+  jo([
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("type"), js("value")])),
+    kv("properties", jo([
+      kv("type", jo([kv("enum", bimTypeEnum())])),
+      kv("value", jo([kv("type", ja([js("string"), js("number"), js("boolean")]))]))
+    ]))
+  ])
+
+pure func bimPropDeriveSchema() -> Json =
+  jo([
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("type"), js("derive")])),
+    kv("properties", jo([
+      kv("type", jo([kv("enum", ja([js("IfcAreaMeasure"), js("IfcLengthMeasure"), js("IfcReal")]))])),
+      kv("derive", jo([kv("enum", ja([js("footprint_area"), js("gross_floor_area"), js("height")]))]))
+    ]))
+  ])
+
+pure func bimPsetsSchema(allowDerive: bool) -> Json {
+  let propSchema = if allowDerive
+    then jo([kv("oneOf", ja([bimPropValueSchema(), bimPropDeriveSchema()]))])
+    else bimPropValueSchema()
+  jo([
+    kv("type", js("object")),
+    kv("additionalProperties", jo([
+      kv("type", js("object")),
+      kv("minProperties", jint(1)),
+      kv("additionalProperties", propSchema)
+    ]))
+  ])
+}
+
+pure func bimStoreySchema() -> Json =
+  jo([
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("name"), js("elevation")])),
+    kv("properties", jo([
+      kv("name", bimNameSchema()),
+      kv("elevation", coordSchema())
+    ]))
+  ])
+
+pure func bimBuildingSchema() -> Json =
+  jo([
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("name"), js("footprint"), js("z")])),
+    kv("properties", jo([
+      kv("name", bimNameSchema()),
+      kv("footprint", jo([
+        kv("type", js("array")),
+        kv("minItems", jint(3)),
+        kv("items", refDef("point2d"))
+      ])),
+      kv("z", refDef("point2d")),
+      kv("storeys", jo([kv("type", js("array")), kv("items", bimStoreySchema())])),
+      kv("psets", bimPsetsSchema(true))
+    ]))
+  ])
+
+pure func bimSiteSchema() -> Json =
+  jo([
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("name")])),
+    kv("properties", jo([
+      kv("name", bimNameSchema()),
+      kv("origin", point2or3dSchema()),
+      kv("rotation", jo([kv("type", js("number")), kv("minimum", jnum(-360.0)), kv("maximum", jnum(360.0))])),
+      kv("psets", bimPsetsSchema(false))
+    ]))
+  ])
+
+-- Draft 2020-12 JSON Schema for `docparse-bim/v1` IFC writer specs.
+export pure func bimSpecSchema() -> Json =
+  jo([
+    kv("$schema", js("https://json-schema.org/draft/2020-12/schema")),
+    kv("title", js("docparse-bim/v1")),
+    kv("$defs", jo([
+      kv("point2d", point2dSchema())
+    ])),
+    kv("type", js("object")),
+    kv("additionalProperties", jb(false)),
+    kv("required", ja([js("format"), js("units"), js("project"), js("site"), js("buildings")])),
+    kv("properties", jo([
+      kv("format", jo([kv("const", js("docparse-bim/v1"))])),
+      kv("units", jo([kv("enum", ja([js("m"), js("mm")]))])),
+      kv("project", jo([
+        kv("type", js("object")),
+        kv("additionalProperties", jb(false)),
+        kv("required", ja([js("name")])),
+        kv("properties", jo([kv("name", bimNameSchema())]))
+      ])),
+      kv("site", bimSiteSchema()),
+      kv("buildings", jo([
+        kv("type", js("array")),
+        kv("minItems", jint(1)),
+        kv("items", bimBuildingSchema())
+      ]))
+    ]))
+  ])
+
+-- =====================================================================
+-- 3. XFA `--fill` values.json map
+-- =====================================================================
+
+-- Draft 2020-12 JSON Schema for XFA `--fill values.json` maps: one JSON object
+-- mapping field SOM paths to scalar values (string, number, boolean, or null).
+export pure func xfaValuesSchema() -> Json =
+  jo([
+    kv("$schema", js("https://json-schema.org/draft/2020-12/schema")),
+    kv("title", js("docparse-xfa-values/v1")),
+    kv("type", js("object")),
+    kv("additionalProperties", jo([
+      kv("type", ja([js("string"), js("number"), js("boolean"), js("null")]))
+    ]))
+  ])
+
+-- =====================================================================
+-- Validation entry points
+-- =====================================================================
+
+export pure func validateCadSpec(j: Json) -> Result[(), [ValidationError]] =
+  validate(cadSpecSchema(), j)
+
+export pure func validateBimSpec(j: Json) -> Result[(), [ValidationError]] =
+  validate(bimSpecSchema(), j)
+
+export pure func validateXfaValues(j: Json) -> Result[(), [ValidationError]] =
+  validate(xfaValuesSchema(), j)
+
+pure func validateJsonText(schema: Json, text: string) -> Result[(), string] =
+  match decode(text) {
+    Err(e) => Err("invalid JSON: ${e}"),
+    Ok(j) => match validate(schema, j) {
+      Ok(_) => Ok(()),
+      Err(errs) => Err(formatErrors(errs))
+    }
+  }
+
+export pure func validateCadSpecJson(text: string) -> Result[(), string] =
+  validateJsonText(cadSpecSchema(), text)
+
+export pure func validateBimSpecJson(text: string) -> Result[(), string] =
+  validateJsonText(bimSpecSchema(), text)
+
+export pure func validateXfaValuesJson(text: string) -> Result[(), string] =
+  validateJsonText(xfaValuesSchema(), text)
+
+-- =====================================================================
+-- Schema compilation & validation inline tests
+-- =====================================================================
+
+pure func compilesOk(schema: Json) -> bool =
+  match compile(schema) {
+    Ok(_) => true,
+    Err(_) => false
+  }
+
+export pure func allSchemasCompile() -> bool
+  tests [((), true)]
+{
+  compilesOk(cadSpecSchema()) && compilesOk(bimSpecSchema()) && compilesOk(xfaValuesSchema())
+}
+
+export pure func cadSchemaOk(text: string) -> bool
+  tests [
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"ft\",\"layers\":[{\"name\":\"ZONES\",\"color\":3},{\"name\":\"GRID\",\"linetype\":\"center\"}],\"entities\":[{\"type\":\"lwpolyline\",\"layer\":\"ZONES\",\"points\":[[0,0],[40,0],[40,25]],\"closed\":true},{\"type\":\"line\",\"layer\":\"ZONES\",\"start\":[0,0],\"end\":[0,120]},{\"type\":\"text\",\"layer\":\"ZONES\",\"at\":[5,5],\"height\":1.0,\"rotation\":90,\"text\":\"ZONE 1\"},{\"type\":\"mtext\",\"layer\":\"ZONES\",\"at\":[5,2],\"height\":0.5,\"width\":20,\"text\":\"NOTES\"},{\"type\":\"circle\",\"layer\":\"ZONES\",\"center\":[0,0],\"radius\":1.5}]}", true),
+    ("{\"format\":\"docparse-cad/v2\",\"units\":\"ft\",\"layers\":[],\"entities\":[]}", false),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"yd\",\"layers\":[],\"entities\":[]}", false),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\",\"color\":0}],\"entities\":[]}", false),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\",\"linetype\":\"HIDDEN\"}],\"entities\":[]}", false),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\"}],\"entities\":[{\"type\":\"lwpolyline\",\"layer\":\"A\",\"points\":[[0,0],[1,0]],\"closd\":true}]}", false),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\"}],\"entities\":[{\"type\":\"circle\",\"layer\":\"A\",\"center\":[0,0],\"radius\":0}]}", false),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\"}],\"entities\":[{\"type\":\"line\",\"layer\":\"A\",\"start\":[0],\"end\":[1,0]}]}", false),
+    ("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[],\"entities\":[],\"extra\":1}", false)
+  ]
+{
+  match validateCadSpecJson(text) {
+    Ok(_) => true,
+    Err(_) => false
+  }
+}
+
+export pure func cadSchemaErrorContains(text: string, needle: string) -> bool
+  tests [
+    (("{\"format\":\"docparse-cad/v2\",\"units\":\"ft\",\"layers\":[],\"entities\":[]}", "format"), true),
+    (("{\"format\":\"docparse-cad/v1\",\"units\":\"yd\",\"layers\":[],\"entities\":[]}", "units"), true),
+    (("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[{\"name\":\"A\",\"color\":256}],\"entities\":[]}", "maximum"), true),
+    (("{\"format\":\"docparse-cad/v1\",\"units\":\"m\",\"layers\":[],\"entities\":[],\"extra\":1}", "additionalProperties"), true)
+  ]
+{
+  match validateCadSpecJson(text) {
+    Ok(_) => false,
+    Err(msg) => contains(msg, needle)
+  }
+}
+
+export pure func bimSchemaOk(text: string) -> bool
+  tests [
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"Campus\"},\"site\":{\"name\":\"Site\",\"origin\":[0,0,0],\"rotation\":0,\"psets\":{\"SiteData\":{\"Zone\":{\"type\":\"IfcLabel\",\"value\":\"Z1\"}}}},\"buildings\":[{\"name\":\"B1\",\"footprint\":[[10,10],[90,10],[90,60],[10,60]],\"z\":[0,12],\"storeys\":[{\"name\":\"L1\",\"elevation\":0}],\"psets\":{\"Layout\":{\"Phase\":{\"type\":\"IfcInteger\",\"value\":1},\"Area\":{\"type\":\"IfcAreaMeasure\",\"derive\":\"gross_floor_area\"}}}}]}", true),
+    ("{\"format\":\"docparse-bim/v2\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[1,0],[1,1]],\"z\":[0,3]}]}", false),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"ft\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[1,0],[1,1]],\"z\":[0,3]}]}", false),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[]}", false),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\",\"psets\":{\"A\":{\"Area\":{\"type\":\"IfcAreaMeasure\",\"derive\":\"footprint_area\"}}}},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[1,0],[1,1]],\"z\":[0,3]}]}", false),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[1,0],[1,1]],\"z\":[0,3],\"psets\":{\"A\":{\"X\":{\"type\":\"IfcReal\",\"value\":1,\"derive\":\"height\"}}}}]}", false),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[1,0],[1,1]],\"z\":[0,3],\"psets\":{\"Empty\":{}}}]}", false),
+    ("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[1,0]],\"z\":[0,3]}]}", false)
+  ]
+{
+  match validateBimSpecJson(text) {
+    Ok(_) => true,
+    Err(_) => false
+  }
+}
+
+export pure func bimSchemaErrorContains(text: string, needle: string) -> bool
+  tests [
+    (("{\"format\":\"docparse-bim/v1\",\"units\":\"ft\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[1,0],[1,1]],\"z\":[0,3]}]}", "units"), true),
+    (("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[]}", "minItems"), true),
+    (("{\"format\":\"docparse-bim/v1\",\"units\":\"m\",\"project\":{\"name\":\"P\"},\"site\":{\"name\":\"S\"},\"buildings\":[{\"name\":\"B\",\"footprint\":[[0,0],[1,0],[1,1]],\"z\":[0,3],\"psets\":{\"Empty\":{}}}]}", "minProperties"), true)
+  ]
+{
+  match validateBimSpecJson(text) {
+    Ok(_) => false,
+    Err(msg) => contains(msg, needle)
+  }
+}
+
+export pure func xfaValuesSchemaOk(text: string) -> bool
+  tests [
+    ("{}", true),
+    ("{\"form1.name\":\"Ada\",\"form1.count\":3,\"form1.rate\":1.5,\"form1.agree\":true,\"form1.note\":null}", true),
+    ("[]", false),
+    ("{\"form1.nested\":{\"a\":1}}", false),
+    ("{\"form1.items\":[1,2]}", false),
+    ("{bad json", false)
+  ]
+{
+  match validateXfaValuesJson(text) {
+    Ok(_) => true,
+    Err(_) => false
+  }
+}
+
+export pure func xfaValuesErrorFormat() -> bool
+  tests [((), true)]
+{
+  match validateXfaValuesJson("{\"form1.nested\":{\"a\":1}}") {
+    Ok(_) => false,
+    Err(msg) => contains(msg, "form1.nested") && contains(msg, "[type]")
+  }
+}
+
+export pure func schemaCompileMessage() -> string
+  tests [((), "ok")]
+{
+  match compile(cadSpecSchema()) {
+    Err(e) => "cad: ${e}",
+    Ok(_) => match compile(bimSpecSchema()) {
+      Err(e) => "bim: ${e}",
+      Ok(_) => match compile(xfaValuesSchema()) {
+        Err(e) => "xfa: ${e}",
+        Ok(_) => "ok"
+      }
+    }
+  }
+}
+
+export pure func badJsonStartsWith() -> bool
+  tests [((), true)]
+{
+  match validateCadSpecJson("{") {
+    Ok(_) => false,
+    Err(msg) => startsWith(msg, "invalid JSON:")
+  }
+}
