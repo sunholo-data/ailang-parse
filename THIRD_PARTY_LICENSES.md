@@ -74,11 +74,11 @@ All third-party assets committed to the repository are listed below with exact p
 
 | Asset Path | Component & Version | Copyright | License (SPDX) | License Text |
 |---|---|---|---|---|
-| `docs/vendor/jszip.min.js` | JSZip `v3.10.1` | Stuart Knightley (`2009–2016`) | `MIT` *(explicit election from MIT/GPLv3 dual license)* | <https://spdx.org/licenses/MIT.html> |
-| *(embedded inside JSZip)* | pako | Andrey Tupitsin, Vitaly Puzrin | `MIT` | <https://spdx.org/licenses/MIT.html> |
-| `docs/vendor/mammoth.browser.min.js` | Mammoth.js browser bundle *(version not stamped in minified file)* | Michael Williamson (`2013`) | `BSD-2-Clause` | <https://spdx.org/licenses/BSD-2-Clause.html> |
+| `docs/vendor/jszip.min.js` | JSZip `v3.10.1` | Stuart Knightley (`2009–2016`) | `MIT` *(explicit election from MIT/GPLv3 dual license)* | [§7 MIT License](#mit-license) |
+| *(embedded inside JSZip)* | pako | Andrey Tupitsin, Vitaly Puzrin | `MIT` | [§7 MIT License](#mit-license) |
+| `docs/vendor/mammoth.browser.min.js` | Mammoth.js browser bundle *(version not stamped in minified file)* | Michael Williamson (`2013`) | `BSD-2-Clause` | [§7 BSD 2-Clause License](#bsd-2-clause-license) |
 | `docs/vendor/firebase/firebase-app-compat.js`, `firebase-auth-compat.js` | Firebase JS SDK `v10.14.1` (`@firebase/app-compat 0.2.43`) | Google LLC | `Apache-2.0` | [LICENSE](LICENSE) |
-| `docs/js/prism.min.js` | PrismJS `v1.29.0` | Lea Verou (`2012`) | `MIT` | <https://spdx.org/licenses/MIT.html> |
+| `docs/js/prism.min.js` | PrismJS `v1.29.0` | Lea Verou (`2012`) | `MIT` | [§7 MIT License](#mit-license) |
 | `docs/wasm/wasm_exec.js` | Go WASM runtime shim | The Go Authors (`2018`) | `BSD-3-Clause` | [docs/wasm/LICENSE](docs/wasm/LICENSE) |
 | `docs/wasm/ailang.wasm` | AILANG WASM runtime (pinned in `docs/wasm/.ailang-version`) | Holosun ApS (`2026`) + Go runtime | `Apache-2.0` + `BSD-3-Clause` | [LICENSE](LICENSE), [docs/wasm/LICENSE](docs/wasm/LICENSE) |
 | `docs/templates/assets/fonts/Montserrat-Regular.ttf`, `Montserrat-Bold.ttf` | Montserrat fonts | The Montserrat.Git Project Authors (`2024`) | `OFL-1.1` | [docs/templates/assets/fonts/OFL.txt](docs/templates/assets/fonts/OFL.txt) |
@@ -90,3 +90,67 @@ All third-party assets committed to the repository are listed below with exact p
 Benchmark annotations in `benchmarks/officedocbench/ground_truth/` are licensed under **CC-BY-4.0** (Copyright 2026 Holosun ApS). Evaluation code in `benchmarks/officedocbench/` is **Apache-2.0**.
 
 Third-party sample documents under `data/test_files/`, `tests/fixtures/`, and `docs/assets/` retain their original upstream licenses (including `GPL-2.0-or-later` Pandoc fixtures, `MPL-2.0` LibreOffice fixtures, and arXiv paper sources under their original arXiv/author licenses). See [benchmarks/SOURCES.md](benchmarks/SOURCES.md) for the complete file-by-file inventory.
+
+---
+
+## 7. Embedded License Texts
+
+### MIT License
+
+Applies to:
+- **JSZip v3.10.1** (`docs/vendor/jszip.min.js`) — Copyright (c) 2009-2016 Stuart Knightley `<stuart [at] stuartk.com>` *(explicitly elected over GPLv3 under JSZip's dual MIT/GPLv3 license)*
+- **pako** *(embedded inside JSZip)* — Copyright (c) 2014-2017 Vitaly Puzrin, Andrey Tupitsin
+- **PrismJS v1.29.0** (`docs/js/prism.min.js`) — Copyright (c) 2012 Lea Verou
+
+```text
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### BSD 2-Clause License
+
+Applies to:
+- **Mammoth.js browser bundle** (`docs/vendor/mammoth.browser.min.js`) — Copyright (c) 2013 Michael Williamson
+
+```text
+Copyright (c) 2013, Michael Williamson
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
