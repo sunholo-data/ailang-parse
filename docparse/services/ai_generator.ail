@@ -1,6 +1,6 @@
 module docparse/services/ai_generator
 
-import std/ai (callJsonSimple)
+import std/ai (callJsonSimpleResult)
 import std/json (encode, jo, kv, js, decode, asArray, asString as jsonAsString, getString, getInt, getArray, getBool, getStringArrayOrEmpty)
 import std/string (length, trim)
 import std/list (flatMap, length as listLength)
@@ -13,7 +13,8 @@ import docparse/types/document (mkHeading, mkList, mkText, Block, TextBlock, Hea
 -- matching the Block ADT schema, then decodes it into [Block].
 -- The caller pipes these blocks through the appropriate format generator.
 --
--- Uses callJsonSimple (not callJson) to avoid multimodal corruption bugs.
+-- Uses callJsonSimpleResult (not callJson) to avoid multimodal corruption bugs
+-- and return a clean error block instead of throwing on provider failure.
 --
 -- Example prompts:
 --   "Q1 sales report with revenue table and 3 key findings"
@@ -31,8 +32,10 @@ export func aiGenerateBlocks(prompt: string, targetFormat: string) -> [Block] ! 
   let request = encode(jo([
     kv("prompt", js(aiSystemPrompt(prompt, formatHint)))
   ]));
-  let response = callJsonSimple(request);
-  aiParseResponse(response)
+  match callJsonSimpleResult(request) {
+    Ok(response) => aiParseResponse(response),
+    Err(e) => [mkText("AI generation failed: ${e.message}", "error", 0)]
+  }
 }
 
 -- Build the system prompt with Block ADT schema

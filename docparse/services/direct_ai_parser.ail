@@ -1,6 +1,6 @@
 module docparse/services/direct_ai_parser
 
-import std/ai (call, callJson, callJsonSimple, callJsonSimpleResult, callResult, callMediaResult, MediaPart, File, MediaCallResult, AIError)
+import std/ai (callJsonResult, callJsonSimpleResult, callResult, callMediaResult, MediaPart, File, Image, MediaCallResult, AIError)
 import std/clock (sleep)
 import std/env (getEnvOr)
 import std/fs (readFileBase64)
@@ -290,22 +290,21 @@ pure func aiIsEmptyList(b: Block) -> bool =
     _ => false
   }
 
--- Get page count from PDF via lightweight AI call
+-- Get page count from PDF via lightweight non-throwing AI call
 func aiGetPageCount(base64Data: string, fileUri: string, filepath: string) -> int ! {AI} {
-  let request = encode(jo([
-    kv("mode", js("multimodal")),
-    kv("mimeType", js(pdfMimeType())),
-    sourceKv(base64Data, fileUri),
-    kv("fileName", js(filepath)),
-    kv("prompt", js("How many pages does this PDF have? Return ONLY the integer."))
-  ]));
-  let response = trim(call(request));
-  match decode(response) {
-    Ok(json) => match getInt(json, "pageCount") {
-      Some(n) => if n > 0 then n else 1,
-      None => aiParsePageCountFromText(response)
+  let media = [pdfMediaPart(base64Data, fileUri, 1, true, "low")];
+  match callMediaResult("How many pages does this PDF have? Return ONLY the integer.", media, "") {
+    Ok(res) => {
+      let response = trim(res.text);
+      match decode(response) {
+        Ok(json) => match getInt(json, "pageCount") {
+          Some(n) => if n > 0 then n else 1,
+          None => aiParsePageCountFromText(response)
+        },
+        Err(_) => aiParsePageCountFromText(response)
+      }
     },
-    Err(_) => aiParsePageCountFromText(response)
+    Err(_) => 1
   }
 }
 
@@ -361,10 +360,13 @@ func pdfPageRequest(base64Data: string, fileUri: string, filepath: string, page:
   ]))
 }
 
--- Parse a single page of a PDF (CLI/browser path — raises on terminal failure)
+-- Parse a single page of a PDF (CLI/browser path — fail-soft via callMediaResult)
 func parsePdfOnePage(base64Data: string, fileUri: string, filepath: string, page: int, singlePage: bool) -> [Block] ! {AI} {
-  let response = callJsonSimple(pdfPageRequest(base64Data, fileUri, filepath, page, singlePage));
-  parseBlocksFromJson(response)
+  let media = [pdfMediaPart(base64Data, fileUri, page, singlePage, "")];
+  match callMediaResult(pdfPagePrompt(page, singlePage), media, "") {
+    Ok(res) => parseBlocksFromJson(res.text),
+    Err(e) => [mkText("AI PDF extraction failed: ${e.message}", "error", 0)]
+  }
 }
 
 -- Result twin of parsePdfOnePage (hosted-API path): uses std/ai.callMediaResult
@@ -482,17 +484,12 @@ export func parseDocumentImage(filepath: string, mime: string) -> [Block] ! {FS,
     Ok(base64Data) =>
       if length(base64Data) == 0 then []
       else {
-        let request = encode(jo([
-          kv("mode", js("multimodal")),
-          kv("mimeType", js(mime)),
-          kv("data", js(base64Data)),
-          kv("fileName", js(filepath)),
-          kv("prompt", js(
-            "This image may be a document page, OR a chart/graph/diagram/photo. Return a JSON array of blocks. Block types: {\"type\":\"heading\",\"text\":\"...\",\"level\":N}, {\"type\":\"text\",\"text\":\"...\"}, {\"type\":\"table\",\"headers\":[...],\"rows\":[[...]]}, {\"type\":\"list\",\"items\":[\"full item text here\",...],\"ordered\":bool}. FIRST, decide what the image is. If it is a chart, graph, plot, diagram, or photo (NOT a page of prose/table): emit ONE {\"type\":\"text\"} block FIRST that DESCRIBES WHAT THE VISUAL CONVEYS for a reader who cannot see it — for a chart/graph name the chart type, state each axis and its units, and describe the shape and trend of the plotted data (where it rises, falls, peaks, notable values/inflection points); for a diagram/photo say what it shows and how it is laid out. THEN extract any literal text (title, axis labels, legend entries, tick values, captions, body text) as further blocks in reading order. If it is an ordinary document page with no figure, skip the description block and just extract the text. RULES: 1. Separate text block per paragraph/visual section — do NOT merge. 2. Include COMPLETE text — do NOT truncate. 3. Use heading blocks for titles/section headers (level 1-6). 4. Tables: include ALL rows and cells; multi-row headers as separate header rows. 5. Preserve reading order. 6. Formulas in LaTeX where possible (e.g. $x^2$). Use compact JSON. Return ONLY the JSON array. If the image is truly empty, return []."
-          ))
-        ]));
-        let response = callJsonSimple(request);
-        parseBlocksFromJson(response)
+        let prompt = "This image may be a document page, OR a chart/graph/diagram/photo. Return a JSON array of blocks. Block types: {\"type\":\"heading\",\"text\":\"...\",\"level\":N}, {\"type\":\"text\",\"text\":\"...\"}, {\"type\":\"table\",\"headers\":[...],\"rows\":[[...]]}, {\"type\":\"list\",\"items\":[\"full item text here\",...],\"ordered\":bool}. FIRST, decide what the image is. If it is a chart, graph, plot, diagram, or photo (NOT a page of prose/table): emit ONE {\"type\":\"text\"} block FIRST that DESCRIBES WHAT THE VISUAL CONVEYS for a reader who cannot see it — for a chart/graph name the chart type, state each axis and its units, and describe the shape and trend of the plotted data (where it rises, falls, peaks, notable values/inflection points); for a diagram/photo say what it shows and how it is laid out. THEN extract any literal text (title, axis labels, legend entries, tick values, captions, body text) as further blocks in reading order. If it is an ordinary document page with no figure, skip the description block and just extract the text. RULES: 1. Separate text block per paragraph/visual section — do NOT merge. 2. Include COMPLETE text — do NOT truncate. 3. Use heading blocks for titles/section headers (level 1-6). 4. Tables: include ALL rows and cells; multi-row headers as separate header rows. 5. Preserve reading order. 6. Formulas in LaTeX where possible (e.g. $x^2$). Use compact JSON. Return ONLY the JSON array. If the image is truly empty, return [].";
+        let media = [Image({source: base64Data, mime: mime, resolution: ""})];
+        match callMediaResult(prompt, media, "") {
+          Ok(res) => parseBlocksFromJson(res.text),
+          Err(e) => [mkText("AI image extraction failed: ${e.message}", "error", 0)]
+        }
       }
   }
 }
@@ -505,17 +502,12 @@ export func parseImage(filepath: string, mime: string) -> [Block] ! {FS, AI} {
     Ok(base64Data) =>
       if length(base64Data) == 0 then []
       else {
-        let request = encode(jo([
-          kv("mode", js("multimodal")),
-          kv("mimeType", js(mime)),
-          kv("data", js(base64Data)),
-          kv("fileName", js(filepath)),
-          kv("prompt", js(
-            "Describe this image in detail. Include what it shows, any visible text or labels, key data or information conveyed, and visual structure. Be concise but thorough."
-          ))
-        ]));
-        let description = call(request);
-        [mkImage(base64Data, description, mime)]
+        let prompt = "Describe this image in detail. Include what it shows, any visible text or labels, key data or information conveyed, and visual structure. Be concise but thorough.";
+        let media = [Image({source: base64Data, mime: mime, resolution: ""})];
+        match callMediaResult(prompt, media, "") {
+          Ok(res) => [mkImage(base64Data, res.text, mime)],
+          Err(e) => [mkImage(base64Data, "AI image description failed: ${e.message}", mime)]
+        }
       }
   }
 }
@@ -537,8 +529,10 @@ export func parseAudio(filepath: string, mime: string) -> [Block] ! {FS, AI} {
           ))
         ]));
         let audioSchema = "{\"type\":\"object\",\"properties\":{\"transcription\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"speakers\":{\"type\":\"integer\"},\"language\":{\"type\":\"string\"}}}";
-        let response = callJson(request, audioSchema);
-        parseAudioResponse(response, base64Data, mime)
+        match callJsonResult(request, audioSchema) {
+          Ok(response) => parseAudioResponse(response, base64Data, mime),
+          Err(e) => [AudioBlock({data: base64Data, transcription: "AI audio transcription failed: ${e.message}", mime: mime})]
+        }
       }
   }
 }
@@ -559,9 +553,11 @@ export func parseVideo(filepath: string, mime: string) -> [Block] ! {FS, AI} {
             "Analyze this video file. Extract ALL content from both visuals and audio. CRITICAL: Transcribe ALL spoken words completely — do not summarize or abbreviate speech. Every sentence spoken must appear as a transcription block.\n\nReturn a JSON array of blocks. Each block must be one of these types:\n- {\"type\":\"transcription\",\"text\":\"exact spoken words\"} — MUST include every sentence spoken in the video\n- {\"type\":\"heading\",\"text\":\"...\",\"level\":1} (level 1-6)\n- {\"type\":\"text\",\"text\":\"...\"} — for on-screen text or captions\n- {\"type\":\"table\",\"headers\":[\"col1\",\"col2\"],\"rows\":[[\"a\",\"b\"]]}\n- {\"type\":\"list\",\"items\":[\"item1\",\"item2\"],\"ordered\":false}\n- {\"type\":\"image\",\"description\":\"what is shown in this scene\"}\n\nInterleave transcription blocks with visual blocks in chronological order. Include scene descriptions, any on-screen text, tables or data shown. Return ONLY compact JSON (no whitespace)."
           ))
         ]));
-        -- Use callJsonSimple for multimodal: callJson corrupts large responses (known bug)
-        let response = callJsonSimple(request);
-        parseVideoResponse(response, base64Data, mime)
+        -- Use callJsonSimpleResult for multimodal: callJson corrupts large responses (known bug)
+        match callJsonSimpleResult(request) {
+          Ok(response) => parseVideoResponse(response, base64Data, mime),
+          Err(e) => [VideoBlock({data: base64Data, description: "AI video analysis failed: ${e.message}", mime: mime})]
+        }
       }
   }
 }
@@ -573,18 +569,12 @@ export func parsePdfMetadata(filepath: string) -> DocMetadata ! {FS, AI} {
     Ok(base64Data) =>
       if length(base64Data) == 0 then emptyMetadata()
       else {
-        let request = encode(jo([
-          kv("mode", js("multimodal")),
-          kv("mimeType", js(pdfMimeType())),
-          kv("data", js(base64Data)),
-          kv("fileName", js(filepath)),
-          kv("prompt", js(
-            "Extract metadata from this PDF. Return JSON: {\"title\":\"...\",\"author\":\"...\",\"pageCount\":N}. Use empty string if unavailable. Return ONLY the JSON."
-          ))
-        ]));
-        let metadataSchema = "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"author\":{\"type\":\"string\"},\"pageCount\":{\"type\":\"integer\"}}}";
-        let response = callJson(request, metadataSchema);
-        parseMetadataFromJson(response)
+        let media = [pdfMediaPart(base64Data, "", 1, true, "low")];
+        let prompt = "Extract metadata from this PDF. Return JSON: {\"title\":\"...\",\"author\":\"...\",\"pageCount\":N}. Use empty string if unavailable. Return ONLY the JSON.";
+        match callMediaResult(prompt, media, "") {
+          Ok(res) => parseMetadataFromJson(aiStripJsonFence(res.text)),
+          Err(_) => emptyMetadata()
+        }
       }
   }
 }
