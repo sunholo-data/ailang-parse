@@ -150,6 +150,62 @@ before. The CLI validates shape (`OLD=NEW`, `LEVEL=STYLE` with level 1-6) and
 errors before any file is written if a flag is malformed, used without
 `--reference-doc`, or aimed at non-DOCX output.
 
+## In-place DOCX editing: `--edit`
+
+"Clean up the counterparty's last version for signature" — a 2-char typo split
+across runs, a stale status line, comments to remove, tracked changes to
+resolve, a header that still says DISCUSSION DRAFT — is the common
+legal/commercial task where reformatting is unacceptable. Markdown round-trips
+regenerate every paragraph and lose the counterparty's own formatting; hosted
+editing sends the document off-machine. `--edit` does it locally against the
+original package:
+
+```bash
+docparse contract.docx --edit final.docx \
+  --accept-changes \
+  --body-sub "xtagreed=agreed" \
+  --header-sub "DISCUSSION DRAFT=FOR SIGNATURE" \
+  --strip-comments
+```
+
+- **`--edit OUT.docx`** names the OUTPUT; the input is never modified, so a
+  failed edit can never have damaged the original.
+- **`--body-sub OLD=NEW`** (repeatable, applied in the order given) replaces
+  text in `word/document.xml` — body paragraphs and table cells included. The
+  matcher is the reference-doc `--header-sub` matcher: a find may span the
+  runs of one paragraph, never two, and only `<w:t>` text changes —
+  formatting, drawings and field codes stay exactly as they were.
+- **`--header-sub OLD=NEW`** in edit mode applies the same matcher to the
+  input document's header and footer parts (no `--reference-doc` involved).
+- **`--strip-comments`** removes the comment anchors, the `word/comments*.xml`
+  and `word/people.xml` parts, their relationship entries and their
+  content-type overrides — all together, because a dangling reference is what
+  makes Word refuse a package outright.
+- **`--accept-changes` / `--reject-changes`** resolve `w:ins` / `w:del` /
+  `w:moveFrom` / `w:moveTo` (accept keeps insertions and removes deletions;
+  reject does the opposite, restoring deleted text as visible `w:t`).
+  Formatting history (`w:rPrChange` / `w:pPrChange`) is dropped on accept and
+  restored to the original formatting on reject; structural markers (section
+  or table revision markers, move ranges, deleted paragraph marks) are
+  dropped rather than structurally resolved — visible in the report, not
+  silent.
+- **`--sub-all`** allows a substitution to replace EVERY occurrence. Without
+  it, a find matching 0 or more than 1 times fails the edit.
+
+Every op prints a per-op report (`body-sub "xtagreed" -> "agreed": 2 matches,
+paragraph 1`), and ANY op that matched nothing — or hit the multi-match guard
+— exits non-zero with NOTHING written: a silent no-op on a contract is the
+dangerous failure, and a caller that gets a file back can trust that every
+listed op happened. Everything the ops do not touch — styles, numbering,
+rsids, headers, media, embedded fonts — is copied byte-for-byte.
+
+Programmatically: `editDocx(inputPath, outputPath, ops, subAll)` in
+`docparse/services/docx_edit` takes an `[EditOp]` (`BodySub`, `HeaderSub`,
+`StripComments`, `AcceptChanges`, `RejectChanges`) and returns
+`Result[[EditReport], string]`; `Ok(reports)` with a failed report means
+nothing was written. Needs only `FS`.
+
+
 ## SDKs
 
 ```bash

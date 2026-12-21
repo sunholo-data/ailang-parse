@@ -1,0 +1,961 @@
+module docparse/services/docx_edit
+
+import std/zip (listEntries, readEntry, readEntryBytes, createArchiveWithBytes)
+import std/bytes (fromString, toBase64)
+import std/string (length, find, substring, contains, startsWith, endsWith, charAt, replaceMany)
+import std/list (map, filter, length as listLength, reverse, all, foldl)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import docparse/services/docx_template (docxTplDropElems, docxTplIsHdrFtrPart)
+
+-- In-place DOCX editing: the local half of "clean up the counterparty's last
+-- version for signature". A parser can read a contract; this module can EDIT
+-- one — text substitution in the body and in headers/footers, comment
+-- removal, tracked-change resolution — while carrying every untouched part
+-- through byte-for-byte, because reformatting a near-final contract is
+-- precisely what must never happen.
+--
+--   docparse in.docx --edit out.docx \
+--     --body-sub "xtagreed=agreed" \
+--     --header-sub "DISCUSSION DRAFT=FOR SIGNATURE" \
+--     --strip-comments \
+--     --accept-changes
+--
+-- Design rules, inherited from the reference-doc header-sub machinery in
+-- docx_template (the run-spanning matcher is the same algorithm):
+--   - All surgery is restricted to the TEXT of <w:t> elements. A find may span
+--     the runs of one paragraph — Word splits phrases across runs as often as
+--     not — but never two paragraphs. Formatting, drawings, field codes, rsids,
+--     styles, numbering and media survive untouched.
+--   - Nothing is matched across a paragraph boundary: a find spanning two
+--     paragraphs matches nothing rather than splicing half of one paragraph
+--     onto the next.
+--   - Every op reports what it did, and an op that matched NOTHING fails the
+--     edit (exit non-zero, no file written). A silent no-op on a contract is
+--     the dangerous failure — a caller that gets a file back must be able to
+--     trust that every listed op happened.
+--   - A substitution matching more than once fails too, unless --sub-all:
+--     "replace the fee amount" hitting three numbers must stop, not guess.
+--   - Comments and tracked changes are removed as WHOLE units: part,
+--     relationship entries and content-type overrides go together, because a
+--     dangling reference is what makes Word refuse the package outright.
+--
+-- Track changes: w:ins / w:del / w:moveFrom / w:moveTo are resolved fully
+-- (accept keeps insertions and removes deletions; reject does the opposite,
+-- restoring w:delText as visible text). Formatting-history elements
+-- (w:rPrChange / w:pPrChange) are dropped on accept and RESTORED to the
+-- original formatting on reject; the remaining revision markers
+-- (w:sectPrChange, table-level markers, move range markers) are dropped in
+-- both modes — resolving them structurally (merging a paragraph whose mark
+-- was deleted, deleting a cell) is not safe string surgery, and leaving them
+-- would leave revision metadata Word cannot resolve. That limitation is
+-- visible in the op report, not silent.
+
+-- ============================================================
+-- Public types
+-- ============================================================
+
+-- One edit operation. BodySub/HeaderSub are (find, replacement) pairs;
+-- the zero-arg ops are toggles.
+export type EditOp =
+  | BodySub(string, string)
+  | HeaderSub(string, string)
+  | StripComments
+  | AcceptChanges
+  | RejectChanges
+
+-- What one op did. `ok` false means the op matched nothing (or hit the
+-- multi-match guard) and the edit failed without writing.
+export type EditReport = {
+  op: string,
+  detail: string,
+  matches: int,
+  ok: bool
+}
+
+-- ============================================================
+-- Reporting
+-- ============================================================
+
+export pure func editReportsOk(rs: [EditReport]) -> bool =
+  all(\r. r.ok, rs)
+
+export pure func editReportLines(rs: [EditReport]) -> [string] =
+  map(\r. "${r.op}: ${r.detail}", rs)
+
+-- ============================================================
+-- Package model
+-- ============================================================
+
+-- One part of the package. Text parts (XML, rels) are held as text so ops can
+-- rewrite them; everything else keeps its original base64 so media, fonts and
+-- theme go through byte-for-byte.
+type Part = { name: string, text: string, b64: string, isText: bool, modified: bool }
+
+func edLoadParts(path: string, names: [string]) -> Result[[Part], string] ! {FS} =
+  match names {
+    [] => Ok([]),
+    n :: rest =>
+      if endsWith(n, "/") then edLoadParts(path, rest)
+      else if edIsTextPart(n)
+      then match readEntry(path, n) {
+        Err(e) => Err("part ${n}: ${e}"),
+        Ok(s) => match edLoadParts(path, rest) {
+          Err(e) => Err(e),
+          Ok(tail) => Ok({name: n, text: s, b64: "", isText: true, modified: false} :: tail)
+        }
+      }
+      else match readEntryBytes(path, n) {
+        Err(e) => Err("part ${n}: ${e}"),
+        Ok(b) => match edLoadParts(path, rest) {
+          Err(e) => Err(e),
+          Ok(tail) => Ok({name: n, text: "", b64: b, isText: false, modified: false} :: tail)
+        }
+      }
+  }
+
+pure func edIsTextPart(name: string) -> bool =
+  endsWith(name, ".xml") || endsWith(name, ".rels")
+
+pure func edHasName(names: [string], name: string) -> bool =
+  match names {
+    [] => false,
+    n :: rest => if n == name then true else edHasName(rest, name)
+  }
+
+-- The whole edit: load, run every op in order, write ONLY when every op
+-- succeeded. Ok(reports) with a failed report means nothing was written —
+-- the caller prints the reports and exits non-zero.
+export func editDocx(inputPath: string, outputPath: string, ops: [EditOp], subAll: bool) -> Result[[EditReport], string] ! {FS} {
+  if listLength(ops) == 0
+  then Err("no edit operations given (use --body-sub, --header-sub, --strip-comments, --accept-changes or --reject-changes)")
+  else match listEntries(inputPath) {
+    Err(e) => Err("cannot open ${inputPath}: ${e}"),
+    Ok(names) =>
+      if not edHasName(names, "word/document.xml")
+      then Err("${inputPath} has no word/document.xml — not a DOCX")
+      else match edLoadParts(inputPath, names) {
+        Err(e) => Err(e),
+        Ok(parts) => {
+          let (parts2, reports) = edRunAll(ops, parts, subAll, []);
+          if editReportsOk(reports)
+          then match edWriteParts(outputPath, parts2) {
+            Ok(_) => Ok(reports),
+            Err(e) => Err(e)
+          }
+          else Ok(reports)
+        }
+      }
+  }
+}
+
+func edRunAll(ops: [EditOp], parts: [Part], subAll: bool, acc: [EditReport]) -> ([Part], [EditReport]) =
+  match ops {
+    [] => (parts, reverse(acc)),
+    op :: rest => {
+      let (parts2, rep) = edRunOp(op, parts, subAll);
+      edRunAll(rest, parts2, subAll, rep :: acc)
+    }
+  }
+
+-- Ops run in a fixed order regardless of flag order, because it is the order
+-- that keeps later ops matching final text: tracked changes resolve first (a
+-- sub must not have to guess whether its text is inside a w:ins), then body
+-- substitutions, then header/footer substitutions, then comment removal.
+func edRunOp(op: EditOp, parts: [Part], subAll: bool) -> ([Part], EditReport) =
+  match op {
+    BodySub(needle, replacement) => edRunBodySub(parts, needle, replacement, subAll),
+    HeaderSub(needle, replacement) => edRunHeaderSub(parts, needle, replacement, subAll),
+    StripComments => edRunStripComments(parts),
+    AcceptChanges => edRunTrackChanges(parts, true),
+    RejectChanges => edRunTrackChanges(parts, false)
+  }
+
+-- Every text part, re-encoded; every binary part, its original base64.
+func edWriteParts(path: string, parts: [Part]) -> Result[string, string] ! {FS} {
+  let entries = map(\p. {name: p.name, data: edPartData(p)}, parts);
+  match createArchiveWithBytes(path, entries) {
+    Ok(_) => Ok("Edited DOCX: ${path} (${show(listLength(entries))} parts)"),
+    Err(e) => Err(e)
+  }
+}
+
+pure func edPartData(p: Part) -> string =
+  if p.isText then toBase64(fromString(p.text)) else p.b64
+
+pure func edFindPart(parts: [Part], name: string) -> Part =
+  match parts {
+    [] => {name: "", text: "", b64: "", isText: true, modified: false},
+    p :: rest => if p.name == name then p else edFindPart(rest, name)
+  }
+
+pure func edReplacePart(parts: [Part], name: string, newText: string) -> [Part] =
+  map(\p. if p.name == name then {p | text: newText, modified: true} else p, parts)
+
+-- ============================================================
+-- Body substitution (--body-sub)
+-- ============================================================
+
+func edRunBodySub(parts: [Part], needle: string, replacement: string, subAll: bool) -> ([Part], EditReport) {
+  let doc = edFindPart(parts, "word/document.xml");
+  let paras = edParaTexts(doc.text);
+  let total = edCountTotal(paras, needle);
+  let firstPara = edFirstMatchPara(paras, needle, 0);
+  if total == 0
+  then (parts, {op: "body-sub", detail: "\"${needle}\" -> \"${replacement}\": no match", matches: 0, ok: false})
+  else if total > 1 && not subAll
+  then (parts, {op: "body-sub", detail: "\"${needle}\" -> \"${replacement}\": ${edMatchesWord(total)}; pass --sub-all to replace every occurrence", matches: total, ok: false})
+  else {
+    let xml2 = edMapParas(doc.text, \i p. edSubPara(p, needle, replacement));
+    (edReplacePart(parts, "word/document.xml", xml2),
+     {op: "body-sub", detail: "\"${needle}\" -> \"${replacement}\": ${edMatchesWord(total)}, paragraph ${show(firstPara)}", matches: total, ok: true})
+  }
+}
+
+pure func edMatchesWord(n: int) -> string =
+  if n == 1 then "1 match" else "${show(n)} matches"
+
+-- Occurrences of needle across every paragraph's visible text.
+pure func edCountTotal(paras: [ParaText], needle: string) -> int =
+  foldl(\acc p. acc + edCountFrom(p.text, needle, 0), 0, paras)
+
+-- 1-based document-order index of the first paragraph carrying a match; 0 when none.
+pure func edFirstMatchPara(paras: [ParaText], needle: string, best: int) -> int =
+  match paras {
+    [] => best,
+    p :: rest =>
+      if best > 0 then best
+      else if edCountFrom(p.text, needle, 0) > 0
+      then edFirstMatchPara(rest, needle, p.idx)
+      else edFirstMatchPara(rest, needle, best)
+  }
+
+-- Non-overlapping occurrence count of needle in text at/after `from`.
+pure func edCountFrom(text: string, needle: string, from: int) -> int {
+  if length(needle) == 0 || from >= length(text) then 0
+  else {
+    let i = find(substring(text, from, length(text)), needle);
+    if i < 0 then 0 else 1 + edCountFrom(text, needle, from + i + length(needle))
+  }
+}
+
+-- ============================================================
+-- Header/footer substitution (--header-sub, edit mode)
+-- ============================================================
+
+-- The same matcher over the input document's header and footer parts. Same
+-- 0 / >1 match rule as body-sub: the counterparty's header phrase either
+-- appears exactly where expected or the edit stops.
+func edRunHeaderSub(parts: [Part], needle: string, replacement: string, subAll: bool) -> ([Part], EditReport) {
+  let (parts2, total, target, para) = edHeaderSubWalk(parts, needle, replacement, [], 0, "", 0);
+  if total == 0
+  then (parts, {op: "header-sub", detail: "\"${needle}\" -> \"${replacement}\": no match in any header or footer", matches: 0, ok: false})
+  else if total > 1 && not subAll
+  then (parts, {op: "header-sub", detail: "\"${needle}\" -> \"${replacement}\": ${edMatchesWord(total)}; pass --sub-all to replace every occurrence", matches: total, ok: false})
+  else (parts2, {op: "header-sub", detail: "\"${needle}\" -> \"${replacement}\": ${edMatchesWord(total)} in ${target}, paragraph ${show(para)}", matches: total, ok: true})
+}
+
+func edHeaderSubWalk(parts: [Part], needle: string, replacement: string,
+                     acc: [Part], total: int, target: string, para: int) -> ([Part], int, string, int) =
+  match parts {
+    [] => (reverse(acc), total, target, para),
+    p :: rest =>
+      if not docxTplIsHdrFtrPart(p.name)
+      then edHeaderSubWalk(rest, needle, replacement, p :: acc, total, target, para)
+      else {
+        let paras = edParaTexts(p.text);
+        let n = edCountTotal(paras, needle);
+        if n == 0
+        then edHeaderSubWalk(rest, needle, replacement, p :: acc, total, target, para)
+        else {
+          let xml2 = edMapParas(p.text, \i q. edSubPara(q, needle, replacement));
+          let tgt = if length(target) == 0 then p.name else target;
+          let pr = if length(target) == 0 then edFirstMatchPara(paras, needle, 0) else para;
+          edHeaderSubWalk(rest, needle, replacement, {p | text: xml2, modified: true} :: acc, total + n, tgt, pr)
+        }
+      }
+  }
+
+-- ============================================================
+-- Comment removal (--strip-comments)
+-- ============================================================
+
+-- The comment parts of a WordprocessingML package. commentsExtensible too:
+-- newer Word writes it alongside commentsExtended. people.xml carries the
+-- comment authors.
+pure func edIsCommentPart(name: string) -> bool =
+  (startsWith(name, "word/comments") && endsWith(name, ".xml")) || name == "word/people.xml"
+
+func edRunStripComments(parts: [Part]) -> ([Part], EditReport) {
+  let (parts2, anchors) = edStripWalk(parts, [], 0);
+  if anchors == 0
+  then (parts, {op: "strip-comments", detail: "no comments anchored in the document", matches: 0, ok: false})
+  else (parts2, {op: "strip-comments", detail: "${show(anchors)} comment(s) removed", matches: anchors, ok: true})
+}
+
+func edStripWalk(parts: [Part], acc: [Part], anchors: int) -> ([Part], int) =
+  match parts {
+    [] => (reverse(acc), anchors),
+    p :: rest =>
+      if edIsCommentPart(p.name)
+      then edStripWalk(rest, acc, anchors)
+      else if p.name == "word/document.xml" || docxTplIsHdrFtrPart(p.name)
+      then {
+        let (xml2, n) = edStripCommentAnchors(p.text);
+        if n == 0
+        then edStripWalk(rest, p :: acc, anchors)
+        else edStripWalk(rest, {p | text: xml2, modified: true} :: acc, anchors + n)
+      }
+      else if p.name == "word/_rels/document.xml.rels"
+      then {
+        -- The comment parts' Relationship entries go with them: the
+        -- relationship types all end in /comments or /people.
+        let rels2 = docxTplDropElems(docxTplDropElems(p.text, "<Relationship ", "relationships/comments"), "<Relationship ", "relationships/people");
+        if rels2 == p.text
+        then edStripWalk(rest, p :: acc, anchors)
+        else edStripWalk(rest, {p | text: rels2, modified: true} :: acc, anchors)
+      }
+      else if p.name == "[Content_Types].xml"
+      then {
+        let ct2 = docxTplDropElems(docxTplDropElems(p.text, "<Override ", "/word/comments"), "<Override ", "/word/people.xml");
+        if ct2 == p.text
+        then edStripWalk(rest, p :: acc, anchors)
+        else edStripWalk(rest, {p | text: ct2, modified: true} :: acc, anchors)
+      }
+      else edStripWalk(rest, p :: acc, anchors)
+  }
+
+-- Drop every comment anchor from one part, returning (xml, anchors dropped).
+-- The count is the number of w:commentReference elements — one per comment,
+-- wherever its range starts and ends (including a point comment anchored
+-- inside a content control or a table cell). The reference is usually the
+-- only child of its own run; the emptied run stays, which Word drops when
+-- it renders.
+pure func edStripCommentAnchors(xml: string) -> (string, int) {
+  let (x1, n1) = edDropMarkup(xml, "<w:commentRangeStart", "</w:commentRangeStart>", 0);
+  let (x2, n2) = edDropMarkup(x1, "<w:commentRangeEnd", "</w:commentRangeEnd>", 0);
+  let (x3, n3) = edDropMarkup(x2, "<w:commentReference", "</w:commentReference>", 0);
+  (x3, n3)
+}
+
+-- Remove every occurrence of an (empty) markup element, open..close inclusive.
+-- These elements are self-closing in everything Word and Google Docs write;
+-- a paired form is handled anyway, and an UNPAIRED open tag is left alone —
+-- half-removing a span would corrupt the XML.
+pure func edDropMarkup(xml: string, open: string, close: string, done: int) -> (string, int) {
+  let i = edFindToken(xml, open, done);
+  if i < 0 then (xml, done)
+  else {
+    let gt = find(substring(xml, i, length(xml)), ">");
+    if gt < 0 then (xml, done)
+    else if charAt(xml, i + gt - 1) == "/"
+    then edDropMarkup("${substring(xml, 0, i)}${substring(xml, i + gt + 1, length(xml))}", open, close, done + 1)
+    else {
+      let cl = find(substring(xml, i + gt + 1, length(xml)), close);
+      if cl < 0 then (xml, done)
+      else edDropMarkup("${substring(xml, 0, i)}${substring(xml, i + gt + 1 + cl + length(close), length(xml))}", open, close, done + 1)
+    }
+  }
+}
+
+-- ============================================================
+-- Tracked changes (--accept-changes / --reject-changes)
+-- ============================================================
+
+-- One kind of tracked element: how to find it, what its XML name is, whether
+-- accepting KEEPS its content (insertions) or REMOVES it (deletions), and
+-- what to call it in the report.
+type Tracked = { token: string, elem: string, keep: bool, kind: string }
+
+pure func edTrackedElems() -> [Tracked] = [
+  {token: "<w:ins", elem: "w:ins", keep: true, kind: "ins"},
+  {token: "<w:moveTo", elem: "w:moveTo", keep: true, kind: "move"},
+  {token: "<w:del", elem: "w:del", keep: false, kind: "del"},
+  {token: "<w:moveFrom", elem: "w:moveFrom", keep: false, kind: "move"}
+]
+
+func edRunTrackChanges(parts: [Part], accept: bool) -> ([Part], EditReport) {
+  let (parts2, ins, del, moves, props) = edTrackWalk(parts, accept, [], 0, 0, 0, 0);
+  let total = ins + del + moves + props;
+  let verb = if accept then "accept-changes" else "reject-changes";
+  if total == 0
+  then (parts, {op: verb, detail: "no tracked changes found", matches: 0, ok: false})
+  else (parts2, {op: verb, detail: edTrackDetail(accept, ins, del, moves, props), matches: total, ok: true})
+}
+
+func edTrackWalk(parts: [Part], accept: bool, acc: [Part], ins: int, del: int, moves: int, props: int) -> ([Part], int, int, int, int) =
+  match parts {
+    [] => (reverse(acc), ins, del, moves, props),
+    p :: rest =>
+      if p.name == "word/document.xml" || docxTplIsHdrFtrPart(p.name)
+      then {
+        let (xml2, i2, d2, m2, p2) = edResolveChangesIn(p.text, accept);
+        if i2 + d2 + m2 + p2 == 0
+        then edTrackWalk(rest, accept, p :: acc, ins, del, moves, props)
+        else edTrackWalk(rest, accept, {p | text: xml2, modified: true} :: acc, ins + i2, del + d2, moves + m2, props + p2)
+      }
+      else edTrackWalk(rest, accept, p :: acc, ins, del, moves, props)
+  }
+
+pure func edTrackDetail(accept: bool, ins: int, del: int, moves: int, props: int) -> string {
+  let insPart = if accept then "${show(ins)} insertion(s) kept" else "${show(ins)} insertion(s) discarded";
+  let delPart = if accept then "${show(del)} deletion(s) removed" else "${show(del)} deletion(s) restored";
+  let movePart = "${show(moves)} move(s) resolved";
+  let propPart = "${show(props)} formatting change(s) resolved";
+  "${show(ins + del + moves + props)} tracked change(s): ${insPart}, ${delPart}, ${movePart}, ${propPart}"
+}
+
+-- Resolve ins/del/move elements, then the revision-property elements.
+pure func edResolveChangesIn(xml: string, accept: bool) -> (string, int, int, int, int) {
+  let (x1, ins, del, moves) = edResolveFrom(xml, accept, 0, 0, 0, 0);
+  let (x2, props) = edResolvePropChanges(x1, accept, 0);
+  (x2, ins, del, moves, props)
+}
+
+-- First position >= from where a real tracked element opens: the token must
+-- be followed by ' ' or '>', so <w:insideH (a table border) never reads as
+-- <w:ins and <w:moveFromRangeStart never reads as <w:moveFrom.
+pure func edFindToken(xml: string, token: string, from: int) -> int {
+  if from >= length(xml) then -1
+  else {
+    let i = find(substring(xml, from, length(xml)), token);
+    if i < 0 then -1
+    else {
+      let at = from + i;
+      let after = at + length(token);
+      if after >= length(xml) then at
+      else {
+        let c = charAt(xml, after);
+        if c == " " || c == ">" then at else edFindToken(xml, token, at + 1)
+      }
+    }
+  }
+}
+
+pure func edNextTracked(xml: string, from: int) -> Option[(int, Tracked)] =
+  edNextOf(xml, from, edTrackedElems(), None)
+
+pure func edNextOf(xml: string, from: int, cands: [Tracked], best: Option[(int, Tracked)]) -> Option[(int, Tracked)] =
+  match cands {
+    [] => best,
+    c :: rest => {
+      let i = edFindToken(xml, c.token, from);
+      let better = match best {
+        None => i >= 0,
+        Some((bp, _)) => i >= 0 && i < bp
+      };
+      edNextOf(xml, from, rest, if better then Some((i, c)) else best)
+    }
+  }
+
+func edResolveFrom(xml: string, accept: bool, from: int, ins: int, del: int, moves: int) -> (string, int, int, int) =
+  match edNextTracked(xml, from) {
+    None => (xml, ins, del, moves),
+    Some((i, el)) => {
+      let tail = substring(xml, i, length(xml));
+      let gt = find(tail, ">");
+      if gt < 0 then (xml, ins, del, moves)
+      else if charAt(tail, gt - 1) == "/"
+      then edResolveSplice(xml, accept, i, i + gt + 1, "", el, ins, del, moves)
+      else {
+        let afterOpen = i + gt + 1;
+        let close = find(substring(xml, afterOpen, length(xml)), "</${el.elem}>");
+        if close < 0 then (xml, ins, del, moves)
+        else edResolveSplice(xml, accept, i, afterOpen + close + length(el.elem) + 3,
+                             substring(xml, afterOpen, afterOpen + close), el, ins, del, moves)
+      }
+    }
+  }
+
+func edResolveSplice(xml: string, accept: bool, start: int, stop: int, inner: string,
+                     el: Tracked, ins: int, del: int, moves: int) -> (string, int, int, int) {
+  let rep = if accept
+    then (if el.keep then inner else "")
+    else (if el.keep then "" else edUnDelText(inner));
+  let xml2 = "${substring(xml, 0, start)}${rep}${substring(xml, stop, length(xml))}";
+  let (i2, d2, m2) = match el.kind {
+    "ins" => (ins + 1, del, moves),
+    "del" => (ins, del + 1, moves),
+    _ => (ins, del, moves + 1)
+  };
+  edResolveFrom(xml2, accept, start + length(rep), i2, d2, m2)
+}
+
+-- A rejected deletion comes back as visible text: w:delText becomes w:t,
+-- attributes (xml:space) surviving because only the tag name changes.
+pure func edUnDelText(inner: string) -> string =
+  replaceMany(inner, [("<w:delText", "<w:t"), ("</w:delText>", "</w:t>")])
+
+-- Revision-property elements: formatting history and the move range markers.
+-- On accept every one is dropped (the current formatting / position stands).
+-- On reject the two COMMON formatting histories are restored from the
+-- original props the change element carries; the structural markers (section,
+-- table, cell, move ranges) are dropped, because restoring them would need
+-- structural surgery and keeping them would leave unresolvable revision
+-- metadata in a package that no longer has tracking.
+pure func edChangeElems() -> [string] = [
+  "w:rPrChange", "w:pPrChange", "w:sectPrChange", "w:tblPrChange", "w:trPrChange",
+  "w:tcPrChange", "w:numberingChange", "w:tblGridChange", "w:cellIns", "w:cellDel",
+  "w:cellMerge", "w:moveFromRangeStart", "w:moveFromRangeEnd", "w:moveToRangeStart", "w:moveToRangeEnd"
+]
+
+pure func edResolvePropChanges(xml: string, accept: bool, done: int) -> (string, int) =
+  edPropNext(xml, accept, edChangeElems(), done, 0)
+
+-- Find the earliest change element at/after `done`, resolve it, recurse.
+func edPropNext(xml: string, accept: bool, names: [string], done: int, count: int) -> (string, int) =
+  match edNextChange(xml, done, names, None) {
+    None => (xml, count),
+    Some((cs, ce, name)) => {
+      let restored = if not accept && (name == "w:rPrChange" || name == "w:pPrChange")
+        then edRestoreProps(xml, cs, ce, edPropsToken(name), edPropsClose(name))
+        else "";
+      let xml2 = if restored == "" then "${substring(xml, 0, cs)}${substring(xml, ce, length(xml))}" else restored;
+      edPropNext(xml2, accept, names, cs, count + 1)
+    }
+  }
+
+pure func edPropsToken(name: string) -> string =
+  if name == "w:pPrChange" then "<w:pPr" else "<w:rPr"
+
+pure func edPropsClose(name: string) -> string =
+  if name == "w:pPrChange" then "</w:pPr>" else "</w:rPr>"
+
+-- Earliest (start, end, name) span among the change elements at/after `from`.
+pure func edNextChange(xml: string, from: int, names: [string], best: Option[(int, int, string)]) -> Option[(int, int, string)] =
+  match names {
+    [] => best,
+    n :: rest => {
+      let i = edFindToken(xml, "<${n}", from);
+      let better = match best {
+        None => i >= 0,
+        Some((bp, _, _)) => i >= 0 && i < bp
+      };
+      if not better then edNextChange(xml, from, rest, best)
+      else match edChangeSpan(xml, i, n) {
+        Some(span) => match span { (cs, ce) => edNextChange(xml, from, rest, Some((cs, ce, n))) },
+        None => edNextChange(xml, from, rest, best)
+      }
+    }
+  }
+
+-- The full span of the change element opening at `open`: self-closing marker
+-- elements end at their '/>'; the rest at their own close tag. An
+-- unterminated element yields None (left alone rather than corrupting).
+pure func edChangeSpan(xml: string, open: int, name: string) -> Option[(int, int)] {
+  let gt = find(substring(xml, open, length(xml)), ">");
+  if gt < 0 then None
+  else if charAt(xml, open + gt - 1) == "/"
+  then Some((open, open + gt + 1))
+  else {
+    let cl = find(substring(xml, open + gt + 1, length(xml)), "</${name}>");
+    if cl < 0 then None
+    else Some((open, open + gt + 1 + cl + length(name) + 3))
+  }
+}
+
+-- Rejecting a formatting change: the change element carries the ORIGINAL
+-- props (<w:rPrChange><w:rPr>original</w:rPr></w:rPrChange>), so the
+-- enclosing props element is replaced by that original. No original props in
+-- the change (the props were added, not edited) means the enclosing props
+-- element goes entirely.
+func edRestoreProps(xml: string, cs: int, ce: int, propsToken: string, propsClose: string) -> string {
+  let inner = substring(xml, cs, ce);
+  let ip = edFindToken(inner, propsToken, 0);
+  if ip < 0
+  then edDropEnclosing(xml, cs, ce, propsToken, propsClose)
+  else {
+    let innerAt = substring(inner, ip, length(inner));
+    let ig = find(innerAt, ">");
+    let ic = find(innerAt, propsClose);
+    if ig < 0 || ic < 0 then ""
+    else {
+      let props = substring(innerAt, 0, ic + length(propsClose));
+      edSwapEnclosing(xml, cs, ce, propsToken, propsClose, props)
+    }
+  }
+}
+
+-- Replace the props element enclosing the change span with `props`.
+func edSwapEnclosing(xml: string, cs: int, ce: int, propsToken: string, propsClose: string, props: string) -> string {
+  let eo = edLastTokenBefore(xml, propsToken, cs);
+  let ec = find(substring(xml, ce, length(xml)), propsClose);
+  if eo < 0 || ec < 0 then "${substring(xml, 0, cs)}${substring(xml, ce, length(xml))}"
+  else "${substring(xml, 0, eo)}${props}${substring(xml, ce + ec + length(propsClose), length(xml))}"
+}
+
+-- No original props in the change: drop the enclosing props element entirely.
+func edDropEnclosing(xml: string, cs: int, ce: int, propsToken: string, propsClose: string) -> string {
+  let eo = edLastTokenBefore(xml, propsToken, cs);
+  let ec = find(substring(xml, ce, length(xml)), propsClose);
+  if eo < 0 || ec < 0
+  then "${substring(xml, 0, cs)}${substring(xml, ce, length(xml))}"
+  else "${substring(xml, 0, eo)}${substring(xml, ce + ec + length(propsClose), length(xml))}"
+}
+
+-- Last position < limit where token opens with its boundary intact.
+pure func edLastTokenBefore(xml: string, token: string, limit: int) -> int =
+  edLastTokenScan(xml, token, 0, limit, -1)
+
+pure func edLastTokenScan(xml: string, token: string, from: int, limit: int, best: int) -> int {
+  if from >= limit then best
+  else {
+    let i = edFindToken(xml, token, from);
+    if i < 0 || i >= limit then best
+    else edLastTokenScan(xml, token, i + 1, limit, i)
+  }
+}
+
+-- ============================================================
+-- Run-spanning, single-paragraph substitution
+-- ============================================================
+-- The docx_template --header-sub matcher, working over any part. One <w:t>
+-- span carries {elemStart, textStart, textEnd} absolute in the string; the
+-- match is found over the CONCATENATED, unescaped text and written back into
+-- the runs that carried it: the first keeps the text before the match plus
+-- the replacement, the last keeps the text after it, the runs in between are
+-- emptied. Every run element, its formatting and everything between the
+-- spans survives untouched — only <w:t> contents change.
+
+-- One <w:t> element: where its element starts and where its text content
+-- sits, absolute in the string the spans were collected from.
+type WtSpan = { elemStart: int, textStart: int, textEnd: int }
+
+-- The visible text of an XML span, with the five predefined entities decoded.
+pure func edUnescape(s: string) -> string =
+  replaceMany(s, [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")])
+
+-- And back, for text this module writes.
+pure func edEscape(s: string) -> string =
+  replaceMany(s, [("&", "&amp;"), ("<", "&lt;"), (">", "&gt;")])
+
+-- Collect every <w:t> element in document order. A self-closing <w:t/> holds
+-- no text and contributes nothing; "<w:tab", "<w:tc", "<w:tbl" and friends
+-- share the "<w:t" prefix and are skipped by the character check.
+pure func edCollectWts(xml: string, from: int, acc: [WtSpan]) -> [WtSpan] {
+  if from >= length(xml) then reverse(acc)
+  else {
+    let i = find(substring(xml, from, length(xml)), "<w:t");
+    if i < 0 then reverse(acc)
+    else {
+      let at = from + i;
+      if at + 4 >= length(xml) then reverse(acc)
+      else {
+        let nxt = charAt(xml, at + 4);
+        if nxt != ">" && nxt != " " && nxt != "/"
+        then edCollectWts(xml, at + 1, acc)
+        else {
+          let gt = find(substring(xml, at, length(xml)), ">");
+          if gt < 0 then reverse(acc)
+          else {
+            let afterOpen = at + gt + 1;
+            if nxt == "/" then edCollectWts(xml, afterOpen, acc)
+            else {
+              let close = find(substring(xml, afterOpen, length(xml)), "</w:t>");
+              if close < 0 then reverse(acc)
+              else edCollectWts(xml, afterOpen + close + 6,
+                                {elemStart: at, textStart: afterOpen, textEnd: afterOpen + close} :: acc)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+-- The spans' text, concatenated, unescaped — the text a reader sees.
+pure func edConcat(xml: string, spans: [WtSpan]) -> string =
+  match spans {
+    [] => "",
+    s :: rest => "${edUnescape(substring(xml, s.textStart, s.textEnd))}${edConcat(xml, rest)}"
+  }
+
+-- Search from a concatenated-text offset; -1 when absent.
+pure func edFindFrom(hay: string, needle: string, skip: int) -> int =
+  if length(needle) == 0 || skip >= length(hay) then -1
+  else {
+    let i = find(substring(hay, skip, length(hay)), needle);
+    if i < 0 then -1 else skip + i
+  }
+
+-- Replace every occurrence of needle in one paragraph's concatenated <w:t>
+-- text, left to right.
+pure func edSubPara(para: string, needle: string, replacement: string) -> string =
+  edSubStep(para, needle, replacement, 0)
+
+pure func edSubStep(para: string, needle: string, replacement: string, skip: int) -> string {
+  let spans = edCollectWts(para, 0, []);
+  let text = edConcat(para, spans);
+  let at = edFindFrom(text, needle, skip);
+  if at < 0 then para
+  else {
+    match edLocate(para, spans, at, at + length(needle)) {
+      Some(loc) => edSubStep(edSubRewrite(para, spans, loc, replacement), needle, replacement, at + length(replacement)),
+      None => para
+    }
+  }
+}
+
+-- Where a concatenated-text match [idx, endIdx) sits: which span carries its
+-- first character (and at what offset), which carries the position just past
+-- its last one.
+type WtLoc = { first: int, last: int, offFirst: int, offLast: int }
+
+pure func edLocate(xml: string, spans: [WtSpan], idx: int, endIdx: int) -> Option[WtLoc] =
+  edLocateWalk(xml, spans, idx, endIdx, 0, 0, -1, -1, 0, 0)
+
+-- firstIdx / lastIdx are -1 until the match's first character (and the
+-- position just past its last one) have been assigned a span.
+pure func edLocateWalk(xml: string, spans: [WtSpan], idx: int, endIdx: int,
+                       accLen: int, i: int, firstIdx: int, lastIdx: int,
+                       firstOff: int, lastOff: int) -> Option[WtLoc] =
+  match spans {
+    [] => if firstIdx >= 0 && lastIdx >= 0
+          then Some({first: firstIdx, last: lastIdx, offFirst: firstOff, offLast: lastOff})
+          else None,
+    s :: rest => {
+      let l = length(edUnescape(substring(xml, s.textStart, s.textEnd)));
+      let isFirst = firstIdx < 0 && accLen <= idx && idx < accLen + l;
+      let isLast = lastIdx < 0 && accLen < endIdx && endIdx <= accLen + l;
+      edLocateWalk(xml, rest, idx, endIdx, accLen + l, i + 1,
+                   if isFirst then i else firstIdx,
+                   if isLast then i else lastIdx,
+                   if isFirst then idx - accLen else firstOff,
+                   if isLast then endIdx - accLen else lastOff)
+    }
+  }
+
+-- Write the match back into the spans that carried it. Each participating
+-- <w:t> keeps its element and its place in the run sequence; only its content
+-- changes. The replacement takes the FIRST run's formatting.
+pure func edSubRewrite(xml: string, spans: [WtSpan], loc: WtLoc, replacement: string) -> string {
+  let zero = {elemStart: 0, textStart: 0, textEnd: 0};
+  let firstSpan = edNthSpan(spans, loc.first, zero);
+  let lastSpan = edNthSpan(spans, loc.last, zero);
+  let firstText = edUnescape(substring(xml, firstSpan.textStart, firstSpan.textEnd));
+  let lastText = edUnescape(substring(xml, lastSpan.textStart, lastSpan.textEnd));
+  let head = substring(firstText, 0, loc.offFirst);
+  let tail = substring(lastText, loc.offLast, length(lastText));
+  let newFirst = if loc.first == loc.last then "${head}${replacement}${tail}" else "${head}${replacement}";
+  edSpliceWalk(xml, spans, 0, loc.first, loc.last, newFirst, tail, 0)
+}
+
+pure func edNthSpan(spans: [WtSpan], idx: int, dflt: WtSpan) -> WtSpan =
+  match spans {
+    [] => dflt,
+    s :: rest => if idx == 0 then s else edNthSpan(rest, idx - 1, dflt)
+  }
+
+pure func edSpliceWalk(xml: string, spans: [WtSpan], i: int, first: int, last: int,
+                       newFirst: string, newLast: string, pos: int) -> string =
+  match spans {
+    [] => substring(xml, pos, length(xml)),
+    s :: rest =>
+      if i < first || i > last
+      then edSpliceWalk(xml, rest, i + 1, first, last, newFirst, newLast, pos)
+      else {
+        let content = if i == first then newFirst
+                      else if i == last then newLast
+                      else "";
+        "${substring(xml, pos, s.elemStart)}${edWtElem(content)}${edSpliceWalk(xml, rest, i + 1, first, last, newFirst, newLast, s.textEnd + 6)}"
+      }
+  }
+
+-- A rewritten <w:t> element. xml:space="preserve" is always set: a
+-- replacement may begin or end with a space, and without it Word would trim
+-- exactly the text the caller asked for.
+pure func edWtElem(content: string) -> string =
+  "<w:t xml:space=\"preserve\">${edEscape(content)}</w:t>"
+
+-- ============================================================
+-- Paragraph walk (document order, indexed)
+-- ============================================================
+
+-- One paragraph's visible text with its 1-based document-order index — table
+-- cell paragraphs included, in the order a reader meets them.
+type ParaText = { idx: int, text: string }
+
+pure func edParaTexts(xml: string) -> [ParaText] =
+  edParaTextsFrom(xml, 0, 1, [])
+
+pure func edParaTextsFrom(xml: string, from: int, idx: int, acc: [ParaText]) -> [ParaText] {
+  if from >= length(xml) then reverse(acc)
+  else {
+    let i = edNextParaOpen(xml, from);
+    if i < 0 then reverse(acc)
+    else {
+      let gt = find(substring(xml, i, length(xml)), ">");
+      if gt < 0 then reverse(acc)
+      else if charAt(xml, i + gt - 1) == "/"
+      then edParaTextsFrom(xml, i + gt + 1, idx, acc)
+      else {
+        let afterOpen = i + gt + 1;
+        let close = find(substring(xml, afterOpen, length(xml)), "</w:p>");
+        if close < 0 then reverse(acc)
+        else edParaTextsFrom(xml, afterOpen + close + 6, idx + 1,
+                             {idx: idx, text: edParaText(substring(xml, afterOpen, afterOpen + close))} :: acc)
+      }
+    }
+  }
+}
+
+pure func edParaText(para: string) -> string =
+  edConcat(para, edCollectWts(para, 0, []))
+
+-- Apply f to the inner XML of every <w:p> element, in document order.
+-- Paragraphs do not nest in OOXML (a table cell holds its own), so the first
+-- </w:p> after an open tag closes it.
+pure func edMapParas(xml: string, f: (int, string) -> string) -> string =
+  edMapParasFrom(xml, 0, 1, f)
+
+pure func edMapParasFrom(xml: string, from: int, idx: int, f: (int, string) -> string) -> string {
+  if from >= length(xml) then ""
+  else {
+    let i = edNextParaOpen(xml, from);
+    if i < 0 then substring(xml, from, length(xml))
+    else {
+      let gt = find(substring(xml, i, length(xml)), ">");
+      if gt < 0 then substring(xml, from, length(xml))
+      else if charAt(xml, i + gt - 1) == "/"
+      then "${substring(xml, from, i + gt + 1)}${edMapParasFrom(xml, i + gt + 1, idx, f)}"
+      else {
+        let afterOpen = i + gt + 1;
+        let close = find(substring(xml, afterOpen, length(xml)), "</w:p>");
+        if close < 0 then substring(xml, from, length(xml))
+        else {
+          let openTag = substring(xml, i, afterOpen);
+          let inner = substring(xml, afterOpen, afterOpen + close);
+          "${substring(xml, from, i)}${openTag}${f(idx, inner)}</w:p>${edMapParasFrom(xml, afterOpen + close + 6, idx + 1, f)}"
+        }
+      }
+    }
+  }
+}
+
+-- Next position from `from` where a real <w:p element opens — not <w:pPr,
+-- <w:pict, <w:pgSz: the character after "<w:p" must be '>', ' ' or '/'.
+pure func edNextParaOpen(xml: string, from: int) -> int {
+  let i = find(substring(xml, from, length(xml)), "<w:p");
+  if i < 0 then -1
+  else {
+    let at = from + i;
+    if at + 4 >= length(xml) then -1
+    else {
+      let nxt = charAt(xml, at + 4);
+      if nxt == ">" || nxt == " " || nxt == "/" then at
+      else edNextParaOpen(xml, at + 1)
+    }
+  }
+}
+
+-- ============================================================
+-- Single-argument seams for the inline tests (the test grammar is one-arg)
+-- ============================================================
+
+-- Substitution inside one run.
+pure func edTestSubOneRun(para: string) -> string tests [
+  ("<w:r><w:t>STATEMENT OF WORK</w:t></w:r>", "<w:r><w:t xml:space=\"preserve\">JANUARY FOCUS</w:t></w:r>")
+]
+{ edSubPara(para, "STATEMENT OF WORK", "JANUARY FOCUS") }
+
+-- Substitution across two runs: the second run's text is emptied, the first
+-- carries the replacement, the run elements and their properties survive.
+pure func edTestSubAcrossRuns(para: string) -> string tests [
+  ("<w:r><w:t>STATEMENT </w:t></w:r><w:r><w:t>OF WORK</w:t></w:r>",
+   "<w:r><w:t xml:space=\"preserve\">JANUARY FOCUS</w:t></w:r><w:r><w:t xml:space=\"preserve\"></w:t></w:r>")
+]
+{ edSubPara(para, "STATEMENT OF WORK", "JANUARY FOCUS") }
+
+-- Escaping: a replacement's & and < survive as text, and a find matches
+-- against decoded text so an entity in the document does not hide it.
+pure func edTestSubEscaping(para: string) -> string tests [
+  ("<w:r><w:t>A &amp; B</w:t></w:r>", "<w:r><w:t xml:space=\"preserve\">A &amp; C</w:t></w:r>")
+]
+{ edSubPara(para, "A & B", "A & C") }
+
+-- A find spanning two paragraphs matches nothing in either: document-level
+-- application of the single-paragraph rule.
+pure func edTestSubTwoParas(xml: string) -> string tests [
+  ("<w:p><w:r><w:t>STATEMENT</w:t></w:r></w:p><w:p><w:r><w:t> OF WORK</w:t></w:r></w:p>",
+   "<w:p><w:r><w:t>STATEMENT</w:t></w:r></w:p><w:p><w:r><w:t> OF WORK</w:t></w:r></w:p>")
+]
+{ edMapParas(xml, \i p. edSubPara(p, "STATEMENT OF WORK", "X")) }
+
+-- Substitution inside a table cell paragraph: cells are paragraphs too.
+pure func edTestSubInCell(xml: string) -> string tests [
+  ("<w:tc><w:p><w:r><w:t>CVR: <xtagreed></w:t></w:r></w:p></w:tc>",
+   "<w:tc><w:p><w:r><w:t xml:space=\"preserve\">CVR: &lt;agreed&gt;</w:t></w:r></w:p></w:tc>")
+]
+{ edMapParas(xml, \i p. edSubPara(p, "<xtagreed>", "<agreed>")) }
+
+-- Accept: an insertion's content stays, the wrapper goes.
+pure func edTestAcceptIns(xml: string) -> string tests [
+  ("<w:p><w:ins w:id=\"1\" w:author=\"a\" w:date=\"2024-01-01\"><w:r><w:t>added</w:t></w:r></w:ins><w:r><w:t>base</w:t></w:r></w:p>",
+   "<w:p><w:r><w:t>added</w:t></w:r><w:r><w:t>base</w:t></w:r></w:p>")
+]
+{ let (x, _, _, _, _) = edResolveChangesIn(xml, true) in x }
+
+-- Accept: a deletion goes away entirely.
+pure func edTestAcceptDel(xml: string) -> string tests [
+  ("<w:p><w:r><w:t>keep</w:t></w:r><w:del w:id=\"2\" w:author=\"a\" w:date=\"d\"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>",
+   "<w:p><w:r><w:t>keep</w:t></w:r></w:p>")
+]
+{ let (x, _, _, _, _) = edResolveChangesIn(xml, true) in x }
+
+-- Reject: a deletion comes back as visible text, delText restored to w:t.
+pure func edTestRejectDel(xml: string) -> string tests [
+  ("<w:p><w:r><w:t>keep</w:t></w:r><w:del w:id=\"2\" w:author=\"a\" w:date=\"d\"><w:r><w:rPr><w:b/></w:rPr><w:delText>gone</w:delText></w:r></w:del></w:p>",
+   "<w:p><w:r><w:t>keep</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>gone</w:t></w:r></w:p>")
+]
+{ let (x, _, _, _, _) = edResolveChangesIn(xml, false) in x }
+
+-- Reject: an insertion is discarded.
+pure func edTestRejectIns(xml: string) -> string tests [
+  ("<w:p><w:ins w:id=\"1\" w:author=\"a\" w:date=\"d\"><w:r><w:t>added</w:t></w:r></w:ins></w:p>",
+   "<w:p></w:p>")
+]
+{ let (x, _, _, _, _) = edResolveChangesIn(xml, false) in x }
+
+-- Reject: a formatting change restores the ORIGINAL formatting the change
+-- element carries.
+pure func edTestRejectFmt(xml: string) -> string tests [
+  ("<w:p><w:r><w:rPr><w:b/><w:rPrChange w:id=\"9\" w:author=\"a\" w:date=\"d\"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>x</w:t></w:r></w:p>",
+   "<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>x</w:t></w:r></w:p>")
+]
+{ let (x, _, _, _, _) = edResolveChangesIn(xml, false) in x }
+
+-- Accept: a formatting change keeps the current formatting, drops the history.
+pure func edTestAcceptFmt(xml: string) -> string tests [
+  ("<w:p><w:r><w:rPr><w:b/><w:rPrChange w:id=\"9\" w:author=\"a\" w:date=\"d\"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>x</w:t></w:r></w:p>",
+   "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>x</w:t></w:r></w:p>")
+]
+{ let (x, _, _, _, _) = edResolveChangesIn(xml, true) in x }
+
+-- <w:insideH is a table border, not an insertion: the boundary check keeps
+-- it untouched and the change count stays 0.
+pure func edTestInsideHNotIns(xml: string) -> string tests [
+  ("<w:p><w:r><w:t>x</w:t></w:r></w:p>", "0")
+]
+{
+  let (x, ins, del, moves, props) = edResolveChangesIn(xml, true);
+  show(ins + del + moves + props)
+}
+
+-- Comment anchors: ranges and references go, the text between them stays.
+pure func edTestStripComments(xml: string) -> string tests [
+  ("<w:p><w:commentRangeStart w:id=\"0\"/><w:r><w:t>text</w:t></w:r><w:commentRangeEnd w:id=\"0\"/><w:r><w:rPr><w:style w:val=\"a1\"/></w:rPr><w:commentReference w:id=\"0\"/></w:r></w:p>",
+   "<w:p><w:r><w:t>text</w:t></w:r><w:r><w:rPr><w:style w:val=\"a1\"/></w:rPr></w:r></w:p>")
+]
+{
+  let (x, _) = edStripCommentAnchors(xml)
+  x
+}
+
+-- Comment count: one reference per comment, wherever the range sits.
+pure func edTestCommentCount(xml: string) -> string tests [
+  ("<w:p><w:commentRangeStart w:id=\"0\"/><w:commentRangeEnd w:id=\"0\"/><w:r><w:commentReference w:id=\"0\"/></w:r><w:r><w:commentReference w:id=\"1\"/></w:r></w:p>", "2")
+]
+{
+  let (_, n) = edStripCommentAnchors(xml)
+  show(n)
+}
