@@ -1,0 +1,487 @@
+module docparse/services/anchors
+
+-- Citation anchors: stable block ids, source locations and character offsets
+-- for parse output.
+--
+-- WHY
+--
+-- Parse output is document.blocks: an ordered list of typed blocks with no id,
+-- no source location and no offset. A consumer can only cite by array position
+-- plus text match, which breaks the moment two blocks share text or the
+-- pipeline chunks or reorders. This module gives every citable piece of output
+-- a triple a citation store can keep for years:
+--
+--   (id, start, end)   — id is stable and deterministic; start/end are
+--                        character offsets into plainText, emitted alongside.
+--
+-- Each anchor also carries WHERE the text came from:
+--   part    — the source part. Parsers today splice headers, footers,
+--             footnotes and comments into one block list without tagging the
+--             part they came from, so block anchors say "document" and
+--             comment anchored spans say "comments". When parsers start
+--             tagging origin parts (word/document.xml, word/footnotes.xml,
+--             header1.xml, ppt/slides/slide3.xml, xl/worksheets/sheet2.xml)
+--             this field carries them with no schema change.
+--   path    — the structural path inside the part, built from indices only:
+--             "p[3]", "h[2]", "tbl[5]/tr[2]/tc[1]", "tbl[5]/th[0]",
+--             "ul[4]/li[1]", "chg[7]", "cmt[9]", "img[2]",
+--             "sec[1]/p[0]", and for the containers that name themselves
+--             "page[3]/p[0]" (PDF page sections), "sheet[Revenue]/tbl[0]/tr[1]/tc[2]"
+--             (XLSX) and "slide[3]/p[1]" (PPTX). Because every segment is an
+--             index (or a container's own name), the same file always
+--             produces the same paths, and two blocks with identical text
+--             never share one.
+--   blockIndex — the index of the enclosing TOP-LEVEL block in
+--             document.blocks (-1 for comment anchored spans, which point at
+--             text that lives in another block). Cells, list items and
+--             section children inherit their block's index.
+--
+-- DETERMINISM
+--
+-- id is "b_" + the first 16 hex chars of SHA-256(part ++ U+001F ++ path).
+-- SHA-256 is a pure builtin and every path segment is an index, so the same
+-- file parses to the same ids on every run, on every machine — a citation
+-- stored today resolves next year. The plainText renderer and the offsets are
+-- derived from the same walk, so substring(plainText, start, end) == text
+-- holds for every anchor (pinned by offsetsValid and the inline tests; the
+-- end-to-end two-run stability check is benchmarks/check_citation_anchors.py).
+--
+-- WHAT GETS AN ANCHOR
+--
+-- Every block (text, heading, table, list, image, audio, video, change, link,
+-- comment), every table cell (header cells as th, body cells as tc, merged
+-- continuation cells skipped — their content lives at the span origin), every
+-- list item, and every anchored comment's SPAN (the text the comment is
+-- about, located by its first occurrence in plainText — comment blocks carry
+-- the file's own comment id, which is the stable id the file already has).
+-- Sections contribute no text of their own; their children are anchored with
+-- the section as a path prefix.
+--
+-- CHARACTERS AND OFFSETS
+--
+-- Offsets are CHARACTER offsets into plainText (AILANG strings are unicode;
+-- length/substring/find all count characters), matching the JSON the CLI
+-- emits. plainText separates top-level blocks with a blank line ("\n\n"),
+-- table rows and list items with "\n", and table cells with " | ".
+--
+-- USAGE
+--
+--   Library:  anchorDocument(doc) -> {plainText, anchors}
+--   CLI:      DOCPARSE_ANCHORS=1 docparse contract.docx
+--             writes contract.docx.anchors.json beside the other sidecars
+--             (batch-safe, like DOCPARSE_DEEP / DOCPARSE_DOC_PROPERTIES).
+--
+-- OUT OF SCOPE HERE (documented, deliberately):
+--   * per-part part names (needs parsers to tag origin parts — the field is
+--     ready for it),
+--   * PDF page coordinates / bbox (needs a rendering step; page sections
+--     already give "page[N]/..." paths),
+--   * DOCX page numbers (same rendering caveat).
+
+import std/crypto (sha256Hex)
+import std/json (Json, encode, jo, ja, kv, js, jnum)
+import std/math (intToFloat)
+import std/string (length, substring, join, find, startsWith)
+import std/list (map, concat, reverse, foldl, enumerate, length as listLength)
+import docparse/types/document (
+  Block, ParsedDocument, TextBlock, HeadingBlock, TableBlock, TableCell,
+  ImageBlock, AudioBlock, VideoBlock, ListBlock, SectionBlock, ChangeBlock,
+  LinkBlock, CommentBlock, mkText, mkHeading, mkTable, mkList, mkAnchoredComment,
+  simpleCell, emptyMetadata
+)
+
+-- One citation anchor: a stable id for a piece of parse output, where it came
+-- from, and the exact (start, end) character span it covers in plainText.
+--   id         "b_" + 16 hex of sha256(part ++ U+001F ++ path); stable across runs
+--   part       source part: "document" for blocks, "comments" for comment spans
+--   path       structural path: "p[3]", "tbl[5]/tr[2]/tc[1]",
+--              "sheet[Q1]/tbl[0]/tr[1]/tc[2]"
+--   blockIndex enclosing top-level block index; -1 for comment anchored spans
+--   start/end  character span of `text` in plainText (end exclusive)
+--   text       the exact text the span covers
+export type CitationAnchor = {
+  id: string,
+  part: string,
+  path: string,
+  blockIndex: int,
+  start: int,
+  end: int,
+  text: string
+} deriving (Eq)
+
+-- The anchors sidecar: the whole-document plain text plus every anchor into it.
+-- A sentence-level citation is (anchor.id, anchor.start + sentenceStart,
+-- anchor.start + sentenceEnd) once the consumer splits anchor.text.
+export type AnchoredDocument = {
+  plainText: string,
+  anchors: [CitationAnchor]
+} deriving (Eq)
+
+-- The stable id: SHA-256 of part and path, truncated. U+001F separates part
+-- from path so "a"/"bc" and "ab"/"c" cannot collide.
+export pure func anchorId(part: string, path: string) -> string
+  ensures { startsWith(result, "b_") && length(result) == 18 }
+{
+  "b_${substring(sha256Hex("${part}\u{1f}${path}"), 0, 16)}"
+}
+
+-- The part block anchors live in. Parsers do not yet tag the OOXML part a
+-- block came from; when they do, this becomes the block's own part and the
+-- schema is already honest about it.
+pure func blockPart() -> string = "document"
+
+-- Internal accumulator: chunks joined once at the end (O(n) total, never a
+-- string "++" per block), anchors accumulated in reverse.
+--   chunks     the plain-text pieces, in reverse; joined once at the end
+--   total      characters emitted so far == length(plainText)
+--   anchorsRev final anchor order, reversed
+type Acc = {
+  chunks: [string],
+  total: int,
+  anchorsRev: [CitationAnchor]
+}
+
+pure func emptyAcc() -> Acc = {chunks: [], total: 0, anchorsRev: []}
+
+-- Append a text chunk with no anchor of its own (separators).
+pure func sep(acc: Acc, text: string) -> Acc =
+  if length(text) == 0 then acc
+  else {chunks: text :: acc.chunks, total: acc.total + length(text), anchorsRev: acc.anchorsRev}
+
+-- ---------------------------------------------------------------------------
+-- Per-block rendering: the block's plain-text contribution plus the sub-anchor
+-- spans (table cells, list items) as offsets RELATIVE to the contribution.
+-- ---------------------------------------------------------------------------
+
+-- A sub-anchor span, relative to its block's contribution.
+type Sub = {path: string, start: int, end: int, text: string}
+
+-- One rendered line of a contribution (a table row, a list item).
+type Line = {text: string, subs: [Sub]}
+
+-- The block's readable text as it appears in plainText. Deliberately short:
+-- media blocks are placeholders (their bytes are not citable text), changes
+-- and comments anchor to their own text, links to their visible text.
+pure func render(block: Block, path: string) -> {text: string, subs: [Sub]} =
+  match block {
+    TextBlock(b) => {text: b.text, subs: []},
+    HeadingBlock(b) => {text: b.text, subs: []},
+    LinkBlock(b) => {text: b.text, subs: []},
+    ChangeBlock(b) => {text: b.text, subs: []},
+    CommentBlock(b) => {text: b.text, subs: []},
+    ImageBlock(b) => {text: mediaPlaceholder("image", b.description), subs: []},
+    AudioBlock(b) => {text: mediaPlaceholder("audio", b.transcription), subs: []},
+    VideoBlock(b) => {text: mediaPlaceholder("video", b.description), subs: []},
+    ListBlock(b) => renderListItems(b.items, path, b.ordered),
+    TableBlock(b) => renderTableLines(b.rows, b.headers, path),
+    SectionBlock(_) => {text: "", subs: []}   -- sections are walked, never rendered
+  }
+
+pure func mediaPlaceholder(kind: string, label: string) -> string =
+  if length(label) > 0 then "[${kind}: ${label}]" else "[${kind}]"
+
+-- Join rendered lines with "\n", shifting each line's relative spans into
+-- contribution-relative offsets. Takes (index, line) pairs so the separator
+-- logic cannot drift from the offset arithmetic.
+pure func linesOf(lines: [(int, Line)], total: int, text: string, subs: [Sub]) -> {text: string, subs: [Sub]} =
+  match lines {
+    [] => {text: text, subs: subs},
+    p :: rest => {
+      let (i, l) = p;
+      let piece = if i == 0 then l.text else "\n${l.text}";
+      -- The line's own text starts at `total` for the first piece and one
+      -- character later for the rest (the "\n" separator belongs to the
+      -- piece, not to the line).
+      let base = if i == 0 then total else total + 1;
+      let shifted = map(\s. {s | start: s.start + base, end: s.end + base}, l.subs);
+      linesOf(rest, total + length(piece), "${text}${piece}", concat(subs, shifted))
+    }
+  }
+
+-- One table/list line: cells joined with " | ", a span for every cell that
+-- carries its own text. Merged continuation cells hold no content (it lives
+-- at the span origin) and get no anchor.
+pure func rowLine(cells: [TableCell], cellPath: string) -> Line =
+  rowCells(cells, 0, cellPath, "", [])
+
+pure func rowCells(cells: [TableCell], c: int, cellPath: string, acc: string, subs: [Sub]) -> Line =
+  match cells {
+    [] => {text: acc, subs: subs},
+    cell :: rest => {
+      let lead = if c == 0 then "" else " | ";
+      let at = length(acc) + length(lead);
+      let withSub =
+        if length(cell.text) > 0 && not cell.merged
+        then concat(subs, [{path: "${cellPath}[${show(c)}]", start: at, end: at + length(cell.text), text: cell.text}])
+        else subs;
+      rowCells(rest, c + 1, cellPath, "${acc}${lead}${cell.text}", withSub)
+    }
+  }
+
+pure func renderTableLines(rows: [[TableCell]], headers: [TableCell], path: string) -> {text: string, subs: [Sub]} {
+  let headerLines =
+    if listLength(headers) > 0 then [(0, rowLine(headers, "${path}/th"))] else [];
+  let rowLines = map(\p. let (r, row) = p in (r + 1, rowLine(row, "${path}/tr[${show(r)}]/tc")), enumerate(rows));
+  linesOf(concat(headerLines, rowLines), 0, "", [])
+}
+
+-- Item paths are always "li"; the block's own path (ol[i]/ul[i]) already says
+-- whether the list is ordered.
+pure func renderListItems(items: [string], path: string, ordered: bool) -> {text: string, subs: [Sub]} {
+  let lines = map(\p. let (j, item) = p in
+    (j, {text: item,
+         subs: if length(item) > 0
+               then [{path: "${path}/li[${show(j)}]", start: 0, end: length(item), text: item}]
+               else []}), enumerate(items));
+  linesOf(lines, 0, "", [])
+}
+
+-- The path segment for the block itself: kind letter + its index in the
+-- current container. Index-only (plus a container's own name for sheets,
+-- slides and PDF pages), so the same file always yields the same paths.
+pure func tagOf(block: Block) -> string =
+  match block {
+    TextBlock(_) => "p",
+    HeadingBlock(_) => "h",
+    TableBlock(_) => "tbl",
+    ListBlock(l) => if l.ordered then "ol" else "ul",
+    ImageBlock(_) => "img",
+    AudioBlock(_) => "audio",
+    VideoBlock(_) => "video",
+    ChangeBlock(_) => "chg",
+    LinkBlock(_) => "lnk",
+    CommentBlock(_) => "cmt",
+    SectionBlock(_) => "sec"
+  }
+
+-- Sections that name themselves address by their name (a sheet name, a slide
+-- number, a PDF page number); everything else by index.
+pure func sectionPath(kind: string, name: string, i: int) -> string =
+  if kind == "page-break" then "page[${name}]"
+  else if kind == "sheet" && length(name) > 0 then "sheet[${name}]"
+  else if kind == "slide" && length(name) > 0 then "slide[${name}]"
+  else "sec[${show(i)}]"
+
+-- ---------------------------------------------------------------------------
+-- The walk. `topIdx` is the enclosing TOP-LEVEL block index: at the top level
+-- (prefix "") the block's own index i is its own blockIndex; section children
+-- inherit their section's.
+-- ---------------------------------------------------------------------------
+
+pure func walk(blocks: [Block], i: int, prefix: string, topIdx: int, acc: Acc) -> Acc =
+  match blocks {
+    [] => acc,
+    b :: rest => walk(rest, i + 1, prefix, topIdx, emitBlock(b, i, prefix, topIdx, acc))
+  }
+
+pure func emitBlock(block: Block, i: int, prefix: string, topIdx: int, acc: Acc) -> Acc =
+  match block {
+    SectionBlock(s) =>
+      walk(s.blocks, 0, "${prefix}${sectionPath(s.kind, s.name, i)}/",
+           if length(prefix) == 0 then i else topIdx, acc),
+    _ => {
+      let mine = if length(prefix) == 0 then i else topIdx;
+      let path = "${prefix}${tagOf(block)}[${show(i)}]";
+      let r = render(block, path);
+      let start = acc.total;
+      -- The block anchor first, then its sub-anchors, in final order. These
+      -- are consed in REVERSE (anchorsRev), hence the reversed subs first.
+      let blockAnchor =
+        if length(r.text) > 0
+        then [{id: anchorId(blockPart(), path), part: blockPart(), path: path,
+               blockIndex: mine, start: start, end: start + length(r.text), text: r.text}]
+        else [];
+      let subs = map(toAnchor(acc.total, mine), r.subs);
+      let acc1 = sep(acc, r.text);
+      let acc2 = {acc1 | anchorsRev: concat(reverse(subs), concat(blockAnchor, acc1.anchorsRev))};
+      sep(acc2, "\n\n")
+    }
+  }
+
+-- Turn a contribution-relative Sub into a document-relative CitationAnchor.
+pure func toAnchor(base: int, mine: int) -> Sub -> CitationAnchor =
+  \s. {id: anchorId(blockPart(), s.path), part: blockPart(), path: s.path,
+       blockIndex: mine, start: base + s.start, end: base + s.end, text: s.text}
+
+-- ---------------------------------------------------------------------------
+-- Comment anchored spans. A CommentBlock already carries the file's own
+-- comment id (stable, from word/comments.xml) and the exact text it
+-- annotates; the span is located by its first occurrence in plainText and
+-- anchored in the same (id, start, end) terms as everything else. An anchor
+-- text that does not appear verbatim contributes nothing rather than a guess.
+-- ---------------------------------------------------------------------------
+
+pure func commentSpanAnchors(blocks: [Block], plainText: string) -> [CitationAnchor] =
+  match blocks {
+    [] => [],
+    b :: rest => concat(commentSpan(b, plainText), commentSpanAnchors(rest, plainText))
+  }
+
+pure func commentSpan(block: Block, plainText: string) -> [CitationAnchor] =
+  match block {
+    CommentBlock(c) =>
+      if c.anchored && length(c.id) > 0 && length(c.anchorText) > 0 then {
+        let pos = find(plainText, c.anchorText);
+        if pos >= 0
+        then [{id: anchorId("comments", "comment[${c.id}]"),
+               part: "comments", path: "comment[${c.id}]", blockIndex: 0 - 1,
+               start: pos, end: pos + length(c.anchorText), text: c.anchorText}]
+        else []
+      }
+      else [],
+    SectionBlock(s) => commentSpanAnchors(s.blocks, plainText),
+    _ => []
+  }
+
+-- ---------------------------------------------------------------------------
+-- Public entry points
+-- ---------------------------------------------------------------------------
+
+-- Anchor a parsed document: the plain text and every citation anchor into it,
+-- in document order (blocks first, then comment anchored spans).
+export pure func anchorDocument(doc: ParsedDocument) -> AnchoredDocument = {
+  let walked = walk(doc.blocks, 0, "", 0, emptyAcc());
+  let text = join("", reverse(walked.chunks));
+  {plainText: text, anchors: concat(reverse(walked.anchorsRev), commentSpanAnchors(doc.blocks, text))}
+}
+
+-- Just the whole-document plain text (same rendering the offsets point into).
+export pure func plainTextOf(doc: ParsedDocument) -> string =
+  anchorDocument(doc).plainText
+
+-- ---------------------------------------------------------------------------
+-- Checks — used by the inline tests below, exported for consumers and for
+-- benchmarks/check_citation_anchors.py's contract.
+-- ---------------------------------------------------------------------------
+
+-- No two anchors share an id.
+export pure func uniqueIds(anchors: [CitationAnchor]) -> bool =
+  match anchors {
+    [] => true,
+    a :: rest => not anyIdEq(a.id, rest) && uniqueIds(rest)
+  }
+
+pure func anyIdEq(id: string, anchors: [CitationAnchor]) -> bool =
+  match anchors {
+    [] => false,
+    a :: rest => a.id == id || anyIdEq(id, rest)
+  }
+
+-- Every anchor's span really is its text inside plainText, in bounds.
+export pure func offsetsValid(ad: AnchoredDocument) -> bool =
+  foldl(\ok a. ok && offsetValid(ad, a), true, ad.anchors)
+
+pure func offsetValid(ad: AnchoredDocument, a: CitationAnchor) -> bool =
+  a.start >= 0 && a.end >= a.start && a.end <= length(ad.plainText)
+  && substring(ad.plainText, a.start, a.end) == a.text
+
+-- Two runs over the same document agree exactly (pure determinism pin; the
+-- cross-process check is benchmarks/check_citation_anchors.py).
+export pure func idsStable(doc: ParsedDocument) -> bool =
+  anchorDocument(doc) == anchorDocument(doc)
+
+-- ---------------------------------------------------------------------------
+-- JSON — the sidecar the CLI writes with DOCPARSE_ANCHORS=1.
+-- ---------------------------------------------------------------------------
+
+export pure func anchorToJson(a: CitationAnchor) -> Json =
+  jo([
+    kv("id", js(a.id)),
+    kv("part", js(a.part)),
+    kv("path", js(a.path)),
+    kv("blockIndex", jnum(intToFloat(a.blockIndex))),
+    kv("start", jnum(intToFloat(a.start))),
+    kv("end", jnum(intToFloat(a.end))),
+    kv("text", js(a.text))
+  ])
+
+export pure func anchorsDocToJson(ad: AnchoredDocument) -> Json =
+  jo([
+    kv("plainText", js(ad.plainText)),
+    kv("anchors", ja(map(anchorToJson, ad.anchors)))
+  ])
+
+-- The exact bytes of the .anchors.json sidecar.
+export pure func renderAnchorsJson(doc: ParsedDocument) -> string =
+  encode(anchorsDocToJson(anchorDocument(doc)))
+
+-- ---------------------------------------------------------------------------
+-- Tests (pure; run with `ailang test`). Duplicate texts everywhere on
+-- purpose: two identical paragraphs, a table whose cells repeat, a list whose
+-- items repeat — the shapes that break position+text-match citation.
+-- ---------------------------------------------------------------------------
+
+pure func sampleDoc() -> ParsedDocument = {
+  format: "docx",
+  filename: "sample.docx",
+  metadata: emptyMetadata(),
+  blocks: [
+    mkText("The fee is due.", "normal", 0),
+    mkText("The fee is due.", "normal", 0),
+    mkHeading("Terms", 1),
+    mkTable([[simpleCell("10,000"), simpleCell("10,000")]],
+            [simpleCell("Amount"), simpleCell("Amount")]),
+    mkList(["review clause", "review clause"], false),
+    mkAnchoredComment("c1", "Daneel", "2026-01-01T00:00:00Z", "check this",
+                      "The fee is due.", "range", 0, "", true)
+  ]
+}
+
+pure func hasPath(anchors: [CitationAnchor], path: string) -> bool =
+  match anchors {
+    [] => false,
+    a :: rest => a.path == path || hasPath(rest, path)
+  }
+
+-- Uniqueness, stability and offset consistency in one pin: the contract every
+-- consumer of the triple relies on.
+pure func testAnchorsUniqueStableOffsets() -> bool
+  tests [((), true)]
+{
+  let ad = anchorDocument(sampleDoc());
+  uniqueIds(ad.anchors) && offsetsValid(ad) && idsStable(sampleDoc())
+}
+
+-- Two identical paragraphs must not share a citation id (p[0] vs p[1]).
+pure func testDuplicateTextGetsDistinctIds() -> bool
+  tests [((), true)]
+{
+  match anchorDocument(sampleDoc()).anchors {
+    a :: b :: _ => a.text == b.text && a.id != b.id && a.path != b.path,
+    _ => false
+  }
+}
+
+-- Cells (th/tc), list items and the comment span all carry anchors.
+pure func testCellItemAndCommentSpans() -> bool
+  tests [((), true)]
+{
+  let ad = anchorDocument(sampleDoc());
+  hasPath(ad.anchors, "tbl[3]/th[0]")
+    && hasPath(ad.anchors, "tbl[3]/th[1]")
+    && hasPath(ad.anchors, "tbl[3]/tr[0]/tc[0]")
+    && hasPath(ad.anchors, "tbl[3]/tr[0]/tc[1]")
+    && hasPath(ad.anchors, "ul[4]/li[0]")
+    && hasPath(ad.anchors, "ul[4]/li[1]")
+    && hasPath(ad.anchors, "cmt[5]")
+    && hasPath(ad.anchors, "comment[c1]")
+}
+
+-- anchorId is deterministic and separates part from path.
+pure func testAnchorIdDeterministic() -> bool
+  tests [((), true)]
+{
+  anchorId("a", "p[0]") == anchorId("a", "p[0]")
+    && anchorId("a", "p[0]") != anchorId("a", "p[1]")
+    && anchorId("a", "p[0]") != anchorId("b", "p[0]")
+    && anchorId("document", "x") != anchorId("comments", "x")
+}
+
+-- The plain text rendering puts blocks on their own paragraphs, rows on their
+-- own lines and cells between " | " — the layout the offsets point into.
+pure func testPlainTextShape() -> bool
+  tests [((), true)]
+{
+  plainTextOf(sampleDoc())
+    == "The fee is due.\n\nThe fee is due.\n\nTerms\n\nAmount | Amount\n10,000 | 10,000\n\nreview clause\nreview clause\n\ncheck this\n\n"
+}

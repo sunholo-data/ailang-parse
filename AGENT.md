@@ -190,6 +190,53 @@ All formats return the same block structure:
 | `Link` | Hyperlink with text, href and title |
 | `Comment` | Review comment with author, date, anchor and thread parent |
 
+## Citation anchors: stable block ids + character offsets
+
+Parse output is an ordered block list, which only supports citation by array
+position plus text match — broken by duplicate text, chunking or reordering.
+The anchors sidecar gives every citable piece of output a stable triple,
+`(id, start, end)`, plus where it came from:
+
+- `id` — `b_` + 16 hex chars of SHA-256(part + path). Deterministic across
+  runs and machines, so a citation stored today resolves next year.
+- `path` — structural path built from indices only: `p[3]`, `h[2]`,
+  `tbl[5]/tr[2]/tc[1]` (header cells `th`), `ul[4]/li[1]`, `chg[7]`, `cmt[9]`,
+  `img[2]`, `sec[1]/p[0]`, and for self-naming containers `page[3]/p[0]`
+  (PDF page sections), `sheet[Revenue]/tbl[0]/tr[1]/tc[2]` (XLSX),
+  `slide[3]/p[1]` (PPTX). Two blocks with identical text never share a path.
+- `start`/`end` — character offsets into `plainText`, a whole-document plain
+  text rendering emitted in the same file; a sentence-level citation is
+  `(block id, start, end)`.
+- `part` — the source part: `"document"` for blocks, `"comments"` for
+  comment anchored spans. Parsers do not yet tag which OOXML part a block
+  came from (word/document.xml vs word/footnotes.xml vs header1.xml); when
+  they do, this field carries it with no schema change.
+- `blockIndex` — the enclosing top-level block in `document.blocks`
+  (cells/list items/section children inherit it; comment spans use -1).
+
+Every block, table cell, list item and comment gets an anchor; anchored
+comments also get a span anchor (`comment[<file's own comment id>]`).
+Merged continuation cells are skipped — their content lives at the span
+origin. Out of scope (documented, deliberate): per-block OOXML part names
+(needs parsers to tag origin parts), PDF bboxes and DOCX page numbers (both
+need a rendering step; PDF pages already get `page[N]/...` paths).
+
+```bash
+DOCPARSE_ANCHORS=1 docparse contract.docx
+# writes contract.docx.anchors.json beside the other sidecars:
+# {"plainText": "...", "anchors": [{"id", "part", "path", "blockIndex",
+#                                   "start", "end", "text"}, ...]}
+```
+
+Batch-safe like `DOCPARSE_DEEP`; off by default so the primary JSON stays
+byte-identical for every golden file and SDK. From a package, the same thing
+programmatically: `import pkg/sunholo/ailang_parse/services/anchors
+(anchorDocument, renderAnchorsJson)` — `anchorDocument(doc)` returns
+`{plainText, anchors}` pure and deterministic. `uniqueIds`, `offsetsValid`
+and `idsStable` are exported checks; `benchmarks/check_citation_anchors.py`
+is the OfficeDocBench-style gate (unique ids, spans match plainText,
+byte-identical across two CLI runs).
+
 ## Authoring comments and track changes from the CLI
 
 `Change` and `Comment` blocks have always been part of the parse schema; two

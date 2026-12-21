@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Citation Anchors — AILANG Parse</title>
+<link rel="icon" type="image/svg+xml" href="img/docparse-logo.svg">
+<meta name="description" content="Stable block ids, source paths and character offsets for parse output. Every block, table cell and list item gets a citation anchor that resolves across runs, so an extracted fact can always be linked back to its source.">
+<meta property="og:title" content="Citation Anchors — AILANG Parse">
+<meta property="og:description" content="Stable block ids, source paths and character offsets for parse output. Every block, table cell and list item gets a citation anchor that resolves across runs.">
+<meta property="og:type" content="website">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=Instrument+Sans:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,800&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/design-system.css">
+<link rel="stylesheet" href="css/docparse.css">
+<link rel="stylesheet" href="css/prism.css">
+<link rel="stylesheet" href="css/docs-layout.css">
+<link rel="stylesheet" href="css/components.css">
+<!-- nav:ld -->
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "AILANG Parse", "item": "https://www.sunholo.com/ailang-parse/"}, {"@type": "ListItem", "position": 2, "name": "Docs", "item": "https://www.sunholo.com/ailang-parse/docs.html"}, {"@type": "ListItem", "position": 3, "name": "Citation Anchors", "item": "https://www.sunholo.com/ailang-parse/citations.html"}]}</script>
+<!-- /nav:ld -->
+
+</head>
+<body>
+
+<div id="header-mount"></div>
+
+<div class="page">
+
+<!-- nav:crumbs -->
+  <nav class="dp-crumbs" aria-label="Breadcrumb"><a href="docs.html">Docs</a><span aria-hidden="true">&rsaquo;</span><a href="docs.html#extract">Extract</a><span aria-hidden="true">&rsaquo;</span><span aria-current="page">Citation Anchors</span></nav>
+<!-- /nav:crumbs -->
+
+  <section class="hero" style="margin-bottom:32px">
+    <h1 class="reveal"><span class="dp-accent">Citation</span> Anchors</h1>
+    <p class="subtitle reveal reveal-delay-1">Every block gets a stable id, a source path and a character span — so a citation stored today resolves next year.</p>
+  </section>
+
+  <div class="dp-docs-layout">
+
+    <!-- Sidebar ToC -->
+    <aside class="dp-docs-sidebar reveal">
+      <nav>
+        <a href="#problem" class="active">The Problem</a>
+        <a href="#schema">The Schema</a>
+        <a href="#stability">Why The Ids Are Stable</a>
+        <a href="#example">Example Output</a>
+        <a href="#try-it">Try It</a>
+        <a href="#limits">Scope &amp; Limits</a>
+      </nav>
+    </aside>
+
+    <!-- Content -->
+    <main class="dp-docs-content">
+
+      <p class="dp-lede"><strong>Parse output you can cite.</strong> AILANG Parse returns <code>document.blocks</code>, an ordered list of typed blocks. Without anchors, the only way to cite one is array position plus text match &mdash; which breaks the moment two blocks share text or the pipeline chunks or reorders. The anchors sidecar gives every block, table cell and list item a stable <code>(id, start, end)</code> triple plus the structural path it came from.</p>
+
+      <h2 id="problem">The Problem</h2>
+      <p>A legal or compliance pipeline needs every extracted fact linked to its source, and a citation UI needs to highlight the sentence a claim came from. Block position is not an identity: two paragraphs can carry the same words (&ldquo;The fee is due.&rdquo;), a workbook repeats values across cells, and any chunking or reordering step silently invalidates positional references.</p>
+      <p>What a citation needs is an identity that does not depend on where the block happens to sit today. That is what the anchors sidecar adds &mdash; alongside the parse output, never instead of it.</p>
+
+      <h2 id="schema">The Schema</h2>
+      <p>Run with <code>DOCPARSE_ANCHORS=1</code> (batch-safe, like <code>DOCPARSE_DEEP</code>) and the parse writes a <code>.anchors.json</code> sidecar beside the usual JSON and Markdown:</p>
+      <pre><code class="language-json">{
+  "plainText": "The fee is due.\n\nThe fee is due.\n\n...",
+  "anchors": [
+    {"id": "b_3f9c2ab81d04e7aa", "part": "document", "path": "p[0]",
+     "blockIndex": 0, "start": 0, "end": 15, "text": "The fee is due."},
+    {"id": "b_8a17d2c4b6e09f31", "part": "document", "path": "p[1]",
+     "blockIndex": 1, "start": 17, "end": 32, "text": "The fee is due."},
+    {"id": "b_5cc0d91a2f7b4e88", "part": "document", "path": "tbl[3]/tr[0]/tc[1]",
+     "blockIndex": 3, "start": 66, "end": 72, "text": "10,000"}
+  ]
+}</code></pre>
+      <table class="dp-config-table" style="margin-top:16px">
+        <thead>
+          <tr><th>Field</th><th>Meaning</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>id</code></td><td><code>b_</code> + 16 hex chars of SHA&#8209;256(part + path). Deterministic across runs and machines.</td></tr>
+          <tr><td><code>part</code></td><td>The source part: <code>"document"</code> for blocks, <code>"comments"</code> for comment anchored spans.</td></tr>
+          <tr><td><code>path</code></td><td>Structural path, indices only: <code>p[3]</code>, <code>h[2]</code>, <code>tbl[5]/tr[2]/tc[1]</code> (header cells <code>th</code>), <code>ul[4]/li[1]</code>, <code>chg[7]</code>, <code>cmt[9]</code>, <code>img[2]</code>, <code>sec[1]/p[0]</code>. Self-naming containers address by name: <code>page[3]/p[0]</code> (PDF pages), <code>sheet[Revenue]/tbl[0]/tr[1]/tc[2]</code> (XLSX), <code>slide[3]/p[1]</code> (PPTX).</td></tr>
+          <tr><td><code>blockIndex</code></td><td>The enclosing top-level block in <code>document.blocks</code>. Cells, list items and section children inherit it; comment spans use <code>-1</code>.</td></tr>
+          <tr><td><code>start</code>, <code>end</code></td><td>Character offsets into <code>plainText</code> (end exclusive). <code>substring(plainText, start, end) == text</code> holds for every anchor.</td></tr>
+          <tr><td><code>text</code></td><td>The exact text the span covers.</td></tr>
+        </tbody>
+      </table>
+      <p>Every block gets an anchor, and so does every table cell (merged continuation cells are skipped &mdash; their content lives at the span origin), every list item, and every anchored comment: the comment&rsquo;s annotated text is located in <code>plainText</code> and anchored as <code>comment[&lt;the file&rsquo;s own comment id&gt;]</code>, so a comment and the clause it is about are citable in the same terms. A sentence-level citation is <code>(anchor.id, anchor.start + sentenceStart, anchor.start + sentenceEnd)</code> once you split <code>anchor.text</code>.</p>
+
+      <h2 id="stability">Why The Ids Are Stable</h2>
+      <p>Each path segment is an index (or a container&rsquo;s own name), and the id hashes the part and path &mdash; never the text, never the position alone. The same file therefore parses to the same ids on every run, on every machine, even where two blocks carry identical text: the two <code>p[0]</code> and <code>p[1]</code> paragraphs above share their words but never their id.</p>
+      <p>The contract is enforced, not promised: <code>uniqueIds</code>, <code>offsetsValid</code> and <code>idsStable</code> are exported, pinned by the package&rsquo;s own tests, and <code>benchmarks/check_citation_anchors.py</code> is the OfficeDocBench-style gate that runs the CLI twice per fixture and requires byte-identical, unique, in-bounds anchors whose spans match <code>plainText</code>.</p>
+
+      <h2 id="example">Example Output</h2>
+      <p>A 30-page contract parses to ~218 blocks; with <code>DOCPARSE_ANCHORS=1</code> each one is addressable:</p>
+      <pre><code class="language-bash">DOCPARSE_ANCHORS=1 docparse contract.docx --output-dir parsed/</code></pre>
+      <p>Store <code>{"id": "b_3f9c2ab81d04e7aa", "start": 4, "end": 15}</code> for the sentence &ldquo;fee is due.&rdquo; and re-parse the file in five years: the same id resolves to the same block and the same characters.</p>
+
+      <h2 id="try-it">Try It From A Package</h2>
+      <p>The same anchors are available programmatically, pure and deterministic:</p>
+      <pre><code class="language-ailang">import pkg/sunholo/ailang_parse/services/anchors (anchorDocument, renderAnchorsJson)
+
+func citations(doc: ParsedDocument) -> string =
+  renderAnchorsJson(doc)   -- the exact bytes of the .anchors.json sidecar</code></pre>
+
+      <h2 id="limits">Scope &amp; Limits</h2>
+      <p>Deliberate, documented limits of this version:</p>
+      <ul>
+        <li><strong>Per-block part names.</strong> Parsers splice headers, footers, footnotes and comments into one block list without tagging the OOXML part each came from, so block anchors say <code>"document"</code>. When parsers start tagging origin parts (<code>word/document.xml</code>, <code>word/footnotes.xml</code>, <code>header1.xml</code>, <code>ppt/slides/slide3.xml</code>, <code>xl/worksheets/sheet2.xml</code>), the field carries them with no schema change.</li>
+        <li><strong>PDF bboxes and DOCX page numbers</strong> need a rendering step and are out of scope; PDF pages already give <code>page[N]/...</code> paths.</li>
+      </ul>
+
+      <aside class="dp-related">
+        <h3>Related</h3>
+        <div class="dp-related-links">
+          <a href="comments.html">Comment Extraction</a>
+          <a href="track-changes.html">Track Changes</a>
+          <a href="chunking.html">Chunking</a>
+        </div>
+        <p class="dp-related-all"><a href="docs.html">All documentation &rarr;</a></p>
+      </aside>
+
+    </main>
+  </div>
+
+  <div id="footer-mount"></div>
+
+</div>
+
+<script src="js/site-data.js"></script>
+<script src="js/components.js"></script>
+<script src="js/prism.min.js"></script>
+<script src="js/prism-ailang.js"></script>
+</body>
+</html>

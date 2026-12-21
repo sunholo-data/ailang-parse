@@ -33,6 +33,7 @@ import docparse/services/odt_parser (parseOdt, parseOdtMetadata, parseOdtHeaders
 import docparse/services/odp_parser (parseOdp, parseOdpMetadata)
 import docparse/services/ods_parser (parseOds, parseOdsMetadata)
 import docparse/services/output_formatter (formatResult)
+import docparse/services/anchors (renderAnchorsJson)
 import docparse/services/console_report (printSummary, printBlocks)
 import docparse/services/markdown_writer (renderMarkdown)
 import docparse/services/eval (evalMain, evalNormalizeJson, evalJaccard, evalComputeScore)
@@ -862,6 +863,18 @@ func writeOutputs(doc: ParsedDocument, result: ExtractionResult, outDir: string,
     let mdPath = "${outDir}/${basename}.md";
     writeFile(mdPath, markdown);
     println("Markdown output written to ${mdPath}")
+  } else ();
+
+  -- Citation anchors sidecar (DOCPARSE_ANCHORS=1): stable block ids, source
+  -- paths and character offsets (docparse/services/anchors), so a citation
+  -- stored today resolves next year. Opt-in and batch-safe like
+  -- DOCPARSE_DEEP / DOCPARSE_DOC_PROPERTIES, and written ONLY on request so
+  -- the default JSON stays byte-identical for every golden file, SDK and
+  -- hosted-API contract.
+  if length(outDir) > 0 && getEnvOr("DOCPARSE_ANCHORS", "") == "1" then {
+    let anchorsPath = "${outDir}/${basename}.anchors.json";
+    writeFile(anchorsPath, renderAnchorsJson(doc));
+    println("Citation anchors written to ${anchorsPath}")
   } else ();
 
   -- Optional: format conversion
