@@ -9,9 +9,36 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
-## Unreleased
+## [v0.74.0](https://github.com/sunholo-data/ailang-parse/compare/v0.73.0...v0.74.0) — 2026-12-21
 
-**Requires AILANG >= 1.0.0** (unchanged). XFA PDF forms — the dynamic forms only Adobe Reader opens (insurer, pension, bank and government forms) — are read and filled. Design: [v0_74_0_xfa_forms.md](design_docs/planned/v0_74_0/v0_74_0_xfa_forms.md). New modules: `docparse/services/pdf_xfa`, `pdf_xfa_fill`, `xfa_cli`.
+**Requires AILANG >= 1.1.0** (bumped from `>=1.0.0` for `sunholo/external_backend@0.2.1` 3-arg `std/process.Timeout`). Citation anchors across core/CLI/API/MCP/SDKs, local in-place DOCX editing, document properties, embedded documents, XFA PDF forms, batch memory limits (`--max-memory 384MB`), and law-firm-ready Apache-2.0 licensing under Holosun ApS.
+
+### Citation Anchors (#242)
+- **Deterministic stable block IDs (`blk_<12-hex>`)** computed via `std/crypto.sha256Hex` over `part + "#" + path` in new pure module `docparse/services/citation_anchors.ail` — identical across runs of the same file.
+- **Format-aware source locations (`source: {part, path, page?}`)** across DOCX (`word/document.xml`, `word/header.xml`, `word/footer.xml`, `word/footnotes.xml`, `word/endnotes.xml`, `word/comments.xml`), PPTX (`ppt/slides/slideN.xml`), XLSX (`xl/worksheets/sheetN.xml` with Excel A1 refs like `sheet[1]!B7`), PDF (`page[P]/b[I]`, `page`), ODF (`content.xml`), and all other formats.
+- **Canonical whole-document `document.plainText` and Unicode code-point `(charStart, charEnd)` offsets** on every block, table cell, and list item (`itemAnchors`), so any sentence-level citation is a `(blockId, charStart, charEnd)` triple slicing `plainText`.
+- **Comments and tracked changes:** `CommentBlock` keeps `id` for `parentId` threading and adds `blockId`, `anchorBlockId`, `anchorCharStart`, `anchorCharEnd`.
+- **Full surface parity:** emitted by CLI, hosted REST API, and MCP (`output_formatter.ail`), typed across all 4 client SDKs (Go, JS/TS, Python, R — `sdk-v0.15.0`), documented in `docs/api.html` and `docs/docx-parsing.html`, and gated by `benchmarks/check_citation_anchors.py` (15 fixtures + 5 byte-identical 2-run determinism checks).
+
+### Local In-Place DOCX Editing & `--reference-doc` Fix
+- **`docparse in.docx --edit OUT.docx`** (`docparse/services/docx_edit.ail`, `docx_edit_cli.ail`): edits an existing `.docx` in place while copying every untouched ZIP entry byte-for-byte with atomic writes and per-op match reporting.
+  - `--body-sub OLD=NEW` (run-spanning single-paragraph matcher across `word/document.xml` incl. table cells; errors on 0 or >1 matches unless `--sub-all`), repeatable `--header-sub OLD=NEW`, `--strip-comments`, mutually exclusive `--accept-changes` / `--reject-changes`, and `--verify-text` plain-text diff summary.
+- **Fixed `--reference-doc` comment metadata leak:** `docx_template.ail` and `docx_package.ail` now strip `word/commentsExtensible.xml` (Word 2019+/365 comment timestamps) and all `word/comments*.xml` parts, relationships, and `[Content_Types].xml` overrides by prefix. Verified by `tests/test_docx_edit.sh` (13/13) and `benchmarks/verify_generated.py`.
+
+### Document Properties (#224)
+- Exposed `metadata.properties` (verbatim OOXML `docProps/core.xml`, `app.xml`, `custom.xml` and ODF `meta.xml` entries including `TotalTime`, `cp:revision`, `cp:lastModifiedBy`) across CLI (`--doc-properties`), API, MCP, and all 4 SDKs, gated by `benchmarks/check_doc_properties.py`.
+
+### Batch Memory & Container Scaling (#243)
+- Added `--max-memory SIZE` / `DOCPARSE_MAX_MEMORY` (precedence: flag > `DOCPARSE_MAX_MEMORY` > `AILANG_MEMLIMIT` > batch default `384MB`; `none` disables) in `assets/bin/docparse`, cutting 8-worker batch RSS by 60% (`1,016 MB` → `409 MB`/worker) at 96% throughput (`120.9` vs `126.0 docs/s`).
+- Bumped `Dockerfile` to `AILANG_REF=v1.3.0` with `--max-memory cgroup` by default; updated `docs/performance.html` and `docs/document-archives.html`.
+
+### Licensing, Privacy & Client Readiness
+- Unified all 6 `LICENSE` files, `NOTICE`, SDK manifests, and `docs/` pages to copyright holder **Holosun ApS (CVR 44324687, Denmark)** under Apache-2.0, with explicit chain-of-title for v0.63.0–v0.68.0 retroactive Apache-2.0 relicensing.
+- Added `THIRD_PARTY_LICENSES.md` (verbatim MIT + BSD-2-Clause texts, explicit MIT election for JSZip+pako, Go BSD-3-Clause in `docs/wasm/LICENSE`, and Runtime vs Optional Subprocess vs Benchmark-Only dependency boundary table) and `SECURITY.md`.
+- Scoped `docs/terms.html` strictly to the hosted service/trademarks (preserving Apache-2.0 OSS rights), added **Zero Telemetry & Air-Gapped Operation** to `docs/selfhost.html` and `docs/privacy.html`, and removed tracked third-party arXiv/Mollie/GPL `docs/assets/` fixtures in favour of synthetic Apache-2.0 fixtures.
+
+### XFA PDF Forms
+XFA PDF forms — the dynamic forms only Adobe Reader opens (insurer, pension, bank and government forms) — are read and filled. Design: [v0_74_0_xfa_forms.md](design_docs/planned/v0_74_0/v0_74_0_xfa_forms.md). New modules: `docparse/services/pdf_xfa`, `pdf_xfa_fill`, `xfa_cli`.
 
 ### Reading
 - **Detection on every PDF.** A PDF with an `/AcroForm /XFA` entry used to parse to its placeholder page ("requires Adobe Reader 8 or higher") with no hint that the form was missing. The form is now read from its XFA template: a dynamic form (`/NeedsRendering true`, or a placeholder page) becomes the document; a static form's fields follow its page text in an `xfa-form` section. A warning says which, and that form scripts were not run.
