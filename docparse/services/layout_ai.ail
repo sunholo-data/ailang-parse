@@ -1,8 +1,8 @@
 module docparse/services/layout_ai
 
-import std/ai (call, callJson, callJsonSimple, callResult, AIError)
+import std/ai (callResult, callJsonResult, callJsonSimpleResult, callMediaResult, MediaPart, Image, AIError)
 import std/string (length, join, substring, startsWith, endsWith, find, contains, split, toLower)
-import std/json (decode, encode, jo, kv, js, getString, getArray, getInt, asString, asArray, asNumber)
+import std/json (decode, getArray, asString, asArray, asNumber)
 import std/math (floatToInt)
 import std/option (Some, None, flatMap as optFlatMap, getOrElse)
 import std/result (Ok, Err)
@@ -82,20 +82,14 @@ func layoutDescribeOne(baseDir: string, b: Block) -> {block: Block, warnings: [s
   }
 
 
--- Send image bytes to the AI as a real multimodal request (mode=multimodal),
--- NOT base64 interpolated into a text prompt — the old path did the latter,
--- which risks the documented call() truncation and is not seen as an image.
+-- Send image bytes to the AI via typed std/ai.callMediaResult (Image part),
+-- replacing the old manual {"mode":"multimodal",...} JSON envelope.
 -- Fail-soft: an AI error on one image (e.g. a corrupt/rejected file) becomes a
 -- warning and an empty description, rather than aborting the whole parse.
 func layoutDescribeBytes(base64: string, mime: string, label: string) -> {desc: string, warnings: [string], calls: int} ! {AI} {
-  let request = encode(jo([
-    kv("mode", js("multimodal")),
-    kv("mimeType", js(mime)),
-    kv("data", js(base64)),
-    kv("prompt", js(layoutDescribePrompt()))
-  ]));
-  match callResult(request) {
-    Ok(text) => { desc: text, warnings: [], calls: 1 },
+  let media = [Image({source: base64, mime: mime, resolution: ""})];
+  match callMediaResult(layoutDescribePrompt(), media, "") {
+    Ok(res) => { desc: res.text, warnings: [], calls: 1 },
     Err(e) => { desc: "", warnings: ["describe: AI could not describe ${label} — ${e.message}${layoutTransportHint(e.message)}"], calls: 0 }
   }
 }
@@ -180,13 +174,13 @@ export func inferTableStructure(block: Block) -> Block ! {AI}
     TableBlock(tbl) => {
       let tableDesc = formatTableForAI(tbl.headers, tbl.rows);
       let tableSchema = "{\"type\":\"object\",\"properties\":{\"headers\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"rows\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}";
-      let response = callJson(
-        "Analyze this table and return a JSON object with: \"headers\": [list of header strings], \"rows\": [[row1 cells], [row2 cells], ...]. Fix any merged cell issues, align columns, and clean up whitespace. Table data:\n${tableDesc}",
-        tableSchema
-      );
-      match parseTableResponse(response) {
-        Some(fixed) => fixed,
-        None => block
+      let prompt = "Analyze this table and return a JSON object with: \"headers\": [list of header strings], \"rows\": [[row1 cells], [row2 cells], ...]. Fix any merged cell issues, align columns, and clean up whitespace. Table data:\n${tableDesc}";
+      match callJsonResult(prompt, tableSchema) {
+        Ok(response) => match parseTableResponse(response) {
+          Some(fixed) => fixed,
+          None => block
+        },
+        Err(_) => block
       }
     },
     _ => block
@@ -199,12 +193,13 @@ export func inferReadingOrder(blocks: [Block]) -> [Block] ! {AI}
   ensures { listLength(blocks) == 0 || listLength(result) > 0 }
 {
   let blockSummary = summarizeBlocks(blocks, 0);
-  let response = callJsonSimple(
-    "Given these document blocks in their original order, return the correct reading order as a JSON array of block indices (0-based). Consider: multi-column layouts should be read column by column, headers before their content, captions near their images.\nBlocks:\n${blockSummary}"
-  );
-  match parseOrderResponse(response, blocks) {
-    Some(reordered) => reordered,
-    None => blocks
+  let prompt = "Given these document blocks in their original order, return the correct reading order as a JSON array of block indices (0-based). Consider: multi-column layouts should be read column by column, headers before their content, captions near their images.\nBlocks:\n${blockSummary}";
+  match callJsonSimpleResult(prompt) {
+    Ok(response) => match parseOrderResponse(response, blocks) {
+      Some(reordered) => reordered,
+      None => blocks
+    },
+    Err(_) => blocks
   }
 }
 
@@ -214,10 +209,11 @@ export func cleanExtractedText(blocks: [Block]) -> [Block] ! {AI}
   ensures { listLength(result) == 1 }
 {
   let rawText = collectBlockTexts(blocks);
-  let response = call(
-    "Clean up this extracted document text. Fix: broken paragraphs (merge lines that were split mid-sentence), remove OCR artifacts, fix obvious encoding issues. Return the cleaned text with paragraph breaks as \\n\\n.\n\n${rawText}"
-  );
-  [mkText(response, "cleaned", 0)]
+  let prompt = "Clean up this extracted document text. Fix: broken paragraphs (merge lines that were split mid-sentence), remove OCR artifacts, fix obvious encoding issues. Return the cleaned text with paragraph breaks as \\n\\n.\n\n${rawText}";
+  match callResult(prompt) {
+    Ok(response) => [mkText(response, "cleaned", 0)],
+    Err(_) => [mkText(rawText, "cleaned", 0)]
+  }
 }
 
 -- Enhance blocks using AI when quality issues are detected
