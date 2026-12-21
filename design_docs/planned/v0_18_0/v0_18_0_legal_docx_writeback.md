@@ -275,6 +275,8 @@ This is **not** a Mike clone — it's a CLI proof. A full app composes this with
 
 ### Built-in workflow prompts
 
+> **Note (2026-12-21 licensing audit):** This planned proposal was never implemented. No `cp_checklist`, `credit_summary`, or `sha_summary` prompts — and no AGPL-3.0 code or prompt text — exist anywhere in this repository. Do not inline AGPL-3.0 material into this Apache-2.0 repository; any future prompt integration must remain in a separate, explicitly licensed package or use clean-room Apache-2.0 prompts.
+
 For the CLI proof we inline the three prompts (CP checklist, credit summary, SHA summary), attributed to Mike (AGPL-3.0). For production use, consumers should depend on the dedicated `sunholo/legal-prompts` package so prompts can be versioned and extended without `docparse` PRs.
 
 ### Hard dependency

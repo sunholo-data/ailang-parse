@@ -96,10 +96,13 @@ it says nothing about whether the layout or the wording is right.
 
 ## Licence and provenance
 
-The templates and OOXML source are published by Holosun ApS for reuse — adapt
-them freely, including commercially. The bundled Montserrat fonts keep their own
-SIL Open Font License. The Sunholo and AILANG logos are Holosun ApS marks;
-replace them with your own if you are issuing proposals as a different party.
+The templates and OOXML source files are published by **Holosun ApS** (CVR
+44324687, Denmark) under the **Apache License, Version 2.0** (see the
+repository root `LICENSE`) — adapt them freely, including for commercial use.
+The bundled Montserrat fonts keep their own **SIL Open Font License, Version
+1.1** (`assets/fonts/OFL.txt`). The Sunholo and AILANG names and logos are
+Holosun ApS trademarks (not granted under Apache-2.0); replace them with your
+own if you are issuing proposals as a different company.
 
 This is a document adaptation of the sunholo.com visual language, not a formal
 brand guide. Brand sources inspected 14 September 2026, against the current

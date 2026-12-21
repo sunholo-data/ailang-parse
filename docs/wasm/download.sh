@@ -1,7 +1,7 @@
 #!/bin/bash
 # Download AILANG WASM runtime at the version pinned in .ailang-version.
 # Run from docs/ directory: bash wasm/download.sh
-# The .wasm file is .gitignored — this fetches it for local dev.
+# The .wasm binary is pinned by .ailang-version and refreshed via CI/script.
 
 set -euo pipefail
 WASM_DIR="$(dirname "$0")"

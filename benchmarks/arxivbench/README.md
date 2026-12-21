@@ -70,7 +70,10 @@ did not do the work of separating them.
 
 ## Corpus
 
-The corpus lives at [`data/test_files/arxiv/`](../../data/test_files/arxiv/).
+The corpus is **not committed** to the repository (arXiv papers retain their
+original author / arXiv non-exclusive licenses). Download it locally on demand
+into `data/test_files/arxiv/` using `benchmarks/arxivbench/download_corpus.sh`
+(see [benchmarks/SOURCES.md](../SOURCES.md)).
 Each directory is one paper; the main `.tex` file is auto-selected
 (preferring `main.tex` / `<dirname>.tex` / single-file directories).
 
