@@ -78,13 +78,30 @@ export pure func docxTplNone() -> DocxRefDoc = {
 -- word/footnotes.xml joins them: the template's notes were anchored in its
 -- (discarded) body, and this document's own notes are written to a rebuilt
 -- part that keeps the template's separator furniture.
+--
+-- The list is the floor, not the ceiling: docxTplSkipPart drops EVERY
+-- word/comments* part by prefix, and the rels/content-type sweeps in
+-- docx_package match the same prefix, so the next comment part Word adds
+-- (commentsExtensible.xml was the fourth — w16cex, Word 2019+/365 — and it
+-- leaked a commented template's comment timestamps into comment-free output
+-- until it was added here) is covered without reopening this. The explicit
+-- entries stay so the part/target table remains the readable record of what
+-- a commented template carries and why each entry goes.
 export pure func docxTplDroppedParts() -> [{name: string, part: string, target: string}] = [
-  {name: "word/comments.xml",         part: "/word/comments.xml",         target: "comments.xml"},
-  {name: "word/commentsExtended.xml", part: "/word/commentsExtended.xml", target: "commentsExtended.xml"},
-  {name: "word/commentsIds.xml",      part: "/word/commentsIds.xml",      target: "commentsIds.xml"},
-  {name: "word/people.xml",           part: "/word/people.xml",           target: "people.xml"},
-  {name: "word/footnotes.xml",        part: "/word/footnotes.xml",        target: "footnotes.xml"}
+  {name: "word/comments.xml",           part: "/word/comments.xml",           target: "comments.xml"},
+  {name: "word/commentsExtended.xml",   part: "/word/commentsExtended.xml",   target: "commentsExtended.xml"},
+  {name: "word/commentsIds.xml",        part: "/word/commentsIds.xml",        target: "commentsIds.xml"},
+  {name: "word/commentsExtensible.xml", part: "/word/commentsExtensible.xml", target: "commentsExtensible.xml"},
+  {name: "word/people.xml",             part: "/word/people.xml",             target: "people.xml"},
+  {name: "word/footnotes.xml",          part: "/word/footnotes.xml",          target: "footnotes.xml"}
 ]
+
+-- A template part that carries comment metadata. Every word/comments* part —
+-- the four Word writes today and whatever it writes next — anchors into the
+-- (discarded) body, so all of them go with it. people.xml is matched
+-- explicitly, not by this prefix.
+pure func docxTplIsCommentsPart(name: string) -> bool =
+  startsWith(name, "word/comments")
 
 -- Generation options that rework the template's own furniture. Keeping a
 -- template's headers verbatim suits a one-off template, not a house letterhead
@@ -194,6 +211,7 @@ func docxTplCarry(path: string, names: [string]) -> Result[[{name: string, data:
 pure func docxTplSkipPart(name: string) -> bool =
   docxTplEndsWithSlash(name)
   || docxTplRegenerated(name)
+  || docxTplIsCommentsPart(name)
   || docxTplIsDropped(name, docxTplDroppedParts())
 
 pure func docxTplRegenerated(name: string) -> bool =
@@ -1023,3 +1041,20 @@ pure func docxTplHdrFtrName(name: string) -> bool tests [
   ("word/media/image1.png", false)
 ]
 { docxTplIsHdrFtrPart(name) }
+
+-- Regression (21 Dec 2026): a commented template's word/commentsExtensible.xml
+-- (w16cex — the comments' durableId/dateUtc timestamps, Word 2019+/365) was
+-- carried into comment-free output because only the three older comment parts
+-- were listed. Now every word/comments* part is dropped by prefix; these pin
+-- the four parts Word 365 writes today and the neighbours that must survive.
+pure func docxTplSkipCommentsPart(name: string) -> bool tests [
+  ("word/comments.xml", true),
+  ("word/commentsExtended.xml", true),
+  ("word/commentsIds.xml", true),
+  ("word/commentsExtensible.xml", true),
+  ("word/settings.xml", false),
+  ("word/theme/theme1.xml", false),
+  ("docProps/app.xml", false),
+  ("word/media/image1.png", false)
+]
+{ docxTplSkipPart(name) }

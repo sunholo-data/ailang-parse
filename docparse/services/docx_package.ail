@@ -65,7 +65,7 @@ export pure func docxNeedsNumbering(parts: DocxOptParts, ref: DocxRefDoc) -> boo
 -- re-deriving that list from parts we never look at is not possible.
 export pure func docxContentTypesPart(parts: DocxOptParts, ref: DocxRefDoc, needNum: bool) -> string =
   if docxCanMerge(ref.contentTypesXml, "</Types>")
-  then docxCtMerge(docxDropOverridesFor(ref.contentTypesXml, docxTplDroppedParts()), parts, ref, needNum)
+  then docxCtMerge(docxDropCommentOverrides(docxDropOverridesFor(ref.contentTypesXml, docxTplDroppedParts())), parts, ref, needNum)
   else "${xmlDecl()}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>${docxCtImageDefaults(parts.images, "", "")}${docxCtOverrides(parts, ref, needNum)}</Types>"
 
 pure func docxCtMerge(ct: string, parts: DocxOptParts, ref: DocxRefDoc, needNum: bool) -> string {
@@ -113,6 +113,15 @@ pure func docxDropOverridesFor(ct: string, dropped: [{name: string, part: string
     [] => ct,
     d :: rest => docxDropOverridesFor(docxTplDropElems(ct, "<Override ", "PartName=\"${d.part}\""), rest)
   }
+
+-- The dropped-parts list is exact, but Word keeps adding comment parts
+-- (commentsExtensible.xml was the fourth — w16cex — and it was the one that
+-- leaked a commented template's comment timestamps into comment-free output).
+-- This sweep removes the Override of ANY /word/comments* part by prefix, so
+-- the part Word writes next cannot reopen the leak; everything else —
+-- styles, settings, headers — does not start with that prefix and survives.
+pure func docxDropCommentOverrides(ct: string) -> string =
+  docxTplDropElems(ct, "<Override ", "PartName=\"/word/comments")
 
 pure func docxOverride(partName: string, contentType: string) -> string =
   "<Override PartName=\"${partName}\" ContentType=\"${contentType}\"/>"
@@ -238,7 +247,7 @@ export type DocxImage = { idx: int, data: string, mime: string, ext: string }
 -- appended id can land on one of the template's rId1..rIdN.
 export pure func docxDocumentRelsPart(parts: DocxOptParts, ref: DocxRefDoc, needNum: bool) -> string =
   if docxCanMerge(ref.documentRelsXml, "</Relationships>")
-  then docxTplInsertBefore(docxDropRelsFor(ref.documentRelsXml, docxTplDroppedParts()),
+  then docxTplInsertBefore(docxDropCommentRels(docxDropRelsFor(ref.documentRelsXml, docxTplDroppedParts())),
                            "</Relationships>", docxRelsBody(parts, ref, needNum))
   else "${xmlDecl()}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${docxRelsBody(parts, ref, needNum)}</Relationships>"
 
@@ -273,6 +282,13 @@ pure func docxDropRelsFor(rels: string, dropped: [{name: string, part: string, t
     [] => rels,
     d :: rest => docxDropRelsFor(docxTplDropElems(rels, "<Relationship ", "Target=\"${d.target}\""), rest)
   }
+
+-- Same prefix sweep as docxDropCommentOverrides, for the relationships:
+-- comment parts are related as Target="comments*.xml" from word/, and a
+-- relationship to a part that is no longer in the package is a dangling
+-- reference Word refuses the whole file over.
+pure func docxDropCommentRels(rels: string) -> string =
+  docxTplDropElems(rels, "<Relationship ", "Target=\"comments")
 
 pure func docxRel(id: string, relType: string, target: string) -> string =
   "<Relationship Id=\"${id}\" Type=\"${relType}\" Target=\"${target}\"/>"
@@ -522,3 +538,31 @@ export pure func docxHdrFtrRelId(p: DocxHdrFtr) -> string =
 
 pure func docxCapKind(kind: string) -> string =
   if kind == "header" then "Header" else "Footer"
+
+-- ============================================================
+-- Regression seams: a commented template must not leak comment metadata
+-- ============================================================
+--
+-- (21 Dec 2026) A commented --reference-doc carried word/commentsExtensible.xml
+-- (w16cex — the comments' durableId/dateUtc timestamps, Word 2019+/365) into
+-- comment-free output: the part, its [Content_Types].xml Override and its
+-- document.xml.rels relationship all survived because the dropped-parts list
+-- named only the three older comment parts. The seams pin the full sweep —
+-- Override and relationship for every comment part — alongside the part-bytes
+-- seam in docx_template (docxTplSkipCommentsPart).
+
+pure func docxCtCommentSweep(ct: string) -> string tests [
+  (
+    "<?xml?><Types><Override PartName=\"/word/styles.xml\" ContentType=\"s\"/><Override PartName=\"/word/comments.xml\" ContentType=\"c\"/><Override PartName=\"/word/commentsExtensible.xml\" ContentType=\"x\"/></Types>",
+    "<?xml?><Types><Override PartName=\"/word/styles.xml\" ContentType=\"s\"/></Types>"
+  )
+]
+{ docxDropCommentOverrides(docxDropOverridesFor(ct, docxTplDroppedParts())) }
+
+pure func docxRelsCommentSweep(rels: string) -> string tests [
+  (
+    "<?xml?><Relationships><Relationship Id=\"rId1\" Type=\"t\" Target=\"styles.xml\"/><Relationship Id=\"rId9\" Type=\"t\" Target=\"commentsExtensible.xml\"/></Relationships>",
+    "<?xml?><Relationships><Relationship Id=\"rId1\" Type=\"t\" Target=\"styles.xml\"/></Relationships>"
+  )
+]
+{ docxDropCommentRels(docxDropRelsFor(rels, docxTplDroppedParts())) }
