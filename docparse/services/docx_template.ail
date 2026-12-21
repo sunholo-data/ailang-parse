@@ -1,6 +1,6 @@
 module docparse/services/docx_template
 
-import std/string (length, find, substring, contains, split, stringToInt, endsWith, intToStr, charAt, charCode, replaceMany, startsWith)
+import std/string (length, find, substring, contains, split, stringToInt, endsWith, intToStr, charAt, charCode, replaceMany, startsWith, join)
 import std/option (getOrElse, Option, Some, None)
 import std/list (length as listLength, reverse, nthOr)
 import std/zip (listEntries, readEntry, readEntryBytes)
@@ -79,12 +79,25 @@ export pure func docxTplNone() -> DocxRefDoc = {
 -- (discarded) body, and this document's own notes are written to a rebuilt
 -- part that keeps the template's separator furniture.
 export pure func docxTplDroppedParts() -> [{name: string, part: string, target: string}] = [
-  {name: "word/comments.xml",         part: "/word/comments.xml",         target: "comments.xml"},
-  {name: "word/commentsExtended.xml", part: "/word/commentsExtended.xml", target: "commentsExtended.xml"},
-  {name: "word/commentsIds.xml",      part: "/word/commentsIds.xml",      target: "commentsIds.xml"},
-  {name: "word/people.xml",           part: "/word/people.xml",           target: "people.xml"},
-  {name: "word/footnotes.xml",        part: "/word/footnotes.xml",        target: "footnotes.xml"}
+  {name: "word/comments.xml",           part: "/word/comments.xml",           target: "comments.xml"},
+  {name: "word/commentsExtended.xml",   part: "/word/commentsExtended.xml",   target: "commentsExtended.xml"},
+  {name: "word/commentsIds.xml",        part: "/word/commentsIds.xml",        target: "commentsIds.xml"},
+  {name: "word/commentsExtensible.xml", part: "/word/commentsExtensible.xml", target: "commentsExtensible.xml"},
+  {name: "word/people.xml",             part: "/word/people.xml",             target: "people.xml"},
+  {name: "word/footnotes.xml",          part: "/word/footnotes.xml",          target: "footnotes.xml"}
 ]
+
+-- Is this an OOXML comment part (word/comments*.xml)? Matches comments.xml,
+-- commentsExtended.xml, commentsIds.xml, commentsExtensible.xml, and any
+-- future Word comment part so none can leak from a reference doc or remain
+-- after --strip-comments.
+export pure func docxTplIsCommentsPart(name: string) -> bool =
+  startsWith(name, "word/comments") && endsWith(name, ".xml")
+
+-- Is this a PartName or Relationship Target pointing to a comments*.xml part?
+export pure func docxTplIsCommentTarget(target: string) -> bool =
+  endsWith(target, ".xml")
+  && (startsWith(target, "comments") || startsWith(target, "/word/comments") || startsWith(target, "word/comments"))
 
 -- Generation options that rework the template's own furniture. Keeping a
 -- template's headers verbatim suits a one-off template, not a house letterhead
@@ -194,6 +207,7 @@ func docxTplCarry(path: string, names: [string]) -> Result[[{name: string, data:
 pure func docxTplSkipPart(name: string) -> bool =
   docxTplEndsWithSlash(name)
   || docxTplRegenerated(name)
+  || docxTplIsCommentsPart(name)
   || docxTplIsDropped(name, docxTplDroppedParts())
 
 pure func docxTplRegenerated(name: string) -> bool =
@@ -559,6 +573,41 @@ pure func docxTplDropElemDecide(xml: string, openTag: string, needle: string,
     openTag, needle, start)
   else docxTplDropElemsScan(xml, openTag, needle, stop)
 
+-- Remove every self-closing element opening with openTag whose attrPrefix="..."
+-- attribute value satisfies pred. Used to strip comment overrides and rels by
+-- prefix so future word/comments*.xml parts cannot leave dangling references.
+export pure func docxTplDropElemsByAttr(xml: string, openTag: string, attrPrefix: string, pred: string -> bool) -> string =
+  docxTplDropElemsByAttrScan(xml, openTag, attrPrefix, pred, 0)
+
+pure func docxTplDropElemsByAttrScan(xml: string, openTag: string, attrPrefix: string, pred: string -> bool, from: int) -> string {
+  let i = if from >= length(xml) then -1
+          else find(substring(xml, from, length(xml)), openTag);
+  if i < 0 then xml
+  else docxTplDropElemByAttrAt(xml, openTag, attrPrefix, pred, from + i)
+}
+
+pure func docxTplDropElemByAttrAt(xml: string, openTag: string, attrPrefix: string, pred: string -> bool, start: int) -> string {
+  let rest = substring(xml, start, length(xml));
+  let e = find(rest, "/>");
+  if e < 0 then xml
+  else {
+    let stop = start + e + 2;
+    let elem = substring(rest, 0, e + 2);
+    let val = docxTplAttrValue(elem, attrPrefix);
+    if length(val) > 0 && pred(val)
+    then docxTplDropElemsByAttrScan(
+      "${substring(xml, 0, start)}${substring(xml, stop, length(xml))}",
+      openTag, attrPrefix, pred, start)
+    else docxTplDropElemsByAttrScan(xml, openTag, attrPrefix, pred, stop)
+  }
+}
+
+export pure func docxTplDropCommentOverrides(ct: string) -> string =
+  docxTplDropElemsByAttr(ct, "<Override ", "PartName=\"", docxTplIsCommentTarget)
+
+export pure func docxTplDropCommentRels(rels: string) -> string =
+  docxTplDropElemsByAttr(rels, "<Relationship ", "Target=\"", docxTplIsCommentTarget)
+
 -- Largest integer written as `prefix<digits>"` anywhere in xml, or 0 when the
 -- attribute never appears. Splitting on the prefix means every occurrence is
 -- examined, including ones this code has no other reason to know about — which
@@ -610,7 +659,7 @@ export pure func docxTplTransformPart(xml: string, opts: DocxRefOptions) -> stri
 
 -- The visible text of an XML span, with the five predefined entities decoded.
 -- replaceMany is single-pass, so "&amp;lt;" decodes to "&lt;" and not "<".
-pure func docxTplUnescape(s: string) -> string =
+export pure func docxTplUnescape(s: string) -> string =
   replaceMany(s, [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")])
 
 -- And back, for text this module writes. Single pass, so the "&" of a
@@ -621,12 +670,12 @@ pure func docxTplEscape(s: string) -> string =
 
 -- One <w:t> element: where its element starts and where its text content
 -- sits, absolute in the string the spans were collected from.
-type WtSpan = { elemStart: int, textStart: int, textEnd: int }
+export type WtSpan = { elemStart: int, textStart: int, textEnd: int }
 
 -- Collect every <w:t> element in document order. A self-closing <w:t/> holds
 -- no text and contributes nothing; "<w:tab", "<w:tc", "<w:tbl" and friends
 -- share the "<w:t" prefix and are skipped by the character check.
-pure func docxTplCollectWts(xml: string, from: int, acc: [WtSpan]) -> [WtSpan] {
+export pure func docxTplCollectWts(xml: string, from: int, acc: [WtSpan]) -> [WtSpan] {
   if from >= length(xml) then reverse(acc)
   else {
     let i = find(substring(xml, from, length(xml)), "<w:t");
@@ -660,7 +709,7 @@ pure func docxTplCollectWts(xml: string, from: int, acc: [WtSpan]) -> [WtSpan] {
 -- Apply f to the inner XML of every <w:p> element, in document order.
 -- Paragraphs do not nest in OOXML (a table cell holds its own), so the first
 -- </w:p> after an open tag closes it.
-pure func docxTplMapParas(xml: string, f: string -> string) -> string =
+export pure func docxTplMapParas(xml: string, f: string -> string) -> string =
   docxTplMapParasFrom(xml, 0, f)
 
 pure func docxTplMapParasFrom(xml: string, from: int, f: string -> string) -> string {
@@ -675,7 +724,7 @@ pure func docxTplMapParasFrom(xml: string, from: int, f: string -> string) -> st
       else {
         let afterOpen = i + gt + 1;
         if gt > 0 && charAt(xml, i + gt - 1) == "/"
-        then "${before}${docxTplMapParasFrom(xml, afterOpen, f)}"
+        then "${before}${substring(xml, i, afterOpen)}${docxTplMapParasFrom(xml, afterOpen, f)}"
         else {
           let close = find(substring(xml, afterOpen, length(xml)), "</w:p>");
           if close < 0 then "${before}${substring(xml, i, length(xml))}"
@@ -692,7 +741,7 @@ pure func docxTplMapParasFrom(xml: string, from: int, f: string -> string) -> st
 
 -- Next position from `from` where a real <w:p element opens — not <w:pPr,
 -- <w:pict, <w:pgSz: the character after "<w:p" must be '>', ' ' or '/'.
-pure func docxTplNextParaOpen(xml: string, from: int) -> int {
+export pure func docxTplNextParaOpen(xml: string, from: int) -> int {
   let i = find(substring(xml, from, length(xml)), "<w:p");
   if i < 0 then -1
   else {
@@ -752,8 +801,62 @@ pure func docxTplFindFrom(hay: string, needle: string, skip: int) -> int =
     if i < 0 then -1 else skip + i
   }
 
+-- Replace every occurrence of needle inside each paragraph's concatenated <w:t>
+-- text, returning both the updated XML and the total match count.
+-- Tail-recursive over paragraphs so large word/document.xml files stay fast.
+export pure func docxTplSubCount(xml: string, needle: string, replacement: string) -> { xml: string, count: int } =
+  if length(needle) == 0 then { xml: xml, count: 0 }
+  else docxTplMapParasCount(xml, 0, needle, replacement, 0, [])
+
+pure func docxTplMapParasCount(xml: string, from: int, needle: string, replacement: string,
+                               total: int, acc: [string]) -> { xml: string, count: int } {
+  if from >= length(xml) then { xml: join("", reverse(acc)), count: total }
+  else {
+    let i = docxTplNextParaOpen(xml, from);
+    if i < 0 then { xml: join("", reverse(substring(xml, from, length(xml)) :: acc)), count: total }
+    else {
+      let before = substring(xml, from, i);
+      let gt = find(substring(xml, i, length(xml)), ">");
+      if gt < 0 then { xml: join("", reverse(substring(xml, i, length(xml)) :: before :: acc)), count: total }
+      else {
+        let afterOpen = i + gt + 1;
+        if gt > 0 && charAt(xml, i + gt - 1) == "/"
+        then docxTplMapParasCount(xml, afterOpen, needle, replacement, total, substring(xml, i, afterOpen) :: before :: acc)
+        else {
+          let close = find(substring(xml, afterOpen, length(xml)), "</w:p>");
+          if close < 0 then { xml: join("", reverse(substring(xml, i, length(xml)) :: before :: acc)), count: total }
+          else {
+            let openTag = substring(xml, i, afterOpen);
+            let inner = substring(xml, afterOpen, afterOpen + close);
+            let r = docxTplSubStepCount(inner, needle, replacement, 0, 0);
+            let paraOut = if r.count == 0 then inner else r.para;
+            docxTplMapParasCount(xml, afterOpen + close + 6, needle, replacement,
+                                 total + r.count,
+                                 "</w:p>" :: paraOut :: openTag :: before :: acc)
+          }
+        }
+      }
+    }
+  }
+}
+
+pure func docxTplSubStepCount(para: string, needle: string, replacement: string, skip: int, count: int) -> { para: string, count: int } {
+  let spans = docxTplCollectWts(para, 0, []);
+  let concat = docxTplConcat(para, spans);
+  let at = docxTplFindFrom(concat, needle, skip);
+  if at < 0 then { para: para, count: count }
+  else {
+    let end = at + length(needle);
+    match docxTplLocate(para, spans, at, end) {
+      Some(loc) =>
+        docxTplSubStepCount(docxTplSubRewrite(para, spans, loc, replacement), needle, replacement, at + length(replacement), count + 1),
+      None => { para: para, count: count }
+    }
+  }
+}
+
 -- The spans' text, concatenated, unescaped — the text a reader sees.
-pure func docxTplConcat(xml: string, spans: [WtSpan]) -> string =
+export pure func docxTplConcat(xml: string, spans: [WtSpan]) -> string =
   match spans {
     [] => "",
     s :: rest => "${docxTplUnescape(substring(xml, s.textStart, s.textEnd))}${docxTplConcat(xml, rest)}"
@@ -1023,3 +1126,45 @@ pure func docxTplHdrFtrName(name: string) -> bool tests [
   ("word/media/image1.png", false)
 ]
 { docxTplIsHdrFtrPart(name) }
+
+-- Comment parts dropped by prefix (including commentsExtensible.xml and future parts).
+pure func docxTplCommentsPartTest(name: string) -> bool tests [
+  ("word/comments.xml", true),
+  ("word/commentsExtended.xml", true),
+  ("word/commentsIds.xml", true),
+  ("word/commentsExtensible.xml", true),
+  ("word/commentsFuture2030.xml", true),
+  ("word/document.xml", false),
+  ("word/people.xml", false),
+  ("word/comments_notes.txt", false)
+]
+{ docxTplSkipPart(name) && docxTplIsCommentsPart(name) }
+
+-- Comment content-type overrides dropped by prefix.
+pure func docxTplDropCommentOverridesTest(ct: string) -> string tests [
+  ("<Types><Override PartName=\"/word/document.xml\" ContentType=\"a\"/><Override PartName=\"/word/commentsExtensible.xml\" ContentType=\"b\"/><Override PartName=\"/word/commentsFuture.xml\" ContentType=\"c\"/></Types>",
+   "<Types><Override PartName=\"/word/document.xml\" ContentType=\"a\"/></Types>")
+]
+{ docxTplDropCommentOverrides(ct) }
+
+-- Comment relationships dropped by prefix.
+pure func docxTplDropCommentRelsTest(rels: string) -> string tests [
+  ("<Relationships><Relationship Id=\"r1\" Target=\"styles.xml\"/><Relationship Id=\"r2\" Target=\"commentsExtensible.xml\"/><Relationship Id=\"r3\" Target=\"commentsFuture.xml\"/></Relationships>",
+   "<Relationships><Relationship Id=\"r1\" Target=\"styles.xml\"/></Relationships>")
+]
+{ docxTplDropCommentRels(rels) }
+
+-- Self-closing <w:p/> preserved during substitution.
+pure func docxTplSubSelfClosingPara(xml: string) -> string tests [
+  ("<w:p/><w:p><w:r><w:t>old</w:t></w:r></w:p>",
+   "<w:p/><w:p><w:r><w:t xml:space=\"preserve\">new</w:t></w:r></w:p>")
+]
+{ docxTplSubCount(xml, "old", "new").xml }
+
+-- Match count across multiple paragraphs.
+pure func docxTplSubCountTest(xml: string) -> int tests [
+  ("<w:p><w:r><w:t>xt</w:t></w:r><w:r><w:t>agreed</w:t></w:r></w:p>", 1),
+  ("<w:p><w:r><w:t>xtagreed</w:t></w:r></w:p><w:p><w:r><w:t>xtagreed</w:t></w:r></w:p>", 2),
+  ("<w:p><w:r><w:t>nothing here</w:t></w:r></w:p>", 0)
+]
+{ docxTplSubCount(xml, "xtagreed", "agreed").count }

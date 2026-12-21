@@ -141,6 +141,8 @@ MODULES=(
   docparse/services/image_embed.ail
   docparse/services/odf_image.ail
   docparse/services/docx_template.ail
+  docparse/services/docx_edit.ail
+  docparse/services/docx_edit_cli.ail
   docparse/services/pptx_generator.ail
   docparse/services/pptx_layout.ail
   docparse/services/sheet_values.ail
@@ -236,6 +238,7 @@ TEST_MODULES=(
   docparse/services/docx_parser.ail
   docparse/services/docx_layout.ail
   docparse/services/docx_template.ail
+  docparse/services/docx_edit.ail
   docparse/services/odt_parser.ail
   docparse/services/odp_parser.ail
   docparse/services/pptx_extras.ail
@@ -339,6 +342,20 @@ Options:
                     (1=Title, 2=Heading1, ...) or pairs like
                     "1=Title,2=Heading1". DOCX output only; requires
                     --reference-doc.
+  --edit OUT.docx   Edit a .docx locally, preserving every untouched ZIP part
+                    byte-for-byte. Refuses in-place overwrite (in == OUT).
+                    Combine with one or more of:
+                      --body-sub OLD=NEW   Run-spanning single-paragraph
+                                           substitution in word/document.xml
+                                           (repeatable; errors on 0 or >1
+                                           matches unless --sub-all)
+                      --header-sub OLD=NEW Same over headers/footers
+                      --sub-all            Allow >1 matches for substitutions
+                      --strip-comments     Remove comment markers/empty runs
+                                           and drop comments*.xml + people.xml
+                      --accept-changes     Accept w:ins / remove w:del
+                      --reject-changes     Remove w:ins / unwrap w:del
+                      --verify-text        Print plain-text diff summary
   --slide-size S    Aspect ratio for generated .pptx: 16:9 (default) or 4:3.
                     PPTX output only.
   --describe        Enable AI image descriptions
@@ -631,6 +648,9 @@ NO_ATTACHMENT_DATA_REQUESTED=false
 DXF_ENTITIES_REQUESTED=false
 DOC_PROPERTIES_REQUESTED=false
 CONVERT_TARGET=""
+EDIT_TARGET=""
+EDIT_ARGS=()
+EDIT_HAS_OP=false
 FORM_SCHEMA=false
 FILL_VALUES=""
 FILL_OUT=""
@@ -843,13 +863,46 @@ while [ $# -gt 0 ]; do
       TABLE_STYLE="$2"
       shift 2
       ;;
-    --header-sub|--heading-map)
+    --header-sub)
+      if [ $# -lt 2 ]; then
+        echo "Error: $1 requires a value (see --help)" >&2
+        exit 2
+      fi
+      FURNITURE_ARGS+=("$1" "$2")
+      EDIT_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --heading-map)
       if [ $# -lt 2 ]; then
         echo "Error: $1 requires a value (see --help)" >&2
         exit 2
       fi
       FURNITURE_ARGS+=("$1" "$2")
       shift 2
+      ;;
+    --edit)
+      if [ $# -lt 2 ]; then
+        echo "Error: --edit requires an output .docx path (e.g. --edit out.docx)" >&2
+        exit 2
+      fi
+      EDIT_TARGET="$2"
+      shift 2
+      ;;
+    --body-sub)
+      if [ $# -lt 2 ]; then
+        echo "Error: --body-sub requires OLD=NEW" >&2
+        exit 2
+      fi
+      EDIT_ARGS+=("--body-sub" "$2")
+      EDIT_HAS_OP=true
+      shift 2
+      ;;
+    --sub-all|--strip-comments|--accept-changes|--reject-changes|--verify-text)
+      EDIT_ARGS+=("$1")
+      if [ "$1" = "--strip-comments" ] || [ "$1" = "--accept-changes" ] || [ "$1" = "--reject-changes" ]; then
+        EDIT_HAS_OP=true
+      fi
+      shift
       ;;
     --page-fields)
       FURNITURE_ARGS+=("$1")
@@ -1056,6 +1109,29 @@ if [ ${#EXPANDED_FILES[@]} -eq 0 ]; then
 fi
 
 RESOLVED_FILES=("${EXPANDED_FILES[@]}")
+
+# --- Local in-place DOCX edit: runs its own entry, {IO, FS, Env} only ---
+if [ -n "$EDIT_TARGET" ] || $EDIT_HAS_OP; then
+  if [ -z "$EDIT_TARGET" ]; then
+    echo "Error: --body-sub, --strip-comments, --accept-changes and --reject-changes require --edit OUT.docx" >&2
+    exit 2
+  fi
+  if [ ${#RESOLVED_FILES[@]} -ne 1 ]; then
+    echo "Error: --edit takes a single input .docx (got ${#RESOLVED_FILES[@]})." >&2
+    exit 2
+  fi
+  edit_in="${RESOLVED_FILES[0]}"
+  [[ "$edit_in" = /* ]] || edit_in="$(pwd)/$edit_in"
+  [[ "$EDIT_TARGET" = /* ]] || EDIT_TARGET="$(pwd)/$EDIT_TARGET"
+  if [ "$EDIT_TARGET" = "$edit_in" ]; then
+    echo "Error: --edit refuses in-place overwrite (output path must differ from input path)." >&2
+    exit 2
+  fi
+  mkdir -p "$(dirname "$EDIT_TARGET")"
+  cd "$PROJECT_DIR"
+  exec ailang run --quiet --entry main --caps IO,FS,Env --max-recursion-depth 50000 \
+    docparse/services/docx_edit_cli.ail "$edit_in" "$EDIT_TARGET" ${EDIT_ARGS[@]+"${EDIT_ARGS[@]}"}
+fi
 
 # --- XFA forms: --form-schema / --fill run their own entry, {IO, FS, Env} only ---
 if $FORM_SCHEMA || [ -n "$FILL_VALUES" ] || [ -n "$FILL_OUT" ]; then

@@ -344,8 +344,12 @@ _REF_REGENERATED = {
 }
 _REF_DROPPED = {
     "word/comments.xml", "word/commentsExtended.xml",
-    "word/commentsIds.xml", "word/people.xml",
+    "word/commentsIds.xml", "word/commentsExtensible.xml", "word/people.xml",
 }
+
+
+def _is_comments_part(name: str) -> bool:
+    return name.startswith("word/comments") and name.endswith(".xml")
 
 
 def _body_sect_pr(doc_xml: str) -> str:
@@ -366,7 +370,7 @@ def _reference_doc_errors(template: Path, out: Path) -> list[str]:
         # 1. Nothing from the template is silently lost, and what is carried is
         #    carried unchanged — this is what keeps the fonts and theme intact.
         for n in sorted(tnames - _REF_REGENERATED - _REF_DROPPED):
-            if n.endswith("/"):
+            if n.endswith("/") or _is_comments_part(n):
                 continue
             if n not in onames:
                 errors.append(f"template part dropped: {n}")
@@ -385,9 +389,17 @@ def _reference_doc_errors(template: Path, out: Path) -> list[str]:
                           f"       output:   {o_sect[:160]}")
 
         # 3. The template's own comment parts leave together with their wiring.
-        for n in sorted(_REF_DROPPED & tnames):
+        for n in sorted((_REF_DROPPED & tnames) | {n for n in onames if _is_comments_part(n)}):
             if n in onames:
                 errors.append(f"template comment part should have been dropped: {n}")
+        if "word/_rels/document.xml.rels" in onames:
+            out_rels = oz.read("word/_rels/document.xml.rels").decode("utf-8", "replace")
+            if re.search(r'Target="(?:/word/)?comments[^"]*\.xml"', out_rels):
+                errors.append("output document.xml.rels still references a comments*.xml part")
+        if "[Content_Types].xml" in onames:
+            out_ct = oz.read("[Content_Types].xml").decode("utf-8", "replace")
+            if re.search(r'PartName="/word/comments[^"]*\.xml"', out_ct):
+                errors.append("output [Content_Types].xml still declares a comments*.xml override")
 
         # 4. Our list numbering must not land on a numId the template defines,
         #    which renders as the template's list rather than a bullet.
