@@ -23,21 +23,20 @@
 --    could not reuse them (one even called exit(1) mid-parse). Here, progress
 --    is accumulated as `notes` and the caller decides whether to print them.
 --
--- 2. THREE entry points, tiered by capability — not one. AILANG has no working
---    effect-row polymorphism at v0.33.0: a lowercase `! {e}` parses and looks
---    polymorphic but behaves as an opaque concrete effect every caller must
---    also declare, so a pure caller passing a pure function still fails
---    (ailang#616). Effects are static, so a single signature would hand every
---    caller the union of all of them:
+-- 2. THREE entry points, tiered by capability — not one. The three tiers
+--    keep capability boundaries explicit (and `parseDocumentPure ! {FS}` is
+--    the deterministic/zero-AI boundary). Note: earlier versions also cited
+--    lack of effect-row polymorphism (`ailang#616`, fixed upstream);
+--    the tiers remain separate intentionally so every caller sees its exact
+--    static capability envelope:
 --
 --      parseDocumentPure  ! {FS}                          deterministic only
 --      parseDocumentAI    ! {AI, Clock, Env, FS, IO, Net} + AI, no subprocess
 --      parseDocument      ! {..., Process}                 full ladder
 --
---    This is not gratuitous. The published stdio-MCP embedder configs launch
---    with `--caps IO,FS,Env`; handing them Process would break every one at
---    runtime. Each tier shares the same per-format recipes — only the
---    capability envelope differs. Collapse to one the day effect rows unify.
+--    The published stdio-MCP embedder configs launch with `--caps IO,FS,Env`;
+--    handing them Process would break every one at runtime. Each tier shares
+--    the same per-format recipes — only the capability envelope differs.
 --
 -- 3. parseDocumentPure REFUSES formats it cannot do correctly rather than
 --    doing them partially. Returning un-expanded LaTeX from the pure path
@@ -1849,8 +1848,8 @@ func orchEmlResolveOneBlock(owner: string, block: Block, counter: int, projectRo
 -- PDFs go through the pdftotext -> docling ladder. Crucially this NEVER calls
 -- exit(): an attachment that cannot be read is one bad file inside somebody's
 -- mailbox, not a reason to abandon the message — let alone the rest of a batch
--- (ailang#607, where exit() inside a batch item panics the whole run). The
--- failure becomes a visible block instead, so it cannot pass for success.
+-- (ailang#607, since fixed upstream, previously panicked batches on exit()).
+-- The failure becomes a visible block instead, so it cannot pass for success.
 func orchEmlParseAttachment(filepath: string, ext: string, projectRoot: string)
   -> [Block] ! {IO, FS, Process} {
   if ext == "docx" then parseDocxWithEmbedded(filepath)
@@ -2027,9 +2026,10 @@ pure func orchSameWarnings(xs: [string], ys: [string]) -> bool =
 -- configs (Claude Desktop, VS Code, Cursor, Claude Code) with `--caps IO,FS,Env`
 -- — no Process. Routing it through parseDocument would statically require
 -- Process and break every one of those configs at runtime, even though the AI
--- branch never shells out. Effects are static, and AILANG has no effect-row
--- polymorphism to express "Process only on the branch that uses it"
--- (ailang#616), so the capability tiers become separate entry points:
+-- branch never shells out. The capability tiers are kept as separate explicit
+-- entry points (`ailang#616` effect-row polymorphism has since been fixed
+-- upstream) so `parseDocumentPure ! {FS}` stays the deterministic/zero-AI
+-- boundary and each caller's static capability envelope is unmistakable:
 --
 --   parseDocumentPure  ! {FS}                          deterministic only
 --   parseDocumentAI    ! {AI, Clock, Env, FS, IO, Net} + AI, no subprocess
