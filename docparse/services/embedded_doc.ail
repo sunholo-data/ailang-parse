@@ -1,0 +1,132 @@
+module docparse/services/embedded_doc
+
+import std/zip (readEntryBytes)
+import std/fs (mkdirAllResult, writeFileBytesResult, removeFileResult, renameFileResult)
+import std/bytes (fromBase64)
+import std/crypto (sha256Bytes, sha256Hex)
+import std/string (length, substring, toLower, split)
+import std/list (last)
+import std/option (Option, Some, None)
+import std/result (Result, Ok, Err)
+import docparse/types/document (Block, mkText)
+
+-- A document inside a document: an e-mail attachment, a file inside a ZIP, a
+-- workbook behind a PPTX chart. std/zip reads only from a path, so every one
+-- of them has to reach its parser through a temp file. This module owns that
+-- step for all of them, so the naming, the size cap and the cleanup are the
+-- same everywhere instead of being re-invented per container.
+--
+-- Callers pass the parser as a callback, which keeps this module free of any
+-- parser import (no cycles: the PPTX path parses DOCX/XLSX, the e-mail path
+-- parses PPTX, the ZIP path parses everything) and lets each caller keep its
+-- own effects (`e`): the e-mail path needs Process for the PDF ladder, the
+-- PPTX path needs only FS.
+
+-- Decoded bytes one embedded document may have, checked before decoding.
+export pure func embeddedBytesCap() -> int = 33554432   -- 32 MiB
+
+export pure func embeddedTempDir() -> string = "/tmp/docparse-embedded"
+
+-- The temp name of the idx-th embedded document of `owner`.
+--
+-- Unique per (container path, document bytes, position). The container path
+-- is what separates concurrent parses: every API upload, and every e-mail or
+-- ZIP the CLI is handed, has its own path. The e-mail and ZIP paths used to
+-- name their temp files from a walk counter alone (/tmp/ailang_email_attach_0,
+-- /tmp/docparse-zip-0), so two parses running at once wrote, parsed and
+-- deleted each other's files.
+export pure func embeddedTempStem(owner: string, bytesHash: string, idx: int) -> string
+  tests [
+    (("/a/deck.pptx", "0123456789abcdefFFFF", 2),
+     "/tmp/docparse-embedded/docparse-embed-f0cad2ce4452f8c5-0123456789abcdef-2")
+  ]
+{
+  "${embeddedTempDir()}/docparse-embed-${substring(sha256Hex(owner), 0, 16)}-${substring(bytesHash, 0, 16)}-${show(idx)}"
+}
+
+-- Lower-case extension with its dot ("" when the name has none), used both
+-- to name the temp file and, by callers, to pick a parser.
+export pure func embeddedExt(name: string) -> string
+  tests [
+    ("ppt/embeddings/Microsoft_Excel_Worksheet.XLSX", ".xlsx"),
+    ("report.final.docx", ".docx"),
+    ("README", ""),
+    ("dir.v2/README", "")
+  ]
+{
+  let base = match last(split(name, "/")) { Some(b) => b, None => name };
+  match last(split(base, ".")) {
+    Some(e) => if e == base then "" else ".${toLower(e)}",
+    None => ""
+  }
+}
+
+-- What reading an entry out of a container gave.
+export type EmbeddedRead =
+  | EmbeddedMissing             -- no such entry: a dangling link, not content
+  | EmbeddedTooLarge(int)       -- decoded size, over embeddedBytesCap()
+  | EmbeddedUndecodable
+  | EmbeddedBytes(bytes)
+
+-- Read one ZIP entry's bytes, refusing anything over the cap BEFORE it is
+-- decoded (the size is computed from the base64 length).
+export func embeddedReadEntry(container: string, entry: string) -> EmbeddedRead ! {FS} =
+  match readEntryBytes(container, entry) {
+    Err(_) => EmbeddedMissing,
+    Ok(b64) => embeddedDecode(b64)
+  }
+
+-- Decode base64 an earlier pass kept (e-mail attachments), same cap.
+export pure func embeddedDecode(b64: string) -> EmbeddedRead = {
+  let rawLen = (length(b64) * 3) / 4;
+  if rawLen > embeddedBytesCap() then EmbeddedTooLarge(rawLen)
+  else match fromBase64(b64) {
+    None => EmbeddedUndecodable,
+    Some(b) => EmbeddedBytes(b)
+  }
+}
+
+-- The one sentence every caller uses for a document it could not open.
+export pure func embeddedReadProblem(r: EmbeddedRead) -> string =
+  match r {
+    EmbeddedMissing => "is missing from its container",
+    EmbeddedTooLarge(n) => "skipped: ${show(n)} bytes exceeds the ${show(embeddedBytesCap())}-byte limit for an embedded document",
+    EmbeddedUndecodable => "could not be decoded",
+    EmbeddedBytes(_) => ""
+  }
+
+-- Write `bytes` to a temp file named for `name`'s extension, run `parse` on
+-- its path, remove it, and return what `parse` returned. Err only when the
+-- file could not be written; the caller words that for its own container.
+--
+-- Written as <stem>.part and renamed into place, so a parser never sees half
+-- a file. Removed whether or not `parse` found anything.
+export func embeddedWithTempFile(owner: string, name: string, idx: int, bytes: bytes,
+                                 parse: (string) -> [Block] ! {FS, e})
+  -> Result[[Block], string] ! {FS, e} =
+  match mkdirAllResult(embeddedTempDir()) {
+    Err(msg) => Err(msg),
+    Ok(_) => {
+      let stem = embeddedTempStem(owner, sha256Bytes(bytes), idx);
+      let path = "${stem}${embeddedExt(name)}";
+      let part = "${stem}.part";
+      match writeFileBytesResult(part, bytes) {
+        Err(msg) => Err(msg),
+        Ok(_) => match renameFileResult(part, path) {
+          Err(msg) => {
+            let _ = removeFileResult(part);
+            Err(msg)
+          },
+          Ok(_) => {
+            let blocks = parse(path);
+            let _ = removeFileResult(path);
+            Ok(blocks)
+          }
+        }
+      }
+    }
+  }
+
+-- A warning-styled block for an embedded document that could not be read.
+export pure func embeddedNote(what: string, problem: string) -> Block =
+  mkText("[${what} ${problem}]", "placeholder", 0)
