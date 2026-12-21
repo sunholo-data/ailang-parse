@@ -234,6 +234,22 @@ The Block ADT has 9 variants. Each block is an S3 list with class `c("ailang_blo
 | `video` | `mime`, `data_length`, `description`, `transcription` |
 | `section` | `kind`, `children` (recursive) |
 | `change` | `change_type`, `author`, `date`, `text` |
+| `comment` | `id`, `block_id`, `parent_id`, `anchor_block_id`, `anchor_char_start`, `anchor_char_end` |
+
+## Citation anchors
+
+Every parsed block, table cell, and list item carries a deterministic `blk_<12-hex>` `id`, a `source` list (`part`, `path`, optional `page`/`bbox`), and 0-based character offsets (`char_start`, `char_end`) into `res$plain_text` (add `1L` to `char_start` when calling R's 1-based `substr()`):
+
+```r
+for (b in res$blocks) {
+  if (!is.na(b$char_start) && !is.na(b$char_end) && b$char_start >= 0L) {
+    quote <- substr(res$plain_text, b$char_start + 1L, b$char_end)
+    cat(sprintf("[%s] (%s#%s) %s\n", b$id, b$source$part, b$source$path, quote))
+  }
+}
+```
+
+On `comment` blocks, `id` stays the comment ID (preserving `parent_id` threading), while `block_id` holds the deterministic `blk_<12-hex>` ID and `anchor_block_id` / `anchor_char_start` / `anchor_char_end` point to the annotated span.
 
 ## Error handling
 

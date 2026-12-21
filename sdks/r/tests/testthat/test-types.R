@@ -188,3 +188,84 @@ test_that("inline runs decode href", {
   expect_equal(ailangparse:::.block_from_list(
     list(type = "text", runs = list(list(text = "plain"))))$runs[[1]]$href, "")
 })
+
+test_that("citation anchors decode and slice plain_text", {
+  plain <- "Termination\nEither party may terminate.\nFee\n$100\nItem A\nItem B\nPlease review"
+  res <- ailangparse:::.parse_result_from_list(list(
+    status = "success",
+    filename = "msa.docx",
+    format = "zip-office",
+    plainText = plain,
+    blocks = list(
+      list(
+        type = "heading", id = "blk_111111111111", text = "Termination", level = 2L,
+        source = list(part = "word/document.xml", path = "body/p[0]", page = 2L, bbox = c(72, 120.5, 540, 140)),
+        charStart = 0L, charEnd = 11L
+      ),
+      list(
+        type = "table", id = "blk_333333333333",
+        source = list(part = "word/document.xml", path = "body/tbl[0]"),
+        charStart = 40L, charEnd = 48L,
+        headers = list(list(text = "Fee", id = "blk_333333333334",
+                            source = list(part = "word/document.xml", path = "body/tbl[0]/tr[0]/tc[0]"),
+                            charStart = 40L, charEnd = 43L)),
+        rows = list(list(list(text = "$100", id = "blk_333333333335",
+                              source = list(part = "word/document.xml", path = "body/tbl[0]/tr[1]/tc[0]"),
+                              charStart = 44L, charEnd = 48L)))
+      ),
+      list(
+        type = "list", id = "blk_444444444444",
+        items = list("Item A", "Item B"),
+        itemAnchors = list(
+          list(id = "blk_444444444445", source = list(part = "word/document.xml", path = "body/list[0]/li[0]"),
+               charStart = 49L, charEnd = 55L),
+          list(id = "blk_444444444446", source = list(part = "word/document.xml", path = "body/list[0]/li[1]"),
+               charStart = 56L, charEnd = 62L)
+        )
+      ),
+      list(
+        type = "comment", id = "7", blockId = "blk_555555555555", parentId = "3",
+        text = "Please review", anchored = TRUE, anchorKind = "range", anchorText = "terminate",
+        anchorBlockId = "blk_222222222222", anchorCharStart = 29L, anchorCharEnd = 38L,
+        source = list(part = "word/comments.xml", path = "comments/c[7]"),
+        charStart = 63L, charEnd = 76L
+      )
+    )
+  ))
+
+  expect_equal(res$plain_text, plain)
+  h <- res$blocks[[1]]
+  expect_equal(h$id, "blk_111111111111")
+  expect_equal(h$source$page, 2L)
+  expect_equal(h$source$bbox, c(72, 120.5, 540, 140))
+  # API offsets are 0-based [start, end); R substr() is 1-based inclusive.
+  expect_equal(substr(res$plain_text, h$char_start + 1L, h$char_end), "Termination")
+
+  cell <- res$blocks[[2]]$rows[[1]][[1]]
+  expect_equal(cell$id, "blk_333333333335")
+  expect_equal(substr(res$plain_text, cell$char_start + 1L, cell$char_end), "$100")
+
+  lst <- res$blocks[[3]]
+  expect_length(lst$item_anchors, 2L)
+  expect_equal(substr(res$plain_text, lst$item_anchors[[2]]$char_start + 1L, lst$item_anchors[[2]]$char_end), "Item B")
+
+  cm <- res$blocks[[4]]
+  expect_equal(cm$id, "7")
+  expect_equal(cm$parent_id, "3")
+  expect_equal(cm$block_id, "blk_555555555555")
+  expect_equal(cm$anchor_block_id, "blk_222222222222")
+  expect_equal(substr(res$plain_text, cm$anchor_char_start + 1L, cm$anchor_char_end), "terminate")
+})
+
+test_that("citation anchor fields default cleanly on legacy blocks", {
+  b <- ailangparse:::.block_from_list(list(type = "text", text = "hi"))
+  expect_null(b$source)
+  expect_true(is.na(b$char_start))
+  expect_true(is.na(b$char_end))
+  expect_length(b$item_anchors, 0L)
+  expect_equal(b$block_id, "")
+  expect_equal(b$anchor_block_id, "")
+  expect_true(is.na(b$anchor_char_start))
+  expect_true(is.na(b$anchor_char_end))
+  expect_equal(ailangparse:::.parse_result_from_list(list(status = "ok"))$plain_text, "")
+})

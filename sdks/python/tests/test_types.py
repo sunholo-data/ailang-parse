@@ -416,3 +416,122 @@ def test_inline_run_href():
         {"text": "docs", "href": "https://example.com"}, {"text": " plain"}]})
     assert b.runs[0].href == "https://example.com"
     assert b.runs[1].href == ""
+
+
+class TestCitationAnchors:
+    def test_full_document_and_slices(self):
+        from ailang_parse import SourceLocation, ItemAnchor
+        plain = "Termination\nEither party may terminate.\nFee\n$100\nItem A\nItem B\nPlease review"
+        r = ParseResult.from_dict({
+            "status": "success",
+            "filename": "msa.docx",
+            "format": "zip-office",
+            "plainText": plain,
+            "blocks": [
+                {
+                    "type": "heading",
+                    "id": "blk_111111111111",
+                    "text": "Termination",
+                    "level": 2,
+                    "source": {"part": "word/document.xml", "path": "body/p[0]", "page": 2, "bbox": [72, 120.5, 540, 140]},
+                    "charStart": 0,
+                    "charEnd": 11,
+                },
+                {
+                    "type": "text",
+                    "id": "blk_222222222222",
+                    "text": "Either party may terminate.",
+                    "source": {"part": "word/document.xml", "path": "body/p[1]"},
+                    "charStart": 12,
+                    "charEnd": 39,
+                },
+                {
+                    "type": "table",
+                    "id": "blk_333333333333",
+                    "source": {"part": "word/document.xml", "path": "body/tbl[0]"},
+                    "charStart": 40,
+                    "charEnd": 48,
+                    "headers": [
+                        {"text": "Fee", "id": "blk_333333333334", "source": {"part": "word/document.xml", "path": "body/tbl[0]/tr[0]/tc[0]"}, "charStart": 40, "charEnd": 43},
+                    ],
+                    "rows": [
+                        [{"text": "$100", "id": "blk_333333333335", "source": {"part": "word/document.xml", "path": "body/tbl[0]/tr[1]/tc[0]"}, "charStart": 44, "charEnd": 48}],
+                    ],
+                },
+                {
+                    "type": "list",
+                    "id": "blk_444444444444",
+                    "items": ["Item A", "Item B"],
+                    "source": {"part": "word/document.xml", "path": "body/list[0]"},
+                    "charStart": 49,
+                    "charEnd": 62,
+                    "itemAnchors": [
+                        {"id": "blk_444444444445", "source": {"part": "word/document.xml", "path": "body/list[0]/li[0]"}, "charStart": 49, "charEnd": 55},
+                        {"id": "blk_444444444446", "source": {"part": "word/document.xml", "path": "body/list[0]/li[1]"}, "charStart": 56, "charEnd": 62},
+                    ],
+                },
+                {
+                    "type": "comment",
+                    "id": "7",
+                    "blockId": "blk_555555555555",
+                    "parentId": "3",
+                    "text": "Please review",
+                    "anchored": True,
+                    "anchorKind": "range",
+                    "anchorText": "terminate",
+                    "anchorBlockId": "blk_222222222222",
+                    "anchorCharStart": 29,
+                    "anchorCharEnd": 38,
+                    "source": {"part": "word/comments.xml", "path": "comments/c[7]"},
+                    "charStart": 63,
+                    "charEnd": 76,
+                },
+            ],
+        })
+
+        assert r.plain_text == plain
+        h = r.blocks[0]
+        assert isinstance(h.source, SourceLocation)
+        assert h.source.page == 2
+        assert h.source.bbox == [72.0, 120.5, 540.0, 140.0]
+        assert h.char_start == 0
+        assert r.plain_text[h.char_start:h.char_end] == h.text
+
+        cell = r.blocks[2].rows[0][0]
+        assert cell.id == "blk_333333333335"
+        assert r.plain_text[cell.char_start:cell.char_end] == "$100"
+
+        lst = r.blocks[3]
+        assert len(lst.item_anchors) == 2
+        assert isinstance(lst.item_anchors[0], ItemAnchor)
+        assert r.plain_text[lst.item_anchors[1].char_start:lst.item_anchors[1].char_end] == "Item B"
+
+        cm = r.blocks[4]
+        assert cm.id == "7"
+        assert cm.parent_id == "3"
+        assert cm.block_id == "blk_555555555555"
+        assert cm.anchor_block_id == "blk_222222222222"
+        assert r.plain_text[cm.anchor_char_start:cm.anchor_char_end] == "terminate"
+
+    def test_defaults_and_negative_one_preserved(self):
+        legacy = Block.from_dict({"type": "text", "text": "hi"})
+        assert legacy.source is None
+        assert legacy.char_start is None
+        assert legacy.char_end is None
+        assert legacy.item_anchors == []
+        assert legacy.block_id == ""
+        assert legacy.anchor_block_id == ""
+        assert legacy.anchor_char_start is None
+        assert legacy.anchor_char_end is None
+
+        unanchored = Block.from_dict({
+            "type": "comment",
+            "id": "9",
+            "anchorBlockId": "",
+            "anchorCharStart": -1,
+            "anchorCharEnd": -1,
+        })
+        assert unanchored.anchor_char_start == -1
+        assert unanchored.anchor_char_end == -1
+
+        assert ParseResult.from_dict({"status": "ok"}).plain_text == ""

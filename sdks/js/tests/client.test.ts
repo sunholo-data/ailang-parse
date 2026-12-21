@@ -1028,3 +1028,124 @@ describe("FILE_TOO_LARGE", () => {
     });
   });
 });
+
+// ── Citation anchors ──
+
+describe("citation anchors", () => {
+  it("preserves plainText, block/cell/item anchors, and comment threading", async () => {
+    const plainText = "Termination\nEither party may terminate.\nFee\n$100\nItem A\nItem B\nPlease review";
+    setMock(200, {
+      result: JSON.stringify({
+        status: "success",
+        filename: "msa.docx",
+        format: "zip-office",
+        plainText,
+        blocks: [
+          {
+            type: "heading",
+            id: "blk_111111111111",
+            text: "Termination",
+            level: 2,
+            source: { part: "word/document.xml", path: "body/p[0]", page: 2, bbox: [72, 120.5, 540, 140] },
+            charStart: 0,
+            charEnd: 11,
+          },
+          {
+            type: "text",
+            id: "blk_222222222222",
+            text: "Either party may terminate.",
+            source: { part: "word/document.xml", path: "body/p[1]" },
+            charStart: 12,
+            charEnd: 39,
+          },
+          {
+            type: "table",
+            id: "blk_333333333333",
+            source: { part: "word/document.xml", path: "body/tbl[0]" },
+            charStart: 40,
+            charEnd: 48,
+            headers: [
+              { text: "Fee", id: "blk_333333333334", source: { part: "word/document.xml", path: "body/tbl[0]/tr[0]/tc[0]" }, charStart: 40, charEnd: 43 },
+            ],
+            rows: [
+              [{ text: "$100", id: "blk_333333333335", source: { part: "word/document.xml", path: "body/tbl[0]/tr[1]/tc[0]" }, charStart: 44, charEnd: 48 }],
+            ],
+          },
+          {
+            type: "list",
+            id: "blk_444444444444",
+            items: ["Item A", "Item B"],
+            source: { part: "word/document.xml", path: "body/list[0]" },
+            charStart: 49,
+            charEnd: 62,
+            itemAnchors: [
+              { id: "blk_444444444445", source: { part: "word/document.xml", path: "body/list[0]/li[0]" }, charStart: 49, charEnd: 55 },
+              { id: "blk_444444444446", source: { part: "word/document.xml", path: "body/list[0]/li[1]" }, charStart: 56, charEnd: 62 },
+            ],
+          },
+          {
+            type: "comment",
+            id: "7",
+            blockId: "blk_555555555555",
+            parentId: "3",
+            text: "Please review",
+            anchored: true,
+            anchorKind: "range",
+            anchorText: "terminate",
+            anchorBlockId: "blk_222222222222",
+            anchorCharStart: 29,
+            anchorCharEnd: 38,
+            source: { part: "word/comments.xml", path: "comments/c[7]" },
+            charStart: 63,
+            charEnd: 76,
+          },
+        ],
+        metadata: {},
+        summary: { totalBlocks: 5 },
+      }),
+    });
+
+    const c = new DocParse({ apiKey: "dp_test", baseUrl });
+    const r = await c.parse("msa.docx");
+    assert.equal(r.plainText, plainText);
+
+    const h = r.blocks[0];
+    assert.equal(h.id, "blk_111111111111");
+    assert.equal(h.source?.page, 2);
+    assert.deepEqual(h.source?.bbox, [72, 120.5, 540, 140]);
+    assert.equal(r.plainText?.slice(h.charStart, h.charEnd), h.text);
+
+    const cell = r.blocks[2].rows?.[0][0];
+    assert.equal(cell?.id, "blk_333333333335");
+    assert.equal(r.plainText?.slice(cell?.charStart, cell?.charEnd), "$100");
+
+    const lst = r.blocks[3];
+    assert.equal(lst.itemAnchors?.length, lst.items?.length);
+    assert.equal(r.plainText?.slice(lst.itemAnchors?.[1].charStart, lst.itemAnchors?.[1].charEnd), "Item B");
+
+    const cm = r.blocks[4];
+    assert.equal(cm.id, "7");
+    assert.equal(cm.parentId, "3");
+    assert.equal(cm.blockId, "blk_555555555555");
+    assert.equal(cm.anchorBlockId, "blk_222222222222");
+    assert.equal(r.plainText?.slice(cm.anchorCharStart, cm.anchorCharEnd), "terminate");
+  });
+
+  it("defaults plainText to empty string on legacy responses", async () => {
+    setMock(200, {
+      result: JSON.stringify({
+        status: "ok",
+        filename: "old.docx",
+        format: "docx",
+        blocks: [{ type: "text", text: "hi" }],
+        metadata: {},
+        summary: { totalBlocks: 1 },
+      }),
+    });
+    const c = new DocParse({ apiKey: "dp_test", baseUrl });
+    const r = await c.parse("old.docx");
+    assert.equal(r.plainText, "");
+    assert.equal(r.blocks[0].source, undefined);
+    assert.equal(r.blocks[0].charStart, undefined);
+  });
+});

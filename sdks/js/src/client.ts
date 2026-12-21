@@ -418,6 +418,7 @@ export class DocParse {
       metadata: data?.metadata || ({} as any),
       summary: data?.summary || ({} as any),
       text: data?.text || "",
+      plainText: data?.plainText ?? "",
       markdown: data?.markdown || "",
       sections: data?.sections || [],
     };

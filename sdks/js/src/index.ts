@@ -30,7 +30,7 @@ export { DocParse } from "./client.js";
 export { UnstructuredClient } from "./compat.js";
 export { KeyManager } from "./keys.js";
 export type {
-  Block, Cell,
+  Block, Cell, SourceLocation, ItemAnchor,
   ParseResult, DocMetadata, DocProperty, Summary,
   HealthResult, FormatsResult,
   KeyInfo, Quota, Usage, UsageInfo,
