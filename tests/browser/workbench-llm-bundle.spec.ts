@@ -11,15 +11,15 @@ import { execFileSync } from "node:child_process";
 // Fixtures:
 //   docs/assets/sample_consulting_tender.pptx — the workbench's own sample:
 //     one PNG on slide 2 that carries authored alt text.
-//   docs/assets/pandoc_inline_images.docx — two JPEGs with no description,
-//     the case a no-API-key evaluator actually hits.
+//   docs/assets/sample_inline_images.docx — two synthetic JPEGs with no
+//     description, the case a no-API-key evaluator actually hits.
 //   docs/assets/comments.docx — Office authorship and editing history:
 //     TotalTime 25 (minutes), cp:revision 10, creator / last modified by.
 //   docs/assets/sample_odt.odt — the ODF equivalents: meta:editing-duration
 //     PT27S, one editing cycle, nanosecond creation timestamp.
 
 const DECK = resolve(__dirname, "../../docs/assets/sample_consulting_tender.pptx");
-const DOCX = resolve(__dirname, "../../docs/assets/pandoc_inline_images.docx");
+const DOCX = resolve(__dirname, "../../docs/assets/sample_inline_images.docx");
 const AUTHORED = resolve(__dirname, "../../docs/assets/comments.docx");
 const ODT = resolve(__dirname, "../../docs/assets/sample_odt.odt");
 
@@ -167,13 +167,13 @@ test("workbench LLM bundle: undescribed images get the no-key path", async ({ pa
     page.waitForEvent("download"),
     page.locator("#wb-llm-callout [data-llm-bundle]").click(),
   ]);
-  expect(download.suggestedFilename()).toBe("pandoc_inline_images-llm-bundle.zip");
+  expect(download.suggestedFilename()).toBe("sample_inline_images-llm-bundle.zip");
   const zipPath = test.info().outputPath("bundle.zip");
   await download.saveAs(zipPath);
   const zip = readZip(zipPath);
   const images = zip.names.filter((n) => n.startsWith("images/")).sort();
   expect(images).toEqual(["images/image1.jpg", "images/image2.jpg"]);
-  const md = zip.text["pandoc_inline_images.md"];
+  const md = zip.text["sample_inline_images.md"];
   for (const img of images) expect(md).toContain(`](${img})`);
   expect(md).not.toContain("Gemini API key");
 

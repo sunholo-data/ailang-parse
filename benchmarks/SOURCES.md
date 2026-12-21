@@ -100,26 +100,21 @@ License: CC0 / Apache-2.0 (internal evaluation fixture)
 
 ## Additional Third-Party & Public Fixtures (outside OfficeDocBench)
 
-### arXivBench LaTeX Sources (`data/test_files/arxiv/`)
+### arXivBench LaTeX Sources (not committed — downloaded on demand)
 
-Subdirectories listed in `benchmarks/arxivbench/corpus_wanted.txt` contain
-`.tex`/`.bbl`/`.arxiv_id` files fetched from arXiv (PDFs, images, and style
-files are gitignored).
-
-License: Original authors / arXiv perpetual non-exclusive license (unless an
-individual paper declares a Creative Commons license on its arXiv abstract
-page). These files are **not** relicensed under Apache-2.0 and do not grant
-blanket third-party redistribution rights beyond their original arXiv terms.
-For strict redistribution hygiene, replace committed paper sources with
-on-demand downloads via `benchmarks/arxivbench/download_corpus.sh`.
+arXiv paper sources are **not committed** to this repository (they remain
+under their original authors' / arXiv perpetual non-exclusive licenses). Fetch
+them locally on demand with `benchmarks/arxivbench/download_corpus.sh` (see
+`benchmarks/arxivbench/corpus_wanted.txt`). Local script checks use the
+original Apache-2.0 fixture `data/test_files/synthetic_sample.tex` instead.
 
 ### Stress Test Fixtures (`data/test_files/stress/`)
 
-- `mollie-create-payment.html`: Captured public documentation page (Mollie).
-  Retains original copyright; used only as a large-HTML stress fixture, not
-  relicensed under Apache-2.0.
 - `poi_many_merges.xlsx`: Apache POI test fixture (Apache-2.0).
 - `eml_real_html_qp.eml`: Real-world quoted-printable email stress fixture.
+
+*(The scraped `mollie-create-payment.html` stress fixture and its generated
+JSON snapshot were removed from the repository during licensing cleanup.)*
 
 ### Sunholo Homepage Snapshot (`data/test_files/sunholo_homepage.html`)
 
@@ -133,14 +128,18 @@ First-party HTML snapshot (`© 2025 Holosun ApS`).
 
 ### Website Demo Assets (`docs/assets/`)
 
-Demo sample files under `docs/assets/` include:
-- Original/generated fixtures (`sample.*`, `sample_consulting_tender.pptx` via
-  `docs/scripts/build-pptx-demo.py`, `health_declaration_example.*`,
+Demo sample files under `docs/assets/` contain **zero GPL-2.0 files**:
+- Original/generated fixtures (`sample.*`, `sample_inline_images.docx`,
+  `sample_consulting_tender.pptx` via `docs/scripts/build-pptx-demo.py`,
+  `health_declaration_example.*`,
   `docs/assets/{docx-parsing,pptx-parsing,xlsx-parsing,markdown-to-excel,pdf-to-powerpoint,pdf-to-word}/`): Apache-2.0.
-- Copies of third-party benchmark fixtures (`pandoc_basic.xlsx`,
-  `pandoc_inline_images.docx`, `pandoc_planets.md` — GPL-2.0-or-later from
-  Pandoc; `poi_sampleshow.pptx`, `poi_two_sheets.xlsx` — Apache-2.0 from Apache
-  POI; `python_pptx_table.pptx` — MIT from python-pptx). These retain their
-  upstream licenses listed above.
+- Copies of permissive third-party benchmark fixtures (`poi_sampleshow.pptx`,
+  `poi_two_sheets.xlsx` — Apache-2.0 from Apache POI; `python_pptx_table.pptx`
+  — MIT from python-pptx). These retain their upstream licenses listed above.
 - `docs/data/sec-s1-demo.json`: Parsed output derived from a public U.S. SEC
   Form S-1 filing (`sec.gov` EDGAR public filing).
+
+*(Previously committed `docs/assets/pandoc_basic.xlsx`,
+`docs/assets/pandoc_planets.md`, and `docs/assets/pandoc_inline_images.docx`
+were removed/replaced with the synthetic Apache-2.0
+`docs/assets/sample_inline_images.docx`.)*

@@ -89,7 +89,7 @@ All third-party assets committed to the repository are listed below with exact p
 
 Benchmark annotations in `benchmarks/officedocbench/ground_truth/` are licensed under **CC-BY-4.0** (Copyright 2026 Holosun ApS). Evaluation code in `benchmarks/officedocbench/` is **Apache-2.0**.
 
-Third-party sample documents under `data/test_files/`, `tests/fixtures/`, and `docs/assets/` retain their original upstream licenses (including `GPL-2.0-or-later` Pandoc fixtures, `MPL-2.0` LibreOffice fixtures, and arXiv paper sources under their original arXiv/author licenses). See [benchmarks/SOURCES.md](benchmarks/SOURCES.md) for the complete file-by-file inventory.
+Third-party sample documents under `data/test_files/` and `tests/fixtures/` retain their original upstream licenses (including `GPL-2.0-or-later` Pandoc and `MPL-2.0` LibreOffice test fixtures used solely in OfficeDocBench). Neither arXiv paper sources nor third-party scraped documentation pages are committed (arXivBench downloads on demand via `benchmarks/arxivbench/download_corpus.sh`), and website demo assets under `docs/assets/` contain zero `GPL-2.0` files. See [benchmarks/SOURCES.md](benchmarks/SOURCES.md) for the complete file-by-file inventory.
 
 ---
 
