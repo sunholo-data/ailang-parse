@@ -35,7 +35,7 @@ Useful links:
 
 }
 \author{
-\strong{Maintainer}: Sunholo \email{dev@sunholo.com}
+\strong{Maintainer}: Holosun ApS \email{m@sunholo.com}
 
 }
 \keyword{internal}

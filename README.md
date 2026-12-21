@@ -331,4 +331,6 @@ See [benchmarks/](benchmarks/) for details.
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). All versions of AILANG Parse (including v0.63.0–v0.68.0+), the client SDKs in [`sdks/`](sdks/), and the OfficeDocBench code in [`benchmarks/officedocbench/`](benchmarks/officedocbench/) are available under the Apache License, Version 2.0.
+Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). All versions of AILANG Parse — including v0.63.0–v0.68.0, which were retroactively relicensed from FSL-1.1-ALv2 back to Apache-2.0 by copyright holder **Holosun ApS** (CVR 44324687, Denmark) on 9 December 2026 — together with all client SDKs in [`sdks/`](sdks/) and the OfficeDocBench evaluation code in [`benchmarks/officedocbench/`](benchmarks/officedocbench/) are licensed under the Apache License, Version 2.0.
+
+See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for the complete boundary between the Apache-2.0 core, optional Python backends, external system CLI subprocesses (`poppler`, `LibreOffice`, optional `LibreDWG`), benchmark-only dependencies, and vendored assets.
