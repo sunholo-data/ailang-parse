@@ -1,0 +1,971 @@
+module docparse/services/pdf_poppler_text
+
+-- Pure-AILANG port of the poppler text-extraction, word-bbox, page-count,
+-- and scanned-PDF text-layer audit backends from assets/pdf_backends/adapter.py:
+--   run_pdftotext, run_pdftotext_paged, run_words,
+--   _blocks_from_plaintext, _pdftotext_pages, _pdf_page_count,
+--   _text_layer, _picture_pages.
+--
+-- Effect discipline: every effectful function uses at most `! {Process}`
+-- (no FS, no Env, no Clock). No dependency on pdf_backend_external.
+
+import std/process (exec)
+import std/bytes (fromInts, toString as bytesToString)
+import std/list (map, filter, foldl, reverse, sortBy, any, drop, range, nthOr, length as listLength)
+import std/map (empty as emptyMap, lookup as mapLookup, fromList as mapFromList)
+import std/string (length, trim, toLower, split, join, find, substring, charAt, charCode, startsWith, replace, stringToInt, stringToFloat, intToStr, foldChars, words, compare)
+import std/math (intToFloat)
+import std/option (Option, Some, None, getOrElse)
+import std/result (Result, Ok, Err)
+import docparse/services/pdf_furniture (pdfFurnitureKey)
+import docparse/services/pdf_annotations (PdfWord)
+import docparse/types/document (Block, TextBlock, SectionBlock, DocMetadata, mkText, mkNamedSection, emptyMetadata)
+
+-- =====================================================================
+-- Public types
+-- =====================================================================
+
+-- Mirrors PdfTextLayer from pdf_backend_external.ail (kept local to avoid
+-- circular imports).
+export type PopplerTextLayer = {
+  known: bool,
+  pages: int,
+  textlessPages: [int],
+  distinctWords: int,
+  popplerPageWords: [int],
+  pdftotextPageWords: [int]
+}
+
+export type PopplerDocResult = {
+  metadata: DocMetadata,
+  blocks: [Block],
+  textLayer: PopplerTextLayer
+}
+
+-- =====================================================================
+-- Constants (matching assets/pdf_backends/adapter.py)
+-- =====================================================================
+
+pure func pptTlMinChars() -> int = 12
+pure func pptTlScanCover() -> float = 0.5
+pure func pptTlFragmentChars() -> int = 4
+
+-- max(2, ceil(n * 0.4)) using exact rational arithmetic: 0.4 == 2/5.
+pure func pptRepeatNeed(pageCount: int) -> int
+  ensures { result >= 2 }
+  tests [(0, 2), (1, 2), (2, 2), (3, 2), (4, 2), (5, 2), (6, 3), (10, 4), (15, 6), (20, 8), (40, 16), (78, 32)]
+{
+  if pageCount <= 0 then 2
+  else
+    let q = (pageCount * 2 + 4) / 5 in
+    if q < 2 then 2 else q
+}
+
+-- =====================================================================
+-- Shared string / character helpers
+-- =====================================================================
+
+-- Normalise line endings (\r\n, \r) to \n and split into lines.
+pure func pptSplitLines(text: string) -> [string] =
+  split(replace(replace(text, "\r\n", "\n"), "\r", "\n"), "\n")
+
+-- Drop the last element of a non-empty list (tail-recursive).
+pure func pptDropLast[a](xs: [a]) -> [a] =
+  pptDropLastAcc(xs, [])
+
+pure func pptDropLastAcc[a](xs: [a], accRev: [a]) -> [a] =
+  match xs {
+    [] => reverse(accRev),
+    [_] => reverse(accRev),
+    x :: rest => pptDropLastAcc(rest, x :: accRev)
+  }
+
+-- Unicode whitespace check (matches Python's str.isspace for common chars).
+pure func pptIsSpace(c: string) -> bool {
+  let n = charCode(c);
+  n == 32 || n == 9 || n == 10 || n == 11 || n == 12 || n == 13 ||
+  n == 28 || n == 29 || n == 30 || n == 31 || n == 133 || n == 160 ||
+  (n >= 8192 && n <= 8202) || n == 8232 || n == 8233 || n == 8239 ||
+  n == 8287 || n == 12288 || n == 65279
+}
+
+-- Right-strip trailing whitespace while preserving leading indentation.
+type PptRstripState = { out: string, ws: string }
+
+pure func pptRstrip(s: string) -> string
+  tests [("  hello   ", "  hello"), ("  a\tb \t ", "  a\tb"), ("   ", ""), ("", "")]
+{
+  let st = foldChars(\acc c.
+    if pptIsSpace(c) then { out: acc.out, ws: "${acc.ws}${c}" }
+    else { out: "${acc.out}${acc.ws}${c}", ws: "" },
+    { out: "", ws: "" },
+    s);
+  st.out
+}
+
+-- Count non-whitespace characters (mirrors adapter.py _tl_chars).
+pure func pptCountNonWs(s: string) -> int
+  tests [("", 0), ("   \t ", 0), ("a b\tc", 3), ("æøå 1", 4)]
+{
+  foldChars(\acc c. if pptIsSpace(c) then acc else acc + 1, 0, s)
+}
+
+-- Unicode-aware letter check (mirrors Python's regex [^\W\d_]).
+-- Excludes ASCII digits, underscore, punctuation, Latin-1 symbols (·, ©, «, »,
+-- ×, ÷, etc.), dashes, quotes, bullets, arrows, math, box drawing, and PUA.
+pure func pptIsLetter(c: string) -> bool {
+  let n = charCode(c);
+  if (n >= 65 && n <= 90) || (n >= 97 && n <= 122) then true
+  else if n <= 191 then false
+  else if n == 215 || n == 247 then false
+  else if n >= 192 && n <= 687 then true        -- Latin-1, Latin Ext-A/B, IPA
+  else if n >= 880 && n <= 1327 then true       -- Greek, Cyrillic
+  else if n >= 1424 && n <= 1791 then true      -- Hebrew, Arabic
+  else if n >= 2304 && n <= 3711 then true      -- Devanagari..Lao scripts
+  else if n >= 7680 && n <= 8191 then true      -- Latin Ext Additional, Greek Ext
+  else if n >= 12352 && n <= 12543 then true    -- Hiragana, Katakana
+  else if n >= 13312 && n <= 40959 then true    -- CJK Unified Ideographs
+  else if n >= 44032 && n <= 55203 then true    -- Hangul Syllables
+  else if n >= 64256 && n <= 64262 then true    -- alphabetic ligatures ff..st
+  else false
+}
+
+pure func pptHasLetter(s: string) -> bool
+  tests [("", false), ("123 / 456", false), ("# # #", false), ("· © — •", false),
+         ("abc", true), ("Page #", true), ("æøå", true), ("ÆØÅ", true), ("café", true), ("über", true)]
+{
+  foldChars(\found c. if found then true else pptIsLetter(c), false, s)
+}
+
+pure func pptIsDigit(c: string) -> bool {
+  let n = charCode(c);
+  n >= 48 && n <= 57
+}
+
+pure func pptIsDigitsDot(s: string) -> bool =
+  length(s) > 0 && foldChars(\ok c. ok && (pptIsDigit(c) || c == "."), true, s)
+
+pure func pptParsePosFloat(s: string) -> Option[float] =
+  if not pptIsDigitsDot(s) then None
+  else match stringToFloat(s) {
+    Some(v) => Some(v),
+    None => match stringToInt(s) {
+      Some(n) => Some(intToFloat(n)),
+      None => None
+    }
+  }
+
+pure func pptParseHex(s: string) -> Option[int] =
+  if length(s) == 0 then None
+  else pptParseHexAcc(s, 0, length(s), 0)
+
+pure func pptParseHexAcc(s: string, i: int, len: int, acc: int) -> Option[int] =
+  if i >= len then Some(acc)
+  else
+    let n = charCode(charAt(s, i)) in
+    let d = if n >= 48 && n <= 57 then n - 48
+            else if n >= 65 && n <= 70 then n - 55
+            else if n >= 97 && n <= 102 then n - 87
+            else -1 in
+    if d < 0 then None
+    else pptParseHexAcc(s, i + 1, len, acc * 16 + d)
+
+pure func pptCodePointToStr(cp: int) -> string =
+  if cp <= 0 || cp > 1114111 then ""
+  else if cp < 128 then bytesToString(fromInts([cp]))
+  else if cp < 2048 then
+    bytesToString(fromInts([192 + cp / 64, 128 + cp % 64]))
+  else if cp < 65536 then
+    bytesToString(fromInts([224 + cp / 4096, 128 + (cp / 64) % 64, 128 + cp % 64]))
+  else
+    bytesToString(fromInts([
+      240 + cp / 262144,
+      128 + (cp / 4096) % 64,
+      128 + (cp / 64) % 64,
+      128 + cp % 64
+    ]))
+
+-- Deduplicate and count occurrences of sorted strings (O(n log n)).
+pure func pptCountStrings(xs: [string]) -> [(string, int)] {
+  let sorted = sortBy(\a b. compare(a, b), xs);
+  pptCountRuns(sorted, "", 0, [])
+}
+
+pure func pptCountRuns(sorted: [string], cur: string, count: int, accRev: [(string, int)]) -> [(string, int)] =
+  match sorted {
+    [] => if count > 0 then reverse((cur, count) :: accRev) else reverse(accRev),
+    x :: rest =>
+      if count == 0 then pptCountRuns(rest, x, 1, accRev)
+      else if x == cur then pptCountRuns(rest, cur, count + 1, accRev)
+      else pptCountRuns(rest, x, 1, (cur, count) :: accRev)
+  }
+
+pure func pptDedupStrings(xs: [string]) -> [string] =
+  match sortBy(\a b. compare(a, b), xs) {
+    [] => [],
+    x :: rest => pptDedupRuns(rest, x, [x])
+  }
+
+pure func pptDedupRuns(sorted: [string], cur: string, accRev: [string]) -> [string] =
+  match sorted {
+    [] => reverse(accRev),
+    x :: rest =>
+      if x == cur then pptDedupRuns(rest, cur, accRev)
+      else pptDedupRuns(rest, x, x :: accRev)
+  }
+
+-- =====================================================================
+-- pdftotext pages and plaintext blocks
+-- =====================================================================
+
+-- pdftotext ends every page with a form feed, so N pages split into N+1 parts,
+-- the last one empty. Mirrors adapter.py _pdftotext_pages.
+export pure func pdftotextPages(text: string) -> [string]
+  tests [
+    ("a\u{000c}b\u{000c}\u{000c}", ["a", "b", ""]),
+    ("no feeds", ["no feeds"]),
+    ("", [""]),
+    ("page1\u{000c}", ["page1"])
+  ]
+{
+  let parts = split(text, "\u{000c}");
+  if listLength(parts) > 1 then pptDropLast(parts) else parts
+}
+
+-- Convert pdftotext -layout output into text blocks. Paragraphs are
+-- blank-line separated; leading layout indentation is preserved verbatim.
+-- Form feeds delimit pages and act as paragraph breaks.
+-- Mirrors adapter.py _blocks_from_plaintext.
+export pure func blocksFromPlaintext(text: string) -> [Block] {
+  let lines = pptSplitLines(replace(text, "\u{000c}", "\n"));
+  pptBlocksFromLines(lines, [], [])
+}
+
+pure func pptBlocksFromLines(lines: [string], paraRev: [string], accRev: [Block]) -> [Block] =
+  match lines {
+    [] => reverse(pptFlushPara(paraRev, accRev)),
+    raw :: rest =>
+      if length(trim(raw)) == 0 then
+        pptBlocksFromLines(rest, [], pptFlushPara(paraRev, accRev))
+      else
+        pptBlocksFromLines(rest, pptRstrip(raw) :: paraRev, accRev)
+  }
+
+pure func pptFlushPara(paraRev: [string], accRev: [Block]) -> [Block] =
+  match paraRev {
+    [] => accRev,
+    _ =>
+      let chunk = pptRstrip(join("\n", reverse(paraRev))) in
+      if length(trim(chunk)) > 0 then mkText(chunk, "Normal", 0) :: accRev
+      else accRev
+  }
+
+-- Build paged blocks matching decodeBlocksPaged on run_pdftotext_paged:
+-- emit page-break section only when a page emits at least one block.
+pure func pptBuildPagedBlocks(pages: [string], pno: int, accRev: [Block]) -> [Block] =
+  match pages {
+    [] => reverse(accRev),
+    ptext :: rest =>
+      let pblocks = blocksFromPlaintext(ptext) in
+      match pblocks {
+        [] => pptBuildPagedBlocks(rest, pno + 1, accRev),
+        _ =>
+          let nextAcc = pptPrependAll(pblocks, mkNamedSection("page-break", show(pno), []) :: accRev) in
+          pptBuildPagedBlocks(rest, pno + 1, nextAcc)
+      }
+  }
+
+pure func pptPrependAll[a](xs: [a], accRev: [a]) -> [a] =
+  match xs {
+    [] => accRev,
+    x :: rest => pptPrependAll(rest, x :: accRev)
+  }
+
+-- =====================================================================
+-- pdfinfo page count
+-- =====================================================================
+
+-- Authoritative page count from `pdfinfo` stdout. Returns 0 if missing.
+export pure func pdfInfoPageCountFromOutput(infoOut: string) -> int
+  ensures { result >= 0 }
+  tests [
+    ("Title:          Test\nPages:          12\nPage size:      612 x 792 pts\n", 12),
+    ("Pages: 1\n", 1),
+    ("Pages: 0\n", 0),
+    ("Pages: -3\n", 0),
+    ("Pages: abc\n", 0),
+    ("No pages line here\n", 0),
+    ("", 0)
+  ]
+{
+  pptPageCountLines(pptSplitLines(infoOut))
+}
+
+pure func pptPageCountLines(lines: [string]) -> int
+  ensures { result >= 0 }
+= match lines {
+    [] => 0,
+    l :: rest =>
+      if startsWith(l, "Pages:") then
+        match stringToInt(trim(substring(l, 6, length(l)))) {
+          Some(n) => if n > 0 then n else 0,
+          None => 0
+        }
+      else pptPageCountLines(rest)
+  }
+
+export func pdfInfoPageCount(filepath: string) -> int ! {Process} =
+  match exec("pdfinfo", [filepath]) {
+    Err(_) => 0,
+    Ok(p) => if p.exitCode != 0 then 0 else pdfInfoPageCountFromOutput(bytesToString(p.stdout))
+  }
+
+-- =====================================================================
+-- pdfimages / pdfinfo picture-page detection
+-- =====================================================================
+
+-- Parse `pdfimages -list` and `pdfinfo -f 1 -l 1000000` outputs into sorted
+-- 1-based page numbers where images cover >= 50% of the page area.
+export pure func picturePagesFromOutputs(listOut: string, infoOut: string) -> [int] {
+  let sizePairs = pptParsePageSizes(pptSplitLines(infoOut), []);
+  let sizeMap = mapFromList(sizePairs);
+  let imgLines = drop(2, pptSplitLines(listOut));
+  let areaPairs = pptParseImageAreas(imgLines, []);
+  let covered = pptSumAreasByPage(areaPairs);
+  pptFilterCoveredPages(covered, sizeMap, [])
+}
+
+pure func pptParsePageSizes(lines: [string], accRev: [(int, float)]) -> [(int, float)] =
+  match lines {
+    [] => reverse(accRev),
+    l :: rest =>
+      if not startsWith(l, "Page") then pptParsePageSizes(rest, accRev)
+      else
+        let toks = words(l) in
+        -- Page <N> size: <W> x <H> ...
+        if listLength(toks) < 6 then pptParsePageSizes(rest, accRev)
+        else if nthOr(toks, 0, "") != "Page" || nthOr(toks, 2, "") != "size:" || nthOr(toks, 4, "") != "x" then
+          pptParsePageSizes(rest, accRev)
+        else
+          match (stringToInt(nthOr(toks, 1, "")), pptParsePosFloat(nthOr(toks, 3, "")), pptParsePosFloat(nthOr(toks, 5, ""))) {
+            (Some(pno), Some(w), Some(h)) =>
+              pptParsePageSizes(rest, (pno, w * h) :: accRev),
+            _ => pptParsePageSizes(rest, accRev)
+          }
+  }
+
+pure func pptParseImageAreas(lines: [string], accRev: [(int, float)]) -> [(int, float)] =
+  match lines {
+    [] => reverse(accRev),
+    l :: rest =>
+      -- page num type width height color comp bpc enc interp object ID x-ppi y-ppi size ratio
+      let f = words(l) in
+      if listLength(f) < 14 || nthOr(f, 2, "") != "image" then
+        pptParseImageAreas(rest, accRev)
+      else
+        match (stringToInt(nthOr(f, 0, "")), stringToInt(nthOr(f, 3, "")), stringToInt(nthOr(f, 4, "")),
+               stringToFloat(nthOr(f, 12, "")), stringToFloat(nthOr(f, 13, ""))) {
+          (Some(page), Some(w), Some(h), Some(xppi), Some(yppi)) =>
+            if xppi > 0.0 && yppi > 0.0 then
+              let dispW = (intToFloat(w) / xppi) * 72.0 in
+              let dispH = (intToFloat(h) / yppi) * 72.0 in
+              pptParseImageAreas(rest, (page, dispW * dispH) :: accRev)
+            else pptParseImageAreas(rest, accRev),
+          _ =>
+            -- Also tolerate integer ppi strings if stringToFloat rejects them
+            match (stringToInt(nthOr(f, 0, "")), stringToInt(nthOr(f, 3, "")), stringToInt(nthOr(f, 4, "")),
+                   pptParsePosFloat(nthOr(f, 12, "")), pptParsePosFloat(nthOr(f, 13, ""))) {
+              (Some(page), Some(w), Some(h), Some(xppi), Some(yppi)) =>
+                if xppi > 0.0 && yppi > 0.0 then
+                  let dispW = (intToFloat(w) / xppi) * 72.0 in
+                  let dispH = (intToFloat(h) / yppi) * 72.0 in
+                  pptParseImageAreas(rest, (page, dispW * dispH) :: accRev)
+                else pptParseImageAreas(rest, accRev),
+              _ => pptParseImageAreas(rest, accRev)
+            }
+        }
+  }
+
+pure func pptSumAreasByPage(pairs: [(int, float)]) -> [(int, float)] {
+  let sorted = sortBy(\a b. match (a, b) { ((pa, _), (pb, _)) => if pa < pb then -1 else if pa > pb then 1 else 0 }, pairs);
+  pptSumAreaRuns(sorted, -1, 0.0, false, [])
+}
+
+pure func pptSumAreaRuns(sorted: [(int, float)], curPage: int, curArea: float, hasCur: bool, accRev: [(int, float)]) -> [(int, float)] =
+  match sorted {
+    [] => if hasCur then reverse((curPage, curArea) :: accRev) else reverse(accRev),
+    (p, a) :: rest =>
+      if not hasCur then pptSumAreaRuns(rest, p, a, true, accRev)
+      else if p == curPage then pptSumAreaRuns(rest, curPage, curArea + a, true, accRev)
+      else pptSumAreaRuns(rest, p, a, true, (curPage, curArea) :: accRev)
+  }
+
+pure func pptFilterCoveredPages(covered: [(int, float)], sizeMap: Map[int, float], accRev: [int]) -> [int] =
+  match covered {
+    [] => reverse(accRev),
+    (p, area) :: rest =>
+      match mapLookup(sizeMap, p) {
+        Some(pageArea) =>
+          if pageArea > 0.0 && area >= pptTlScanCover() * pageArea then
+            pptFilterCoveredPages(rest, sizeMap, p :: accRev)
+          else pptFilterCoveredPages(rest, sizeMap, accRev),
+        None => pptFilterCoveredPages(rest, sizeMap, accRev)
+      }
+  }
+
+-- Returns sorted 1-based page numbers covered >= 50% by images, or None if
+-- pdfimages / pdfinfo fails or is unavailable.
+export func pdfPicturePages(filepath: string) -> Option[[int]] ! {Process} =
+  match exec("pdfimages", ["-list", filepath]) {
+    Err(_) => None,
+    Ok(listing) =>
+      if listing.exitCode != 0 then None
+      else match exec("pdfinfo", ["-f", "1", "-l", "1000000", filepath]) {
+        Err(_) => None,
+        Ok(info) =>
+          if info.exitCode != 0 then None
+          else Some(picturePagesFromOutputs(bytesToString(listing.stdout), bytesToString(info.stdout)))
+      }
+  }
+
+-- =====================================================================
+-- Text-layer audit (mirrors adapter.py _text_layer)
+-- =====================================================================
+
+type PptKeyedLine = {
+  key: string,
+  chars: int,
+  exact: string,
+  hasLetter: bool
+}
+
+type PptWordScan = { cur: string, wordsRev: [string] }
+
+type PptTextLayerPre = {
+  pageCount: int,
+  distinctWords: int,
+  keyed: [[PptKeyedLine]],
+  onPages: [(string, int)],
+  fragments: Map[string, bool],
+  fragShare: int,
+  allEmpty: bool,
+  needsPictureCheck: bool
+}
+
+pure func pptCollectPageWords(page: string, accRev: [string]) -> [string] {
+  let st = foldChars(\s c.
+    if pptIsLetter(c) then { cur: "${s.cur}${c}", wordsRev: s.wordsRev }
+    else if length(s.cur) > 0 then { cur: "", wordsRev: toLower(s.cur) :: s.wordsRev }
+    else s,
+    { cur: "", wordsRev: accRev },
+    page);
+  if length(st.cur) > 0 then toLower(st.cur) :: st.wordsRev else st.wordsRev
+}
+
+pure func pptDistinctWordsCount(pages: [string]) -> int {
+  let allRev = foldl(\acc p. pptCollectPageWords(p, acc), [], pages);
+  listLength(pptDedupStrings(allRev))
+}
+
+pure func pptKeyPage(page: string) -> [PptKeyedLine] =
+  pptKeyLines(pptSplitLines(replace(page, "\u{000c}", "\n")), [])
+
+pure func pptKeyLines(lines: [string], accRev: [PptKeyedLine]) -> [PptKeyedLine] =
+  match lines {
+    [] => reverse(accRev),
+    ln :: rest =>
+      if length(trim(ln)) == 0 then pptKeyLines(rest, accRev)
+      else
+        let k = pdfFurnitureKey(ln) in
+        let entry = {
+          key: k,
+          chars: pptCountNonWs(ln),
+          exact: join(" ", words(ln)),
+          hasLetter: pptHasLetter(k)
+        } in
+        pptKeyLines(rest, entry :: accRev)
+  }
+
+pure func pptOwnChars(keyed: [[PptKeyedLine]], onPages: [(string, int)], fragments: Map[string, bool], need: int) -> [int] {
+  let repeated = mapFromList(
+    foldl(\acc pair. match pair {
+      (k, c) => if c >= need && pptHasLetter(k) then (k, true) :: acc else acc
+    }, [], onPages)
+  );
+  map(\page.
+    foldl(\sum ln.
+      let isRep = match mapLookup(repeated, ln.key) { Some(_) => true, None => false } in
+      let isFrag = match mapLookup(fragments, ln.exact) { Some(_) => true, None => false } in
+      if isRep || isFrag then sum else sum + ln.chars,
+      0, page),
+    keyed)
+}
+
+pure func pptAnalyzeTextLayer(pages: [string]) -> PptTextLayerPre {
+  let pageCount = listLength(pages);
+  let keyed = map(pptKeyPage, pages);
+  let fragShare = pptRepeatNeed(pageCount);
+  let allPageKeys = foldl(\acc page.
+    let uniq = pptDedupStrings(map(\ln. ln.key, page)) in
+    pptPrependAll(uniq, acc),
+    [], keyed);
+  let onPages = pptCountStrings(allPageKeys);
+  let allPageFrags = foldl(\acc page.
+    let fragCandidates = map(\ln. ln.exact, filter(\ln. ln.chars <= pptTlFragmentChars() && not ln.hasLetter, page)) in
+    let uniq = pptDedupStrings(fragCandidates) in
+    pptPrependAll(uniq, acc),
+    [], keyed);
+  let fragCounts = pptCountStrings(allPageFrags);
+  let fragments = mapFromList(
+    foldl(\acc pair. match pair {
+      (e, c) => if c >= fragShare then (e, true) :: acc else acc
+    }, [], fragCounts)
+  );
+  let wordCount = pptDistinctWordsCount(pages);
+  let allEmpty = not any(\page. listLength(page) > 0, keyed);
+  let needsPictureCheck = if allEmpty then false
+    else any(\c. c < pptTlMinChars(), pptOwnChars(keyed, onPages, fragments, 2));
+  {
+    pageCount: pageCount,
+    distinctWords: wordCount,
+    keyed: keyed,
+    onPages: onPages,
+    fragments: fragments,
+    fragShare: fragShare,
+    allEmpty: allEmpty,
+    needsPictureCheck: needsPictureCheck
+  }
+}
+
+pure func pptCollectTextless(own: [int], pno: int, picMap: Map[int, bool], usePicMap: bool, accRev: [int]) -> [int] =
+  match own {
+    [] => reverse(accRev),
+    c :: rest =>
+      let isPic = if not usePicMap then true
+                  else match mapLookup(picMap, pno) { Some(_) => true, None => false } in
+      if c < pptTlMinChars() && isPic then
+        pptCollectTextless(rest, pno + 1, picMap, usePicMap, pno :: accRev)
+      else
+        pptCollectTextless(rest, pno + 1, picMap, usePicMap, accRev)
+  }
+
+pure func pptFinishTextLayer(pre: PptTextLayerPre, pictures: Option[[int]]) -> PopplerTextLayer {
+  let textless = if pre.allEmpty then
+      (if pre.pageCount > 0 then range(1, pre.pageCount + 1) else [])
+    else if not pre.needsPictureCheck then
+      []
+    else
+      match pictures {
+        Some(ps) =>
+          let own = pptOwnChars(pre.keyed, pre.onPages, pre.fragments, 2) in
+          let picMap = mapFromList(map(\p. (p, true), ps)) in
+          pptCollectTextless(own, 1, picMap, true, []),
+        None =>
+          let own = pptOwnChars(pre.keyed, pre.onPages, pre.fragments, pre.fragShare) in
+          pptCollectTextless(own, 1, emptyMap(), false, [])
+      };
+  {
+    known: true,
+    pages: pre.pageCount,
+    textlessPages: textless,
+    distinctWords: pre.distinctWords,
+    popplerPageWords: [],
+    pdftotextPageWords: []
+  }
+}
+
+export pure func auditTextLayerPure(pages: [string], pictures: Option[[int]]) -> PopplerTextLayer =
+  pptFinishTextLayer(pptAnalyzeTextLayer(pages), pictures)
+
+-- Lazy text-layer audit: only invokes pdfPicturePages when some page has text
+-- and own_chars(2) < 12 for at least one page (exact parity with adapter.py).
+export func auditTextLayer(pages: [string], filepath: string) -> PopplerTextLayer ! {Process} {
+  let pre = pptAnalyzeTextLayer(pages);
+  if pre.needsPictureCheck then {
+    let pics = pdfPicturePages(filepath);
+    pptFinishTextLayer(pre, pics)
+  } else {
+    pptFinishTextLayer(pre, None)
+  }
+}
+
+-- =====================================================================
+-- pdftotext -bbox word parsing & XML entity unescaping
+-- =====================================================================
+
+-- Single-pass HTML/XML entity unescaper (handles &amp;, &lt;, &gt;, &quot;,
+-- &apos;, &nbsp;, decimal &#N;, and hex &#xH; without double-unescaping).
+pure func pptUnescapeXml(s: string) -> string
+  tests [
+    ("hello", "hello"),
+    ("a &amp; b &lt; c &gt; d", "a & b < c > d"),
+    ("&quot;hi&quot; &apos;ok&apos;", "\"hi\" 'ok'"),
+    ("&amp;lt;", "&lt;"),
+    ("&#65;&#x42;&#x20;ok", "AB ok"),
+    ("trailing &", "trailing &"),
+    ("&unknown;", "&unknown;")
+  ]
+{
+  pptUnescapeLoop(s, [])
+}
+
+pure func pptUnescapeLoop(s: string, accRev: [string]) -> string {
+  let amp = find(s, "&");
+  if amp < 0 then join("", reverse(s :: accRev))
+  else
+    let before = substring(s, 0, amp) in
+    let afterAmp = substring(s, amp + 1, length(s)) in
+    let semi = find(afterAmp, ";") in
+    if semi < 0 then join("", reverse(s :: accRev))
+    else
+      let ent = substring(afterAmp, 0, semi) in
+      let rest = substring(afterAmp, semi + 1, length(afterAmp)) in
+      match pptDecodeEntity(ent) {
+        Some(ch) => pptUnescapeLoop(rest, ch :: before :: accRev),
+        None =>
+          -- Not a known entity; emit up through '&' and continue scanning
+          -- so cases like "& foo &amp; bar" still unescape the later entity.
+          pptUnescapeLoop(afterAmp, "&" :: before :: accRev)
+      }
+}
+
+pure func pptDecodeEntity(ent: string) -> Option[string] =
+  if ent == "amp" then Some("&")
+  else if ent == "lt" then Some("<")
+  else if ent == "gt" then Some(">")
+  else if ent == "quot" then Some("\"")
+  else if ent == "apos" then Some("'")
+  else if ent == "nbsp" then Some("\u{00a0}")
+  else if startsWith(ent, "#x") || startsWith(ent, "#X") then
+    match pptParseHex(substring(ent, 2, length(ent))) {
+      Some(cp) => let s = pptCodePointToStr(cp) in if length(s) > 0 then Some(s) else None,
+      None => None
+    }
+  else if startsWith(ent, "#") then
+    match stringToInt(substring(ent, 1, length(ent))) {
+      Some(cp) => let s = pptCodePointToStr(cp) in if length(s) > 0 then Some(s) else None,
+      None => None
+    }
+  else None
+
+pure func pptTakeUntil(s: string, stop: string) -> Option[(string, string)] {
+  let i = find(s, stop);
+  if i < 0 then None
+  else Some((substring(s, 0, i), substring(s, i + length(stop), length(s))))
+}
+
+pure func pptParsePageHeight(line: string) -> Option[float] {
+  let idx = find(line, "<page width=\"");
+  if idx < 0 then None
+  else
+    let r0 = substring(line, idx + 13, length(line)) in
+    match pptTakeUntil(r0, "\" height=\"") {
+      None => None,
+      Some((wStr, r1)) =>
+        match pptTakeUntil(r1, "\"") {
+          None => None,
+          Some((hStr, _)) =>
+            if pptIsDigitsDot(wStr) then pptParsePosFloat(hStr) else None
+        }
+    }
+}
+
+pure func pptParseWordLine(line: string, pageNo: int, pageH: float) -> Option[PdfWord] {
+  let idx = find(line, "<word xMin=\"");
+  if idx < 0 then None
+  else
+    let r0 = substring(line, idx + 12, length(line)) in
+    match pptTakeUntil(r0, "\" yMin=\"") {
+      None => None,
+      Some((x0s, r1)) =>
+        match pptTakeUntil(r1, "\" xMax=\"") {
+          None => None,
+          Some((y0s, r2)) =>
+            match pptTakeUntil(r2, "\" yMax=\"") {
+              None => None,
+              Some((x1s, r3)) =>
+                match pptTakeUntil(r3, "\">") {
+                  None => None,
+                  Some((y1s, r4)) =>
+                    match pptTakeUntil(r4, "</word>") {
+                      None => None,
+                      Some((rawTxt, _)) =>
+                        if find(rawTxt, "<") >= 0 then None
+                        else match (pptParsePosFloat(x0s), pptParsePosFloat(y0s),
+                                    pptParsePosFloat(x1s), pptParsePosFloat(y1s)) {
+                          (Some(x0), Some(y0), Some(x1), Some(y1)) =>
+                            Some({
+                              page: pageNo,
+                              x0: x0,
+                              x1: x1,
+                              -- Flip to PDF user space (origin bottom-left).
+                              y0: pageH - y1,
+                              y1: pageH - y0,
+                              text: pptUnescapeXml(rawTxt)
+                            }),
+                          _ => None
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+-- Parse `pdftotext -bbox` XML into PdfWord records in PDF user space
+-- (origin bottom-left). Mirrors adapter.py run_words.
+export pure func parseBboxWords(bboxXml: string) -> [PdfWord] =
+  pptScanBboxLines(pptSplitLines(bboxXml), 0, 0.0, [])
+
+pure func pptScanBboxLines(lines: [string], pageNo: int, pageH: float, accRev: [PdfWord]) -> [PdfWord] =
+  match lines {
+    [] => reverse(accRev),
+    line :: rest =>
+      match pptParsePageHeight(line) {
+        Some(h) => pptScanBboxLines(rest, pageNo + 1, h, accRev),
+        None =>
+          match pptParseWordLine(line, pageNo, pageH) {
+            Some(w) => pptScanBboxLines(rest, pageNo, pageH, w :: accRev),
+            None => pptScanBboxLines(rest, pageNo, pageH, accRev)
+          }
+      }
+  }
+
+-- Word-level bounding boxes via poppler's `pdftotext -bbox`.
+-- Returns [] on any error or non-zero exit code.
+export func runPdfWords(filepath: string) -> [PdfWord] ! {Process} =
+  match exec("pdftotext", ["-bbox", filepath, "-"]) {
+    Err(_) => [],
+    Ok(p) => if p.exitCode != 0 then [] else parseBboxWords(bytesToString(p.stdout))
+  }
+
+-- =====================================================================
+-- Main pdftotext backend
+-- =====================================================================
+
+-- Run poppler's `pdftotext -layout` backend.
+-- When `paged == false`: flat blocksFromPlaintext(stdout).
+-- When `paged == true`: emits page-break section before each page's non-empty
+-- blocks (matching decodeBlocksPaged on run_pdftotext_paged).
+export func runPdftotext(filepath: string, paged: bool) -> Result[PopplerDocResult, string] ! {Process} =
+  match exec("pdftotext", ["-layout", filepath, "-"]) {
+    Err(e) => Err("pdftotext failed: ${show(e)}"),
+    Ok(p) =>
+      if p.exitCode != 0 then
+        Err("pdftotext exited ${intToStr(p.exitCode)}: ${trim(bytesToString(p.stderr))}")
+      else
+        let stdout = bytesToString(p.stdout) in
+        let pages = pdftotextPages(stdout) in
+        let blocks = if paged then pptBuildPagedBlocks(pages, 1, [])
+                     else blocksFromPlaintext(stdout) in
+        let pageCount = pdfInfoPageCount(filepath) in
+        let baseMeta = emptyMetadata() in
+        let meta = { baseMeta | pageCount: pageCount } in
+        let tl = auditTextLayer(pages, filepath) in
+        let allTextless = tl.pages > 0 && listLength(tl.textlessPages) >= tl.pages in
+        if listLength(blocks) == 0 && not allTextless then
+          Err("backend 'pdftotext' extracted no content (0 blocks) from ${filepath} (no text layer?).")
+        else
+          Ok({ metadata: meta, blocks: blocks, textLayer: tl })
+  }
+
+-- =====================================================================
+-- Inline tests (ported from tests/test_pdf_adapter.py)
+-- =====================================================================
+
+pure func pptBlockTextOrKind(b: Block) -> string =
+  match b {
+    TextBlock(t) => "${t.style}:${t.text}",
+    SectionBlock(s) => "section:${s.kind}:${s.name}",
+    _ => "other"
+  }
+
+export pure func testBlocksFromPlaintext() -> bool
+  tests [((), true)]
+{
+  let text = "Title\n\nCol A    Col B\n1        2\n\u{000c}Next page\n";
+  let blocks = blocksFromPlaintext(text);
+  map(pptBlockTextOrKind, blocks) == [
+    "Normal:Title",
+    "Normal:Col A    Col B\n1        2",
+    "Normal:Next page"
+  ]
+}
+
+export pure func testBlocksPreservesLeadingIndent() -> bool
+  tests [((), true)]
+{
+  let blocks = blocksFromPlaintext("    Indented line   \n  Second   \n");
+  map(pptBlockTextOrKind, blocks) == ["Normal:    Indented line\n  Second"]
+}
+
+export pure func testPagedBlocksSkipsEmptyPages() -> bool
+  tests [((), true)]
+{
+  let pages = pdftotextPages("First\u{000c}\u{000c}Third\u{000c}");
+  let blocks = pptBuildPagedBlocks(pages, 1, []);
+  map(pptBlockTextOrKind, blocks) == [
+    "section:page-break:1",
+    "Normal:First",
+    "section:page-break:3",
+    "Normal:Third"
+  ]
+}
+
+pure func pptScanPage(n: int, total: int) -> string {
+  let stamp = "RECEIVED BY THE ARCHIVE OF NORTHWOOD - CERTIFIED TRUE COPY - FILE NO. 2031-554210";
+  "Page ${intToStr(n)} of ${intToStr(total)}\n\n\n\n${stamp}\n"
+}
+
+export pure func testTextLayerStampScan() -> bool
+  tests [((), true)]
+{
+  let pages = map(\n. pptScanPage(n, 78), range(1, 79));
+  let tl = auditTextLayerPure(pages, Some(range(1, 79)));
+  tl.known && tl.pages == 78 && tl.textlessPages == range(1, 79) &&
+  tl.distinctWords < 20 && tl.popplerPageWords == [] && tl.pdftotextPageWords == []
+}
+
+export pure func testTextLayerEmptyNeedsNoCheck() -> bool
+  tests [((), true)]
+{
+  let pages = ["", "  \n", ""];
+  let pre = pptAnalyzeTextLayer(pages);
+  let tl = auditTextLayerPure(pages, None);
+  not pre.needsPictureCheck && tl.textlessPages == [1, 2, 3] && tl.distinctWords == 0
+}
+
+export pure func testTextLayerSlideDeckNotTextless() -> bool
+  tests [((), true)]
+{
+  let pages = [
+    "Quarterly roadmap\n  - Ship the field app\n\nNorthwood - internal - 1\n",
+    "Why now\n  - Paper backlog doubled\n\nNorthwood - internal - 2\n",
+    "Pilot results\n  - 41% faster filing\n\nNorthwood - internal - 3\n",
+    "Risks\n  - Vendor lock-in\n\nNorthwood - internal - 4\n"
+  ];
+  let pre = pptAnalyzeTextLayer(pages);
+  let tl = auditTextLayerPure(pages, Some([1, 2, 3, 4]));
+  not pre.needsPictureCheck && tl.textlessPages == []
+}
+
+export pure func testTextLayerIdenticalPagesWithoutPictures() -> bool
+  tests [((), true)]
+{
+  let form = "APPLICATION FOR A PARKING PERMIT\nApplicant name: ______\nSignature: ____\n";
+  let pages = [form, form, form, form];
+  let pre = pptAnalyzeTextLayer(pages);
+  let tl = auditTextLayerPure(pages, Some([]));
+  pre.needsPictureCheck && tl.textlessPages == []
+}
+
+export pure func testTextLayerPartialScan() -> bool
+  tests [((), true)]
+{
+  let text = map(\n. "Chapter ${intToStr(n)}\nThe survey of parcel ${intToStr(n)} found the markers intact and the lane clear.\n", range(1, 5));
+  let scans = [pptScanPage(5, 6), pptScanPage(6, 6)];
+  let tl = auditTextLayerPure(text ++ scans, Some([5, 6]));
+  tl.textlessPages == [5, 6]
+}
+
+export pure func testTextLayerNumbersOnlyRowsAreContent() -> bool
+  tests [((), true)]
+{
+  let r0 = "2031  4,551.20  118.00  4,433.20";
+  let r1 = "2032  4,433.20  120.10  4,313.10";
+  let p = "${r0}\n${r1}\n${r0}\n";
+  let tl = auditTextLayerPure([p, p, p], Some([1, 2, 3]));
+  tl.textlessPages == []
+}
+
+export pure func testTextLayerFragmentedStampIsTextless() -> bool
+  tests [((), true)]
+{
+  let frags = ["Ce", "rt", "ifi", "ed", "co", "py", "12", "/0", "3/", "20", "31", ":3", "0", "-", "4"];
+  let body = join("\n", frags);
+  let pages = map(\n. "${body}\n${intToStr(n)}\n", range(1, 41));
+  let tl = auditTextLayerPure(pages, Some(range(1, 41)));
+  tl.textlessPages == range(1, 41)
+}
+
+export pure func testTextLayerShortNumbersOnFewPagesStayContent() -> bool
+  tests [((), true)]
+{
+  let pages = map(\n.
+    if n <= 2 then "Ref ${intToStr(n)}\n12\n/0\n3/\n20\n31\n:3\n"
+    else "Parcel ${intToStr(n)} was surveyed and the boundary stones were found in place.\n",
+    range(1, 21));
+  let tl = auditTextLayerPure(pages, Some([1, 2]));
+  tl.textlessPages == []
+}
+
+export pure func testTextLayerNoPictureDataRequiresWideRepeat() -> bool
+  tests [((), true)]
+{
+  let wordsList = ["alder", "birch", "cedar", "dogwood", "elm", "fir", "ginkgo", "hazel"];
+  let prose = map(\w. "The ${w} stand on this parcel was surveyed and tagged.\n", wordsList);
+  let rep = ["Appendix tables and figures (scanned)\n", "Appendix tables and figures (scanned)\n"];
+  let tl1 = auditTextLayerPure(prose ++ rep, None);
+  let tl2 = auditTextLayerPure(map(\n. pptScanPage(n, 10), range(1, 11)), None);
+  tl1.textlessPages == [] && listLength(tl2.textlessPages) == 10
+}
+
+export pure func testTextLayerUnicodeLetters() -> bool
+  tests [((), true)]
+{
+  let pages = [
+    "København ÆØÅ café über · © — •\n",
+    "Århus æøå résumé naïve\n"
+  ];
+  let tl = auditTextLayerPure(pages, Some([]));
+  -- 7 distinct words: københavn, æøå (ÆØÅ folded), café, über, århus, résumé, naïve
+  tl.textlessPages == [] && tl.distinctWords == 7
+}
+
+export pure func testPicturePagesFromOutputs() -> bool
+  tests [((), true)]
+{
+  let info = join("\n", [
+    "Title: Test",
+    "Page    1 size:   600 x 800 pts",
+    "Page    2 size:   600 x 800 pts",
+    "Page    3 size:   600 x 800 pts",
+    ""
+  ]);
+  let listing = join("\n", [
+    "page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-ppi size ratio",
+    "--------------------------------------------------------------------------------------------",
+    "   1     0 image    600   800  rgb     3   8  jpeg   no         5  0    72    72  10K 1.0%",
+    "   2     1 image    100   100  rgb     3   8  jpeg   no         6  0    72    72   1K 0.1%",
+    "   3     2 image    600   400  rgb     3   8  jpeg   no         7  0    72    72   5K 0.5%",
+    "   3     3 smask    600   400  gray    1   8  image  no         8  0    72    72   1K 0.1%",
+    ""
+  ]);
+  picturePagesFromOutputs(listing, info) == [1, 3]
+}
+
+export pure func testParseBboxWords() -> bool
+  tests [((), true)]
+{
+  let xml = join("\n", [
+    "<!DOCTYPE html>",
+    "<doc>",
+    "  <page width=\"612.000000\" height=\"792.000000\">",
+    "    <word xMin=\"72.0\" yMin=\"100.0\" xMax=\"120.5\" yMax=\"112.0\">Hello</word>",
+    "    <word xMin=\"125.0\" yMin=\"100.0\" xMax=\"180.0\" yMax=\"112.0\">A&amp;B&lt;C&gt;</word>",
+    "  </page>",
+    "  <page width=\"500\" height=\"700\">",
+    "    <word xMin=\"10\" yMin=\"20\" xMax=\"30\" yMax=\"40\">&#x41;&quot;ok&quot;</word>",
+    "  </page>",
+    "</doc>",
+    ""
+  ]);
+  let ws = parseBboxWords(xml);
+  match ws {
+    [w1, w2, w3] =>
+      w1.page == 1 && w1.x0 == 72.0 && w1.x1 == 120.5 && w1.y0 == 680.0 && w1.y1 == 692.0 && w1.text == "Hello" &&
+      w2.page == 1 && w2.text == "A&B<C>" &&
+      w3.page == 2 && w3.x0 == 10.0 && w3.x1 == 30.0 && w3.y0 == 660.0 && w3.y1 == 680.0 && w3.text == "A\"ok\"",
+    _ => false
+  }
+}
