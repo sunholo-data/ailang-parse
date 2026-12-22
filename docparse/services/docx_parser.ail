@@ -6,10 +6,11 @@ import std/result (Ok, Err)
 import std/string (contains, length, trim, stringToInt, join, charCode, chars, substring, split, startsWith, endsWith, replaceMany)
 import std/map (empty as emptyMap, fromList as mapFromList, lookup as mapLookup, member as mapMember, insert as mapInsert)
 import std/list (map, flatMap, any, concat, length as listLength, filter, reverse, last, dedup)
-import docparse/types/document (mkHeading, mkHeadingRuns, mkList, mkListRuns, mkListNested, mkText, mkTextRuns, mkNamedSection, plainRun, coalesceRuns, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, ChangeBlock, CommentBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, mergedCell, spanCell, mkImage, mkTable, mkAnchoredComment, mkUnanchoredComment, mkSection)
+import docparse/types/document (mkHeading, mkHeadingRuns, mkList, mkListRuns, mkListNested, mkText, mkTextRuns, mkNamedSection, withBookmarks, plainRun, coalesceRuns, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, ChangeBlock, CommentBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, mergedCell, spanCell, mkImage, mkTable, mkAnchoredComment, mkUnanchoredComment, mkSection)
 import docparse/services/zip_extract (readDocxContent, readCoreProperties, readAppProperties, readDocxRelationships, readDocxNumbering, readDocxStyles, findMediaEntries, readEmbeddedImage, mediaMimeType, findHeaderEntries, findFooterEntries, readZipEntry, findFootnoteEntries, findEndnoteEntries, readComments, readCommentsExtended, extractMediaToFiles, imageTempDir, imageExtractErrorText)
 import docparse/services/omml (renderOmml)
-import docparse/services/colour (normaliseHex)
+import docparse/services/docx_inline (docxRunColor, docxRunHighlight, docxNoteRefText, docxNoteRefHref, docxBookmarkNames, docxHyperlinkAnchorHref, docxFieldHyperlinkHref, docxIsContentNote, docxContentNoteIds)
+import docparse/services/docx_warnings (docxParseWarnings)
 
 -- DOCX Parser
 -- Parses Word document XML into a list of content Blocks.
@@ -314,17 +315,58 @@ export func parseDocxFooters(filepath: string) -> [Block] ! {FS} {
   parseSectionEntries(filepath, entries, "footer")
 }
 
--- Extract footnotes from a DOCX file
-export func parseDocxFootnotes(filepath: string) -> [Block] ! {FS} {
-  let entries = findFootnoteEntries(filepath);
-  parseSectionEntries(filepath, entries, "footnote")
-}
+-- Extract footnotes from a DOCX file: one SectionBlock(kind: "footnote") per
+-- note, named by its w:id — the same id the body's reference run links to as
+-- "#footnote-<id>" (see docx_inline).
+export func parseDocxFootnotes(filepath: string) -> [Block] ! {FS} =
+  flatMap(\e. parseDocxNotesXml(readZipEntry(filepath, e), "w:footnote", "footnote"),
+          findFootnoteEntries(filepath))
 
--- Extract endnotes from a DOCX file
-export func parseDocxEndnotes(filepath: string) -> [Block] ! {FS} {
-  let entries = findEndnoteEntries(filepath);
-  parseSectionEntries(filepath, entries, "endnote")
-}
+-- Extract endnotes from a DOCX file (as footnotes, kind "endnote").
+export func parseDocxEndnotes(filepath: string) -> [Block] ! {FS} =
+  flatMap(\e. parseDocxNotesXml(readZipEntry(filepath, e), "w:endnote", "endnote"),
+          findEndnoteEntries(filepath))
+
+-- Pure core over the part's XML, so the browser build can use it too.
+-- Separator and continuation-separator entries are layout furniture, not
+-- notes, and are skipped; a note with no text is skipped like an empty header.
+export pure func parseDocxNotesXml(xml: string, noteTag: string, kind: string) -> [Block] =
+  if length(xml) == 0 then []
+  else match parseLenient(xml) {
+    Ok(root) => flatMap(\n. docxNoteBlocks(n, kind), findAll(root, noteTag)),
+    Err(_) => []
+  }
+
+pure func docxNoteBlocks(note: XmlNode, kind: string) -> [Block] =
+  if docxIsContentNote(note) == false then []
+  else {
+    let blocks = docxTrimNoteLead(processBodyChildren(getChildren(note), emptyMap(), emptyMap(), emptyMap()));
+    if hasContent(blocks)
+    then [mkNamedSection(kind, getOrElse(getAttr(note, "w:id"), ""), blocks)]
+    else []
+  }
+
+-- Word separates the note's own mark (w:footnoteRef) from its text with a
+-- space run; with the mark gone, that space would lead the note.
+pure func docxTrimNoteLead(blocks: [Block]) -> [Block] =
+  match blocks {
+    TextBlock(t) :: rest => TextBlock({ t | text: trim(t.text), runs: docxTrimRunsLead(t.runs) }) :: rest,
+    _ => blocks
+  }
+
+pure func docxTrimRunsLead(runs: [InlineRun]) -> [InlineRun] =
+  match runs {
+    [] => [],
+    r :: rest => {
+      let t = docxLtrim(r.text);
+      if length(t) == 0 then docxTrimRunsLead(rest) else { r | text: t } :: rest
+    }
+  }
+
+pure func docxLtrim(s: string) -> string =
+  if length(s) > 0 && (startsWith(s, " ") || startsWith(s, "\t"))
+  then docxLtrim(substring(s, 1, length(s)))
+  else s
 
 -- Parse a list of ZIP entries as section blocks
 func parseSectionEntries(filepath: string, entries: [string], kind: string) -> [Block] ! {FS} =
@@ -435,7 +477,10 @@ pure func processBodyNode(node: XmlNode, rels: Map[string, string], nums: Map[st
                           hlevels: Map[string, int]) -> [Block] {
   let tag = getTag(node);
   if tag == "w:p" then {
-    let mainBlock = parseParagraph(node, rels, nums, hlevels);
+    -- Bookmarks starting in the paragraph ride on its block, so "#name"
+    -- links resolve (§17.13.6). Kinds with nowhere to hold them are reported
+    -- by docx_warnings rather than silently dropped.
+    let mainBlock = withBookmarks(parseParagraph(node, rels, nums, hlevels), docxBookmarkNames(node));
     let changeBlocks = extractParagraphChanges(node);
     let textBoxBlocks = concat(extractTextBoxes(node, rels, nums, hlevels), docxEmbeddedAnchors(node, rels));
     let breaks = docxParaBreakBlocks(node);
@@ -444,9 +489,8 @@ pure func processBodyNode(node: XmlNode, rels: Map[string, string], nums: Map[st
     -- The break marker replaces it. A paragraph with text keeps the text and
     -- gains the break marker after it.
     let dropMain = listLength(breaks) > 0 && docxIsBlankTextBlock(mainBlock);
-    concat(docxParaBookmarks(node),
-           concat(if dropMain then [] else [mainBlock],
-                  concat(changeBlocks, concat(textBoxBlocks, breaks))))
+    concat(if dropMain then [] else [mainBlock],
+           concat(changeBlocks, concat(textBoxBlocks, breaks)))
   }
   else if tag == "w:tbl" then [parseTable(node, rels)]
   else if tag == "w:sdt" then extractSdtBodyBlocks(node, rels, nums, hlevels)
@@ -699,7 +743,9 @@ pure func extractParagraphRuns(p: XmlNode, rels: Map[string, string]) -> [Inline
   -- gains no information from a single unstyled run, and suppressing it keeps
   -- the JSON for unformatted documents byte-identical to the pre-InlineRun
   -- shape — which is most documents, and all but a handful of the goldens.
-  if any(docxRunIsFormatted, runs) then runs else []
+  -- An empty run (one holding only a drawing or a field character) carries
+  -- no text for its formatting to apply to, so it does not count.
+  if any(\r. length(r.text) > 0 && docxRunIsFormatted(r), runs) then runs else []
 }
 
 pure func childNodeRuns(node: XmlNode, rels: Map[string, string]) -> [InlineRun] {
@@ -719,11 +765,13 @@ pure func childNodeRuns(node: XmlNode, rels: Map[string, string]) -> [InlineRun]
   -- reads "Total pages in document: ". A HYPERLINK field is a link like
   -- w:hyperlink: its runs carry the target and the same " (url)" suffix.
   else if tag == "w:fldSimple" then {
-    let url = docxFieldHyperlinkTarget(getOrElse(getAttr(node, "w:instr"), ""));
+    let instr = getOrElse(getAttr(node, "w:instr"), "");
+    let url = docxFieldHyperlinkTarget(instr);
+    let href = if length(url) > 0 then url else docxFieldHyperlinkHref(instr);
     let runs = findAll(node, "w:r");
-    if length(url) == 0 then map(extractRun, runs)
-    else concat(map(\n. { let run = extractRun(n); {run | href: url} }, runs),
-                (if length(docxLinkSuffix(url, joinRunTexts(runs))) > 0
+    if length(href) == 0 then map(extractRun, runs)
+    else concat(map(\n. { let run = extractRun(n); {run | href: href} }, runs),
+                (if length(url) > 0 && length(docxLinkSuffix(url, joinRunTexts(runs))) > 0
                  then [plainRun(docxLinkSuffix(url, joinRunTexts(runs)))] else []))
   }
   else if tag == "w:sdt" then childNodeSdtRuns(node)
@@ -732,11 +780,15 @@ pure func childNodeRuns(node: XmlNode, rels: Map[string, string]) -> [InlineRun]
   else []
 }
 
--- Keep the source link relationship on each anchor run. The plain URL suffix
--- remains for existing text-only consumers, and carries no href of its own.
+-- Keep the source link relationship on each anchor run. An internal link
+-- (w:anchor) has no URL suffix in `text`, so its target travels only on the
+-- runs as "#bookmark". The plain URL suffix remains for external links and
+-- carries no href of its own.
 pure func docxHyperlinkRuns(node: XmlNode, rels: Map[string, string]) -> [InlineRun] {
   let url = docxRelTarget(rels, getOrElse(getAttr(node, "r:id"), ""));
-  map(\n. { let run = extractRun(n); {run | href: url} }, findAll(node, "w:r"))
+  let href = if length(url) > 0 then url else docxHyperlinkAnchorHref(node);
+  if length(href) == 0 then map(extractRun, findAll(node, "w:r"))
+  else map(\n. { let run = extractRun(n); {run | href: href} }, findAll(node, "w:r"))
 }
 
 pure func childNodeSdtRuns(sdt: XmlNode) -> [InlineRun] =
@@ -747,7 +799,11 @@ pure func childNodeSdtRuns(sdt: XmlNode) -> [InlineRun] =
 
 pure func extractRun(run: XmlNode) -> InlineRun {
   let text = extractRunText(run);
-  match findFirst(run, "w:rPr") {
+  -- A note reference links to its note and is drawn superscript (Word does
+  -- it through the FootnoteReference character style, which is not resolved
+  -- here — so say it directly).
+  let noteHref = docxNoteRefHref(run);
+  let base = match findFirst(run, "w:rPr") {
     Some(rPr) => {
       text: text,
       bold: docxToggleProp(rPr, "w:b"),
@@ -758,23 +814,18 @@ pure func extractRun(run: XmlNode) -> InlineRun {
       -- would be a guess, so it stays false rather than fabricated.
       code: false, href: "",
       vertAlign: docxVertAlign(rPr),
-      color: docxRunColor(rPr)
+      color: docxRunColor(rPr),
+      highlight: docxRunHighlight(rPr)
     },
     None => plainRun(text)
-  }
+  };
+  if length(noteHref) > 0 then { base | href: noteHref, vertAlign: "superscript" }
+  else base
 }
 
--- w:color (§17.3.2.35): the run's own font colour, "#rrggbb" lowercase or ""
--- when the run declares none (or "auto"). A colour the run merely INHERITS
--- from a paragraph or character style is not extracted.
-pure func docxRunColor(rPr: XmlNode) -> string =
-  match findFirst(rPr, "w:color") {
-    Some(c) => normaliseHex(getOrElse(getAttr(c, "w:val"), "")),
-    None => ""
-  }
-
 pure func docxRunIsFormatted(r: InlineRun) -> bool =
-  r.bold || r.italic || r.underline || r.strike || r.code || length(r.vertAlign) > 0 || length(r.color) > 0 || length(r.href) > 0
+  r.bold || r.italic || r.underline || r.strike || r.code || length(r.vertAlign) > 0 ||
+  length(r.href) > 0 || length(r.color) > 0 || length(r.highlight) > 0
 
 -- A link is semantic run metadata even when Word applies no direct formatting.
 -- Also prove that adding href does not duplicate or move the legacy URL suffix.
@@ -907,6 +958,8 @@ pure func docxRunChangeChildText(node: XmlNode) -> string {
   else if tag == "w:br" || tag == "w:cr" then docxBrText(node)
   else if tag == "w:tab" then "\t"
   else if tag == "w:noBreakHyphen" then "-"
+  -- "[1]" / "[e1]": where Word draws the note number (see docx_inline).
+  else if tag == "w:footnoteReference" || tag == "w:endnoteReference" then docxNoteRefText(node)
   else ""
 }
 
@@ -964,6 +1017,8 @@ pure func docxRunChildText(node: XmlNode) -> string {
   else if tag == "w:br" || tag == "w:cr" then docxBrText(node)
   else if tag == "w:tab" then "\t"
   else if tag == "w:noBreakHyphen" then "-"
+  -- "[1]" / "[e1]": where Word draws the note number (see docx_inline).
+  else if tag == "w:footnoteReference" || tag == "w:endnoteReference" then docxNoteRefText(node)
   else ""
 }
 
@@ -1611,8 +1666,9 @@ export func parseDocxWithComments(filepath: string) -> [Block] ! {FS} =
                        readDocxStyles(filepath),
                        listLength(findFootnoteEntries(filepath)) > 0)
 
--- The full CLI entry: comments spliced at anchors, custom heading styles
--- resolved, and approximation warnings appended.
+-- The full CLI entry: comments spliced at anchors and custom heading styles
+-- resolved. Approximation warnings are surfaced through ParseOutcome.warnings
+-- by parseDocxBodyWarned (see docx_warnings).
 export pure func docxBodyWithComments(documentXml: string, commentsXml: string,
                                       extXml: string, rels: Map[string, string],
                                       nums: Map[string, string], hlevels: Map[string, int],
@@ -1621,12 +1677,52 @@ export pure func docxBodyWithComments(documentXml: string, commentsXml: string,
     Ok(root) => {
       let walk = docxWalkBodyRootFullWithStyles(root, rels, nums, hlevels);
       let placed = docxCommentsFromXml(commentsXml, extXml, walk.anchors);
-      concat(docxSpliceComments(walk.blocks, placed),
-             docxPartWarnings(root, stylesXml, hasFootnotesPart))
+      docxSpliceComments(walk.blocks, placed)
     },
     Err(e) => [mkText("XML parse error: ${e}", "error", 0)]
   }
 }
+
+-- The body with comments spliced in, plus a warning for every place the
+-- output approximates the source (docx_warnings). Same single parse of
+-- document.xml as parseDocxWithComments; the orchestrator uses this one.
+export func parseDocxBodyWarned(filepath: string) -> {blocks: [Block], warnings: [string]} ! {FS} {
+  let fnEntries = findFootnoteEntries(filepath);
+  let enEntries = findEndnoteEntries(filepath);
+  parseDocxBodyWarnedXml(readDocxContent(filepath), readComments(filepath),
+                         readCommentsExtended(filepath), docxLoadRels(filepath),
+                         docxLoadNumberingContext(filepath), readDocxStyles(filepath),
+                         listLength(fnEntries) > 0,
+                         flatMap(\e. docxNoteIdsXml(readZipEntry(filepath, e), "w:footnote"), fnEntries),
+                         listLength(enEntries) > 0,
+                         flatMap(\e. docxNoteIdsXml(readZipEntry(filepath, e), "w:endnote"), enEntries))
+}
+
+-- Pure core, over the parts as strings (the browser build's shape).
+export pure func parseDocxBodyWarnedXml(documentXml: string, commentsXml: string,
+                                        extXml: string, rels: Map[string, string],
+                                        nums: Map[string, string], stylesXml: string,
+                                        hasFootnotes: bool, footnoteIds: [string],
+                                        hasEndnotes: bool, endnoteIds: [string])
+  -> {blocks: [Block], warnings: [string]} =
+  match parseLenient(documentXml) {
+    Ok(root) => {
+      let hlevels = docxStyleHeadingLevels(stylesXml);
+      let walk = docxWalkBodyRootFullWithStyles(root, rels, nums, hlevels);
+      let placed = docxCommentsFromXml(commentsXml, extXml, walk.anchors);
+      let blocks = docxSpliceComments(walk.blocks, placed);
+      { blocks: blocks,
+        warnings: docxParseWarnings(root, walk.blocks, map(\o. o.id, walk.open), stylesXml,
+                                    hasFootnotes, footnoteIds, hasEndnotes, endnoteIds) }
+    },
+    Err(e) => { blocks: [mkText("XML parse error: ${e}", "error", 0)], warnings: [] }
+  }
+
+pure func docxNoteIdsXml(xml: string, noteTag: string) -> [string] =
+  match parseLenient(xml) {
+    Ok(root) => docxContentNoteIds(root, noteTag),
+    Err(_) => []
+  }
 
 -- Pure core of the anchored parse, over raw XML strings.
 --
@@ -2109,12 +2205,19 @@ pure func docxMidSectionBreakView() -> string
     "<w:document xmlns:w=\"x\"><w:body><w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t/></w:r></w:p></w:body></w:document>")
 }
 
--- P6: bookmark anchors carry their names
+-- P6: bookmark anchors ride on the paragraph block that starts them
 pure func docxBookmarkView() -> string
-  tests [((), "section:bookmark[sec1],text:hi")]
+  tests [((), "text:hi[sec1]")]
 {
-  docxXmlBodyView(
-    "<w:document xmlns:w=\"x\"><w:body><w:p><w:bookmarkStart w:id=\"1\" w:name=\"sec1\"/><w:r><w:t>hi</w:t></w:r></w:p></w:body></w:document>")
+  let blocks = match parseLenient(
+    "<w:document xmlns:w=\"x\"><w:body><w:p><w:bookmarkStart w:id=\"1\" w:name=\"sec1\"/><w:r><w:t>hi</w:t></w:r></w:p></w:body></w:document>") {
+    Ok(root) => extractBodyBlocks(root),
+    Err(_) => []
+  };
+  join(",", map(\b. match b {
+    TextBlock(t) => "text:${t.text}[${join(",", t.bookmarks)}]",
+    _ => docxBlockView(b)
+  }, blocks))
 }
 
 -- P2: consecutive list paragraphs merge into ONE block, with per-item levels;
