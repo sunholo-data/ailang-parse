@@ -9,6 +9,22 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.78.0](https://github.com/sunholo-data/ailang-parse/compare/v0.77.0...v0.78.0) — 2026-12-22
+
+**Requires AILANG >= 1.3.0.** Zero-Python pure-AILANG legacy Word `.doc` backend (`std/bytes` + `std/fs` + `std/zip` + `std/process.execWith`) and silent flattened-table detection (`0x07` row markers).
+
+### Changed
+- **Eliminated Python `.doc` adapter (`assets/doc_backends/adapter.py` removed):**
+  - Added pure (`! {}`) `docparse/services/ole2_doc.ail`: bounded OLE2 CFB reader (FAT/DIFAT/MiniFAT with Floyd cycle detection), UTF-16-LE encryption stream detection, FIB `fEncrypted` (`0x0100`) pre-flight check, and MS-DOC `0x07 0x07` / `0x07 0x00 0x07 0x00` table row-marker scan (38 inline & property tests).
+  - Rewrote `docparse/services/doc_backend_external.ail` in 100% pure AILANG calling headless `soffice` directly via `std/process.execWith` (`clearEnv: true`, scrubbed env, per-call timeout with process-group kill, throwaway profile disabling macros/links, `std/zip` `word/document.xml` validation, recursive temp cleanup).
+
+### Added
+- **Flattened-table warning for legacy `.doc` (`orchestrator.ail`):**
+  - When a `.doc` source contains MS-DOC table cell/row markers (`0x07`) in `WordDocument` yet LibreOffice emits zero `<w:tbl>` tables (e.g. macOS `textutil -convert doc` and some third-party `.doc` writers), `warnings[]` now reports a specific warning instead of failing silently.
+  - Added `tests/fixtures/doc_legacy/textutil-table.doc` and `textutil-plain.doc` plus live `clearEnv: true` secret canary verification in `tests/test_doc_legacy.sh` (19/19 PASS).
+
+---
+
 ## [v0.77.0](https://github.com/sunholo-data/ailang-parse/compare/v0.76.0...v0.77.0) — 2026-12-22
 
 **Requires AILANG >= 1.3.0.** Hardened legacy Word `.doc` (Word 97–2003 OLE2) support with content-sniffing for disguised RTF/HTML/DOCX `.doc` files and an optional isolated LibreOffice adapter feeding the full `docx_parser` pipeline.
