@@ -17,10 +17,14 @@ import docparse/services/sheet_values (sheetLegalName, sheetUniqueNames, sheetCo
 --
 -- Strategy: each TableBlock becomes a sheet. Non-table blocks go into a "Content" sheet as text.
 -- SectionBlock(kind="sheet") children become their own sheet.
--- A heading directly above a table names that table's sheet and is not
--- repeated in the Content sheet, so a document made only of headed tables
--- has no Content sheet. Sheet names are made legal for Excel (xlsxSheetName)
--- and unique (xlsxUniqueSheetNames).
+-- When one or more HeadingBlocks carry an explicit "Sheet: <name>" prefix
+-- (case-insensitive), each starts a named worksheet and all subsequent blocks
+-- (subheadings, text, and multiple tables) stack vertically on that same sheet
+-- separated by blank rows.
+-- Without "Sheet:" headings, a heading directly above a table names that
+-- table's sheet and is not repeated in the Content sheet, so a document made
+-- only of headed tables has no Content sheet. Sheet names are made legal for
+-- Excel (sheetLegalName) and unique (xlsxUniqueSheetNames).
 --
 -- Cells (rules in sheet_values, shared with the ODS generator): a column of
 -- numbers is written as numbers, of ISO dates (YYYY-MM-DD) as dates with a
@@ -225,9 +229,173 @@ pure func xlsxPicOf(data: string, mime: string, descr: string, wantW: int, wantH
   let sz = imageExtentEmu(data, mime, xlsxMaxCx(), wantW, wantH) in
   {data: data, mime: mime, ext: embedExt(mime), descr: descr, cx: sz.cx, cy: sz.cy}
 
--- Collect blocks into sheets
-pure func xlsxCollectSheets(blocks: [Block]) -> [XlsxSheet] {
-  xlsxCollectSheetsAcc(blocks, [], 1)
+-- Collect blocks into sheets.
+-- If any HeadingBlock uses an explicit "Sheet: <name>" marker, group all
+-- blocks until the next marker onto that single worksheet. Otherwise keep
+-- the default one-table-per-sheet behavior unchanged.
+pure func xlsxCollectSheets(blocks: [Block]) -> [XlsxSheet] =
+  if xlsxHasSheetMarkers(blocks)
+  then xlsxCollectMarkedSheets(blocks)
+  else xlsxCollectSheetsAcc(blocks, [], 1)
+
+-- Collect blocks when explicit "Sheet: <name>" headings are present.
+-- Any preamble before the first marker falls back to normal collection so
+-- nothing before the first marker is dropped.
+pure func xlsxCollectMarkedSheets(blocks: [Block]) -> [XlsxSheet] =
+  match xlsxTakeUntilSheetMarker(blocks) {
+    (preamble, rest) => {
+      let preSheets = if listLength(preamble) == 0 then [] else xlsxCollectSheetsAcc(preamble, [], 1);
+      xlsxCollectMarkedSheetsAcc(rest, preSheets, listLength(preSheets) + 1)
+    }
+  }
+
+pure func xlsxCollectMarkedSheetsAcc(blocks: [Block], acc: [XlsxSheet], sheetIdx: int) -> [XlsxSheet] =
+  match blocks {
+    [] => if listLength(acc) == 0 then [{name: "Sheet1", rows: [], links: [], header: false, pics: [], comments: []}] else acc,
+    b :: rest =>
+      if xlsxIsSheetMarker(b)
+      then match xlsxTakeUntilSheetMarker(rest) {
+        (body, after) => {
+          let name = xlsxSheetMarkerName(b, sheetIdx);
+          match xlsxMarkedBody(body, false, false) {
+            (rows, links) =>
+              xlsxCollectMarkedSheetsAcc(after,
+                xlsxAppendSheet(acc, {name: name, rows: rows, links: links,
+                                      header: xlsxLeadsWithHeader(body) && xlsxTableCount(body) == 1,
+                                      pics: xlsxBlocksToPics(body),
+                                      comments: xlsxMarkedComments(body)}),
+                sheetIdx + 1)
+          }
+        }
+      }
+      else match b {
+        SectionBlock(s) =>
+          if s.kind == "sheet"
+          then {
+            let body = xlsxDropNameHeading(s.blocks, s.name);
+            let legal = sheetLegalName(s.name);
+            let name = if length(legal) > 0 then legal else "Sheet${intToStr(sheetIdx)}";
+            xlsxCollectMarkedSheetsAcc(rest,
+              xlsxAppendSheet(acc, {name: name, rows: xlsxBlocksToRows(body), links: xlsxBlocksToLinks(body),
+                                    header: xlsxLeadsWithHeader(body),
+                                    pics: xlsxBlocksToPics(body), comments: xlsxCellComments(body)}),
+              sheetIdx + 1)
+          }
+          else if s.kind == "comment" && listLength(acc) > 0
+          then xlsxCollectMarkedSheetsAcc(rest, xlsxAddCommentsToLast(acc, xlsxCellComments(s.blocks)), sheetIdx)
+          else xlsxCollectMarkedSheetsAcc(rest, acc, sheetIdx),
+        _ => xlsxCollectMarkedSheetsAcc(rest, acc, sheetIdx)
+      }
+  }
+
+-- Blocks up to (but not including) the next "Sheet:" marker or sheet section.
+pure func xlsxTakeUntilSheetMarker(blocks: [Block]) -> ([Block], [Block]) =
+  match blocks {
+    [] => ([], []),
+    b :: rest =>
+      if xlsxIsSheetMarker(b) then ([], blocks)
+      else match b {
+        SectionBlock(s) =>
+          if s.kind == "sheet" then ([], blocks)
+          else match xlsxTakeUntilSheetMarker(rest) {
+            (head, tail) => (b :: head, tail)
+          },
+        _ => match xlsxTakeUntilSheetMarker(rest) {
+          (head, tail) => (b :: head, tail)
+        }
+      }
+  }
+
+-- Build (rows, links) for a marked multi-block sheet with blank row spacing:
+--   - a blank row before a HeadingBlock when content has already been emitted
+--   - a blank row after a TableBlock before the next table or text block
+pure func xlsxMarkedBody(blocks: [Block], hasContent: bool, afterTable: bool) -> ([[string]], [[string]]) =
+  match blocks {
+    [] => ([], []),
+    TableBlock(t) :: rest => {
+      let tRows = xlsxTableToRows(t.headers, t.rows);
+      let tLinks = xlsxTableToLinks(t.headers, t.rows);
+      if listLength(tRows) == 0 then xlsxMarkedBody(rest, hasContent, afterTable)
+      else match xlsxMarkedBody(rest, true, true) {
+        (moreRows, moreLinks) => {
+          let preRows = if afterTable then [[]] else [];
+          let preLinks = if afterTable then [[]] else [];
+          (xlsxAppendRows(preRows, xlsxAppendRows(tRows, moreRows)),
+           xlsxAppendRows(preLinks, xlsxAppendRows(tLinks, moreLinks)))
+        }
+      }
+    },
+    HeadingBlock(h) :: rest => {
+      let text = h.text;
+      if length(text) == 0 then xlsxMarkedBody(rest, hasContent, afterTable)
+      else match xlsxMarkedBody(rest, true, false) {
+        (moreRows, moreLinks) => {
+          let preRows = if hasContent then [[], [text]] else [[text]];
+          let preLinks = if hasContent then [[], [""]] else [[""]];
+          (xlsxAppendRows(preRows, moreRows), xlsxAppendRows(preLinks, moreLinks))
+        }
+      }
+    },
+    b :: rest =>
+      if xlsxIsCellComment(b) || xlsxIsPicture(b) then xlsxMarkedBody(rest, hasContent, afterTable)
+      else {
+        let text = xlsxBlockToText(b);
+        if length(text) == 0 then xlsxMarkedBody(rest, hasContent, afterTable)
+        else match xlsxMarkedBody(rest, true, false) {
+          (moreRows, moreLinks) => {
+            let link = xlsxBlockLink(b);
+            let preRows = if afterTable then [[], [text]] else [[text]];
+            let preLinks = if afterTable then [[], [link]] else [[link]];
+            (xlsxAppendRows(preRows, moreRows), xlsxAppendRows(preLinks, moreLinks))
+          }
+        }
+      }
+  }
+
+pure func xlsxTableCount(blocks: [Block]) -> int =
+  match blocks {
+    [] => 0,
+    TableBlock(_) :: rest => 1 + xlsxTableCount(rest),
+    _ :: rest => xlsxTableCount(rest)
+  }
+
+pure func xlsxMarkedComments(blocks: [Block]) -> [XlsxCellComment] =
+  flatMap(\b. match b {
+    CommentBlock(c) =>
+      if length(xlsxCommentRef(c.anchorText)) > 0
+      then [{ref: xlsxCommentRef(c.anchorText), author: c.author, text: c.text}]
+      else [],
+    SectionBlock(s) =>
+      if s.kind == "comment" then xlsxCellComments(s.blocks) else [],
+    _ => []
+  }, blocks)
+
+pure func xlsxHasSheetMarkers(blocks: [Block]) -> bool =
+  any(xlsxIsSheetMarker, blocks)
+
+-- True when a HeadingBlock carries an explicit "Sheet: <name>" prefix
+-- (case-insensitive, leading whitespace tolerated). Checked on raw text
+-- before sheetLegalName strips colons.
+pure func xlsxIsSheetMarker(b: Block) -> bool =
+  match b {
+    HeadingBlock(h) => startsWith(toLower(trim(h.text)), "sheet:"),
+    _ => false
+  }
+
+pure func xlsxSheetMarkerRawName(b: Block) -> string =
+  match b {
+    HeadingBlock(h) => {
+      let t = trim(h.text);
+      if startsWith(toLower(t), "sheet:")
+      then trim(substring(t, 6, length(t)))
+      else ""
+    },
+    _ => ""
+  }
+
+pure func xlsxSheetMarkerName(b: Block, sheetIdx: int) -> string = {
+  let legal = sheetLegalName(xlsxSheetMarkerRawName(b));
+  if length(legal) > 0 then legal else "Sheet${intToStr(sheetIdx)}"
 }
 
 pure func xlsxCollectSheetsAcc(blocks: [Block], acc: [XlsxSheet], sheetIdx: int) -> [XlsxSheet] =
@@ -1023,4 +1191,199 @@ export pure func testXlsxPicDefaults() -> bool
   let sheets = [{name: "Content", rows: [], links: [], header: false, pics: pics, comments: []}];
   let defaults = xlsxPicDefaults(sheets, ["png", "jpeg"]);
   contains(defaults, "Extension=\"jpeg\" ContentType=\"image/jpeg\"") && contains(defaults, "png") == false
+}
+
+-- Helpers for building inline test fixtures
+pure func testCell(text: string) -> TableCell =
+  {text: text, colSpan: 1, rowSpan: 1, merged: false, scope: "", align: "", runs: [], fill: "", color: "", formula: ""}
+
+pure func testHeading(level: int, text: string) -> Block =
+  HeadingBlock({text: text, level: level, runs: []})
+
+pure func testText(text: string) -> Block =
+  TextBlock({text: text, style: "normal", level: 0, runs: []})
+
+pure func testTable(headers: [string], rows: [[string]]) -> Block =
+  TableBlock({headers: map(testCell, headers), rows: map(\r. map(testCell, r), rows), caption: ""})
+
+pure func testRowsEqual(a: [[string]], b: [[string]]) -> bool =
+  match (a, b) {
+    ([], []) => true,
+    (ra :: restA, rb :: restB) => testRowEqual(ra, rb) && testRowsEqual(restA, restB),
+    _ => false
+  }
+
+pure func testRowEqual(a: [string], b: [string]) -> bool =
+  match (a, b) {
+    ([], []) => true,
+    (ca :: restA, cb :: restB) => ca == cb && testRowEqual(restA, restB),
+    _ => false
+  }
+
+pure func xlsxSheetMarkerView(heading: string) -> string
+  tests [
+    ("Sheet: Summary", "Summary"),
+    ("sheet: Q1 Sales", "Q1 Sales"),
+    ("  SHEET:   Metrics  ", "Metrics"),
+    ("Sheet: Notes: Q1/Q2 [draft]?", "Notes Q1Q2 draft"),
+    ("Sheet: A heading that is much longer than thirty-one characters", "A heading that is much longer t"),
+    ("Sheet:", ""),
+    ("Sheet: []:*?", ""),
+    ("Summary", "NOT_MARKER"),
+    ("Spreadsheet: Data", "NOT_MARKER"),
+    ("Sheet", "NOT_MARKER")
+  ]
+{
+  let b = testHeading(2, heading);
+  if xlsxIsSheetMarker(b) then sheetLegalName(xlsxSheetMarkerRawName(b)) else "NOT_MARKER"
+}
+
+export pure func testXlsxMultiTableSingleSheet() -> bool
+  tests [((), true)]
+{
+  let blocks = [
+    testHeading(2, "Sheet: Summary"),
+    testHeading(3, "Revenue"),
+    testTable(["Item", "Amount"], [["Sales", "100"]]),
+    testHeading(3, "Expenses"),
+    testTable(["Item", "Amount"], [["Rent", "40"]]),
+    testHeading(2, "Sheet: Details"),
+    testTable(["ID", "Note"], [["1", "OK"]])
+  ];
+  let sheets = xlsxUniqueSheetNames(xlsxCollectSheets(blocks));
+  match sheets {
+    [s1, s2] =>
+      s1.name == "Summary"
+        && s1.header == false
+        && listLength(s1.links) == listLength(s1.rows)
+        && testRowsEqual(s1.rows, [
+             ["Revenue"],
+             ["Item", "Amount"],
+             ["Sales", "100"],
+             [],
+             ["Expenses"],
+             ["Item", "Amount"],
+             ["Rent", "40"]
+           ])
+        && s2.name == "Details"
+        && s2.header == true
+        && listLength(s2.links) == listLength(s2.rows)
+        && testRowsEqual(s2.rows, [
+             ["ID", "Note"],
+             ["1", "OK"]
+           ]),
+    _ => false
+  }
+}
+
+export pure func testXlsxMultiTableAdjacentTables() -> bool
+  tests [((), true)]
+{
+  let blocks = [
+    testHeading(1, "Sheet: Combined"),
+    testTable(["A", "B"], [["1", "2"]]),
+    testTable(["C", "D"], [["3", "4"]])
+  ];
+  let sheets = xlsxUniqueSheetNames(xlsxCollectSheets(blocks));
+  match sheets {
+    [s1] =>
+      s1.name == "Combined"
+        && s1.header == false
+        && listLength(s1.links) == listLength(s1.rows)
+        && testRowsEqual(s1.rows, [
+             ["A", "B"],
+             ["1", "2"],
+             [],
+             ["C", "D"],
+             ["3", "4"]
+           ]),
+    _ => false
+  }
+}
+
+export pure func testXlsxMarkedSheetsDedupAndFallback() -> bool
+  tests [((), true)]
+{
+  let blocks = [
+    testHeading(2, "Sheet: Data"),
+    testTable(["X"], [["1"]]),
+    testHeading(2, "sheet: data"),
+    testTable(["Y"], [["2"]]),
+    testHeading(2, "Sheet:"),
+    testTable(["Z"], [["3"]]),
+    testHeading(2, "Sheet: Empty")
+  ];
+  let sheets = xlsxUniqueSheetNames(xlsxCollectSheets(blocks));
+  match sheets {
+    [s1, s2, s3, s4] =>
+      s1.name == "Data" && s2.name == "data (2)" && s3.name == "Sheet3"
+        && s4.name == "Empty" && listLength(s4.rows) == 0,
+    _ => false
+  }
+}
+
+export pure func testXlsxMarkedSheetsPreambleAndParagraphs() -> bool
+  tests [((), true)]
+{
+  let blocks = [
+    testHeading(1, "Report"),
+    testText("Intro"),
+    testHeading(2, "Sheet: Summary"),
+    testText("Overview"),
+    testTable(["A"], [["1"]]),
+    testText("Footnote"),
+    testTable(["B"], [["2"]])
+  ];
+  let sheets = xlsxUniqueSheetNames(xlsxCollectSheets(blocks));
+  match sheets {
+    [c, s] =>
+      c.name == "Content"
+        && testRowsEqual(c.rows, [["Report"], ["Intro"]])
+        && s.name == "Summary"
+        && s.header == false
+        && listLength(s.links) == listLength(s.rows)
+        && testRowsEqual(s.rows, [
+             ["Overview"],
+             ["A"],
+             ["1"],
+             [],
+             ["Footnote"],
+             ["B"],
+             ["2"]
+           ]),
+    _ => false
+  }
+}
+
+export pure func testXlsxNoSheetMarkerBackwardsCompat() -> bool
+  tests [((), true)]
+{
+  let headed = [
+    testHeading(2, "Revenue"),
+    testTable(["Item", "Amount"], [["Sales", "100"]]),
+    testHeading(2, "Expenses"),
+    testTable(["Item", "Amount"], [["Rent", "40"]])
+  ];
+  let headedOk = match xlsxUniqueSheetNames(xlsxCollectSheets(headed)) {
+    [s1, s2] =>
+      s1.name == "Revenue" && s1.header == true
+        && testRowsEqual(s1.rows, [["Item", "Amount"], ["Sales", "100"]])
+        && s2.name == "Expenses" && s2.header == true
+        && testRowsEqual(s2.rows, [["Item", "Amount"], ["Rent", "40"]]),
+    _ => false
+  };
+  let plain = [
+    testHeading(2, "Intro"),
+    testText("Hello"),
+    testTable(["A"], [["1"]]),
+    testTable(["B"], [["2"]])
+  ];
+  let plainOk = match xlsxUniqueSheetNames(xlsxCollectSheets(plain)) {
+    [c, s1, s2] =>
+      c.name == "Content"
+        && testRowsEqual(c.rows, [["Intro"], ["Hello"]])
+        && s1.name == "Sheet1" && s2.name == "Sheet2",
+    _ => false
+  };
+  headedOk && plainOk
 }
