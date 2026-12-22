@@ -174,6 +174,8 @@ class InlineRun:
     href: str = ""
     vert_align: str = ""
     color: str = ""
+    #: Background highlight colour, "#rrggbb" lowercase; "" when none was specified.
+    highlight: str = ""
 
     @classmethod
     def from_raw(cls, raw: Any) -> "InlineRun":
@@ -189,6 +191,7 @@ class InlineRun:
             href=raw.get("href", ""),
             vert_align=raw.get("vertAlign", ""),
             color=raw.get("color", ""),
+            highlight=raw.get("highlight", ""),
         )
 
 
@@ -258,6 +261,8 @@ class Block:
     item_runs: List[List[InlineRun]] = field(default_factory=list)
     # Nesting depth per list item, parallel to `items`; empty for a flat list.
     item_levels: List[int] = field(default_factory=list)
+    # Bookmark anchor names starting inside a text/heading block; empty when absent.
+    bookmarks: List[str] = field(default_factory=list)
     # ImageBlock / AudioBlock / VideoBlock
     description: str = ""
     transcription: str = ""
@@ -332,6 +337,7 @@ class Block:
 
         b.runs = [InlineRun.from_raw(r) for r in d.get("runs", [])]
         b.item_levels = d.get("itemLevels", [])
+        b.bookmarks = list(d.get("bookmarks") or [])
         b.item_runs = [[InlineRun.from_raw(r) for r in item]
                        for item in d.get("itemRuns", [])]
 

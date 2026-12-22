@@ -96,3 +96,60 @@ func TestInlineRunsDecode(t *testing.T) {
 		t.Errorf("plain block should round-trip unchanged, got %s", out)
 	}
 }
+
+func TestInlineRunHighlightAndBlockBookmarks(t *testing.T) {
+	raw := `{
+		"type": "heading",
+		"text": "Overview",
+		"level": 1,
+		"bookmarks": ["overview", "intro"],
+		"runs": [
+			{"text": "Over", "highlight": "#ffff00"},
+			{"text": "view"}
+		]
+	}`
+	var b Block
+	if err := json.Unmarshal([]byte(raw), &b); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(b.Bookmarks) != 2 || b.Bookmarks[0] != "overview" || b.Bookmarks[1] != "intro" {
+		t.Fatalf("unexpected bookmarks: %+v", b.Bookmarks)
+	}
+	if len(b.Runs) != 2 || b.Runs[0].Highlight != "#ffff00" || b.Runs[1].Highlight != "" {
+		t.Fatalf("unexpected run highlights: %+v", b.Runs)
+	}
+
+	encoded, err := json.Marshal(b)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(encoded, &obj); err != nil {
+		t.Fatalf("re-unmarshal: %v", err)
+	}
+	if _, ok := obj["bookmarks"]; !ok {
+		t.Fatalf("expected bookmarks in marshaled JSON: %s", encoded)
+	}
+	runs := obj["runs"].([]any)
+	if got := runs[0].(map[string]any)["highlight"]; got != "#ffff00" {
+		t.Fatalf("expected highlight #ffff00 in marshaled run 0, got %v", got)
+	}
+	if _, ok := runs[1].(map[string]any)["highlight"]; ok {
+		t.Fatalf("empty highlight should be omitted on run 1: %s", encoded)
+	}
+
+	var plain Block
+	if err := json.Unmarshal([]byte(`{"type":"text","text":"no bookmarks"}`), &plain); err != nil {
+		t.Fatalf("unmarshal plain: %v", err)
+	}
+	if plain.Bookmarks != nil {
+		t.Fatalf("expected nil bookmarks on plain block, got %+v", plain.Bookmarks)
+	}
+	plainOut, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatalf("marshal plain: %v", err)
+	}
+	if string(plainOut) != `{"type":"text","text":"no bookmarks"}` {
+		t.Fatalf("plain block should omit bookmarks, got %s", plainOut)
+	}
+}

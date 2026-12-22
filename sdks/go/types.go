@@ -25,6 +25,8 @@ type InlineRun struct {
 	Href      string `json:"href,omitempty"`
 	VertAlign string `json:"vertAlign,omitempty"`
 	Color     string `json:"color,omitempty"`
+	// Highlight is the background highlight colour, "#rrggbb" lowercase; empty when absent.
+	Highlight string `json:"highlight,omitempty"`
 }
 
 // SourceLocation identifies where a block, table cell, or list item
@@ -106,6 +108,10 @@ type Block struct {
 	// ItemLevels is the nesting depth per list item, parallel to Items;
 	// empty for a flat list.
 	ItemLevels []int `json:"itemLevels,omitempty"`
+
+	// Bookmarks names the bookmark anchors that start inside a text or heading
+	// block (e.g. for internal "#name" links); empty when absent.
+	Bookmarks []string `json:"bookmarks,omitempty"`
 
 	// SectionBlock (recursive). Name is the container's own identity (sheet
 	// name, slide title, chapter); empty for sections with no name of their own.

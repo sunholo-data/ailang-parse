@@ -838,6 +838,26 @@ describe("InlineRun", () => {
     assert.equal(plain.runs, undefined);
     assert.equal(plain.itemRuns, undefined);
   });
+
+  it("decodes run highlight and block bookmarks when present, and leaves them absent otherwise", () => {
+    const h: Block = JSON.parse(`{
+      "type": "heading",
+      "text": "Overview",
+      "level": 1,
+      "bookmarks": ["overview", "intro"],
+      "runs": [
+        {"text": "Over", "highlight": "#ffff00"},
+        {"text": "view"}
+      ]
+    }`);
+    assert.deepEqual(h.bookmarks, ["overview", "intro"]);
+    assert.equal(h.runs?.[0].highlight, "#ffff00");
+    assert.equal(h.runs?.[1].highlight, undefined);
+
+    const plain: Block = JSON.parse(`{"type":"text","text":"no bookmarks"}`);
+    assert.equal(plain.bookmarks, undefined);
+    assert.equal(plain.runs, undefined);
+  });
 });
 
 describe("convert", () => {

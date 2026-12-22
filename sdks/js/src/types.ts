@@ -194,6 +194,8 @@ export interface InlineRun {
   code?: boolean;
   vertAlign?: string;
   color?: string;
+  /** Background highlight colour, "#rrggbb" lowercase; absent when none was specified. */
+  highlight?: string;
 }
 
 /**
@@ -277,6 +279,8 @@ export interface Block {
   anchorCharEnd?: number;
   /** Nesting depth per list item, parallel to `items`; absent for a flat list. */
   itemLevels?: number[];
+  /** Bookmark anchor names starting inside a text/heading block; absent when none. */
+  bookmarks?: string[];
   // SectionBlock. `name` is the container's own identity (sheet name, slide
   // title, chapter); absent for sections that have no name of their own.
   kind?: string;

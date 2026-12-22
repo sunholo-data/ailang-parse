@@ -189,6 +189,26 @@ test_that("inline runs decode href", {
     list(type = "text", runs = list(list(text = "plain"))))$runs[[1]]$href, "")
 })
 
+test_that("inline runs decode highlight and blocks decode bookmarks", {
+  b <- ailangparse:::.block_from_list(list(
+    type = "heading",
+    text = "Overview",
+    level = 1L,
+    bookmarks = list("overview", "intro"),
+    runs = list(
+      list(text = "Over", highlight = "#ffff00"),
+      list(text = "view")
+    )
+  ))
+  expect_equal(b$bookmarks, c("overview", "intro"))
+  expect_equal(b$runs[[1]]$highlight, "#ffff00")
+  expect_equal(b$runs[[2]]$highlight, "")
+
+  plain <- ailangparse:::.block_from_list(list(type = "text", text = "no bookmarks"))
+  expect_equal(plain$bookmarks, character())
+  expect_length(plain$runs, 0L)
+})
+
 test_that("citation anchors decode and slice plain_text", {
   plain <- "Termination\nEither party may terminate.\nFee\n$100\nItem A\nItem B\nPlease review"
   res <- ailangparse:::.parse_result_from_list(list(

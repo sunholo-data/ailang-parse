@@ -124,7 +124,8 @@ convert_save <- function(x, path = NULL) {
 .inline_run_from_raw <- function(raw) {
   if (!is.list(raw)) return(list(text = as.character(raw), bold = FALSE,
                                  italic = FALSE, underline = FALSE,
-                                 strike = FALSE, code = FALSE, vert_align = ""))
+                                 strike = FALSE, code = FALSE, vert_align = "",
+                                 highlight = ""))
   list(
     text       = .s(raw$text),
     bold       = .b(raw$bold),
@@ -134,7 +135,8 @@ convert_save <- function(x, path = NULL) {
     code       = .b(raw$code),
     href       = .s(raw$href),
     vert_align = .s(raw$vertAlign),
-    color      = .s(raw$color)
+    color      = .s(raw$color),
+    highlight  = .s(raw$highlight)
   )
 }
 
@@ -160,6 +162,7 @@ convert_save <- function(x, path = NULL) {
     kind          = .s(d$kind),
     name          = .s(d$name),
     item_levels   = if (is.null(d$itemLevels)) integer(0) else as.integer(unlist(d$itemLevels)),
+    bookmarks     = if (is.null(d$bookmarks)) character() else vapply(d$bookmarks, .s, character(1)),
     id            = .s(d$id),
     anchor_text   = .s(d$anchorText),
     anchor_kind   = .s(d$anchorKind),

@@ -418,6 +418,26 @@ def test_inline_run_href():
     assert b.runs[1].href == ""
 
 
+def test_inline_run_highlight_and_block_bookmarks():
+    b = Block.from_dict({
+        "type": "heading",
+        "text": "Overview",
+        "level": 1,
+        "bookmarks": ["overview", "intro"],
+        "runs": [
+            {"text": "Over", "highlight": "#ffff00"},
+            {"text": "view"},
+        ],
+    })
+    assert b.bookmarks == ["overview", "intro"]
+    assert b.runs[0].highlight == "#ffff00"
+    assert b.runs[1].highlight == ""
+
+    plain = Block.from_dict({"type": "text", "text": "no bookmarks"})
+    assert plain.bookmarks == []
+    assert plain.runs == []
+
+
 class TestCitationAnchors:
     def test_full_document_and_slices(self):
         from ailang_parse import SourceLocation, ItemAnchor
