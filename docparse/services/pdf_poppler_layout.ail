@@ -1,0 +1,1418 @@
+module docparse/services/pdf_poppler_layout
+
+-- Pure-AILANG port of the `poppler` and `poppler-slides` structured PDF
+-- layout backend from assets/pdf_backends/adapter.py (lines 935-1910).
+--
+-- Runs poppler-utils directly (pdftotext -bbox-layout, pdftohtml -xml, and
+-- pdftoppm for slide diagrams) with NO Python dependency and effect row
+-- bounded by ! {FS, Process} (temp dir via mktemp -d, cleaned up on every
+-- exit path).
+
+import std/array (make as arrayMake, accumulate as arrayAccumulate, get as arrayGet)
+import std/bytes (length as bytesLength, byteAt, toString as bytesToString, toBase64, fromInts, concat as bytesConcat, fromString as bytesFromString)
+import std/fs (
+  fileExists, isDir, listDir, walk,
+  readFile, readFileRaw, removeFileResult, removeDirResult
+)
+import std/list (
+  map, filter, foldl, reverse, any, all, flatMap, range, zip,
+  length as listLength
+)
+import std/map (empty as mapEmpty, insert as mapInsert, lookup as mapLookup, toList as mapToList)
+import std/math (absFloat, intToFloat, floatToInt)
+import std/option (Option, Some, None, getOrElse)
+import std/process (exec)
+import std/result (Result, Ok, Err)
+import std/string (
+  length, substring, find, trim, toLower, split, join,
+  words as strWords, charAt, stringToInt, intToStr, endsWith
+)
+
+import docparse/types/document (
+  Block, TextBlock, HeadingBlock, TableBlock, ListBlock, SectionBlock,
+  mkHeading, mkText, mkTextRuns, mkListNested, mkImageFull,
+  mkSection, mkNamedSection, TableCell
+)
+import docparse/services/pdf_poppler_xml (
+  PpWord, PpLine, PpPage, PpHtmlImage, PpHtmlPage, PpBodyImage,
+  PpBullet, PpTableRead, PpReadTable, PpReadColumns, PpFurniture,
+  ppMargin, ppImageBudget, ppDiagramCoverage, ppDiagramShort,
+  ppMinFloat, ppMaxFloat, ppMinInt, ppMaxInt, ppRoundInt,
+  ppParseBbox, ppParseHtml, ppParseOutline, ppStylePage,
+  ppBodySize, ppFurnitureKeys, ppSegments, ppRows, ppLineGap,
+  ppLineText, ppLineSize, ppRowHeadingSize, ppRankLevels,
+  ppHeadingKey, ppSectionNumberDepth, ppNumberedHeading, ppRowBullet,
+  ppBuildRuns, ppJoinHyphens, ppRowRegion, ppIsMarginFurniture,
+  ppBodyImages, ppFoldIntoCellRev, ppContinuesTable, ppTable,
+  ppTranslatePua
+)
+
+-- =====================================================================
+-- Public types
+-- =====================================================================
+
+export type PopplerLayoutRaw = {
+  blocks: [Block],
+  pageCount: int,
+  pageTexts: [string],
+  popplerPageWords: [int],
+  pdftotextPageWords: [int]
+}
+
+type PpDiagramCandidate = {
+  pno: int,
+  pageW: float,
+  pageH: float,
+  titleRows: [[PpLine]],
+  rest: [[PpLine]],
+  textBoxes: [(float, float, float, float)],
+  imageBoxes: [(float, float, float, float)],
+  topPt: float,
+  bottomPt: float
+}
+
+type PpLoadedImage = {
+  data: bytes,
+  mime: string
+}
+
+type PpSlideRender = {
+  candidate: PpDiagramCandidate,
+  png: Option[bytes]
+}
+
+type PpEmitState = {
+  blocks: [Block],
+  lastPage: int,
+  paraRev: [PpLine],
+  paraFirst: Option[PpLine],
+  paraLen: int,
+  itemsRev: [string],
+  itemXRev: [float],
+  ordered: bool,
+  tableRev: [[PpLine]],
+  pendingImages: [PpBodyImage],
+  taken: Map[int, bool],
+  hasLastHead: bool,
+  lastHeadRi: int,
+  lastHeadSize: float,
+  lastHeadBottom: float,
+  prevSeg: int,
+  hasPrevBottom: bool,
+  prevBottom: float,
+  colLeft: float,
+  colRight: float,
+  shortLine: float
+}
+
+-- =====================================================================
+-- Pure PPM P6 coverage parser (port of _pp_ppm_coverage)
+-- =====================================================================
+
+pure func ppmIsWs(b: int) -> bool =
+  b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+
+pure func ppmByte(ppm: bytes, i: int) -> int =
+  getOrElse(byteAt(ppm, i), 0)
+
+pure func ppmSkipComment(ppm: bytes, n: int, i: int) -> int =
+  if i >= n then n
+  else if ppmByte(ppm, i) == 10 then i + 1
+  else ppmSkipComment(ppm, n, i + 1)
+
+pure func ppmSkipWs(ppm: bytes, n: int, i: int) -> int =
+  if i >= n then n
+  else
+    let b = ppmByte(ppm, i) in
+    if ppmIsWs(b) then ppmSkipWs(ppm, n, i + 1)
+    else if b == 35 then ppmSkipWs(ppm, n, ppmSkipComment(ppm, n, i + 1))
+    else i
+
+pure func ppmReadInt(ppm: bytes, n: int, i: int, acc: int, digits: int) -> (int, int, bool) =
+  if i >= n then (acc, i, digits > 0)
+  else
+    let b = ppmByte(ppm, i) in
+    if b >= 48 && b <= 57 then
+      ppmReadInt(ppm, n, i + 1, acc * 10 + (b - 48), digits + 1)
+    else (acc, i, digits > 0)
+
+pure func ppmBoxIndices(box: (float, float, float, float), w: int, h: int,
+                        sx: float, sy: float) -> [(int, int)] =
+  match box {
+    (x0, y0, x1, y1) =>
+      let iy0 = ppMaxInt(0, floatToInt(y0 * sy) - 1) in
+      let iy1 = ppMinInt(h, floatToInt(y1 * sy) + 2) in
+      let ix0 = ppMaxInt(0, floatToInt(x0 * sx) - 1) in
+      let ix1 = ppMinInt(w, floatToInt(x1 * sx) + 2) in
+      if iy0 >= iy1 || ix0 >= ix1 then []
+      else flatMap(\y.
+        let row = y * w in
+        map(\x. (row + x, 1), range(ix0, ix1)),
+        range(iy0, iy1)
+      )
+  }
+
+pure func ppmSampleBg(ppm: bytes, dataStart: int, totalBytes: int, i: int,
+                      counts: Map[int, int]) -> int =
+  if i + 2 >= totalBytes then
+    match mapToList(counts) {
+      [] => 0,
+      first :: rest =>
+        let best = foldl(\b kv.
+          match (b, kv) {
+            ((_, bc), (_, c)) => if c > bc then kv else b
+          },
+          first,
+          rest
+        ) in
+        match best { (k, _) => k }
+    }
+  else
+    let off = dataStart + i in
+    let r = ppmByte(ppm, off) / 16 in
+    let g = ppmByte(ppm, off + 1) / 16 in
+    let bl = ppmByte(ppm, off + 2) / 16 in
+    let key = r * 256 + g * 16 + bl in
+    let prev = match mapLookup(counts, key) { Some(c) => c, None => 0 } in
+    ppmSampleBg(ppm, dataStart, totalBytes, i + 21, mapInsert(counts, key, prev + 1))
+
+pure func ppmCountDrawn(ppm: bytes, dataStart: int, masked: Array[int],
+                        w: int, y: int, bandBottom: int, x: int,
+                        bgR: int, bgG: int, bgB: int,
+                        drawn: int, total: int) -> (int, int) =
+  if y >= bandBottom then (drawn, total)
+  else if x >= w then ppmCountDrawn(ppm, dataStart, masked, w, y + 1, bandBottom, 0, bgR, bgG, bgB, drawn, total)
+  else
+    let p = y * w + x in
+    let isMasked = arrayGet(masked, p) != 0 in
+    if isMasked then
+      ppmCountDrawn(ppm, dataStart, masked, w, y, bandBottom, x + 1, bgR, bgG, bgB, drawn, total + 1)
+    else
+      let i = dataStart + p * 3 in
+      let dr = absIntVal(ppmByte(ppm, i) - bgR) in
+      let dg = absIntVal(ppmByte(ppm, i + 1) - bgG) in
+      let db = absIntVal(ppmByte(ppm, i + 2) - bgB) in
+      let diff = ppMaxInt(dr, ppMaxInt(dg, db)) in
+      let nextDrawn = if diff > 40 then drawn + 1 else drawn in
+      ppmCountDrawn(ppm, dataStart, masked, w, y, bandBottom, x + 1, bgR, bgG, bgB, nextDrawn, total + 1)
+
+pure func absIntVal(n: int) -> int = if n < 0 then 0 - n else n
+
+-- Share of a page's pixels differing from its background colour outside the
+-- given point-space boxes and the header/footer bands.
+export pure func popplerPpmCoverage(ppm: bytes, pageW: float, pageH: float,
+                                    boxes: [(float, float, float, float)]) -> float = {
+  let n = bytesLength(ppm);
+  if n < 10 || pageW <= 0.0 || pageH <= 0.0 then 0.0
+  else
+    let p0 = ppmSkipWs(ppm, n, 0) in
+    if p0 + 2 >= n || ppmByte(ppm, p0) != 80 || ppmByte(ppm, p0 + 1) != 54 then 0.0
+    else
+      let p1 = ppmSkipWs(ppm, n, p0 + 2) in
+      match ppmReadInt(ppm, n, p1, 0, 0) {
+        (w, p2, okW) =>
+          if not okW || w <= 0 then 0.0
+          else
+            let p3 = ppmSkipWs(ppm, n, p2) in
+            match ppmReadInt(ppm, n, p3, 0, 0) {
+              (h, p4, okH) =>
+                if not okH || h <= 0 then 0.0
+                else
+                  let p5 = ppmSkipWs(ppm, n, p4) in
+                  match ppmReadInt(ppm, n, p5, 0, 0) {
+                    (_, p6, okMax) =>
+                      if not okMax || p6 >= n || not ppmIsWs(ppmByte(ppm, p6)) then 0.0
+                      else
+                        let dataStart = p6 + 1 in
+                        let pixelBytes = w * h * 3 in
+                        if n - dataStart < pixelBytes then 0.0
+                        else
+                          let sx = intToFloat(w) / pageW in
+                          let sy = intToFloat(h) / pageH in
+                          let maskWrites = flatMap(\b. ppmBoxIndices(b, w, h, sx, sy), boxes) in
+                          let masked = arrayAccumulate(arrayMake(w * h, 0), maskWrites, \a b. 1) in
+                          let bandTop = floatToInt(intToFloat(h) * ppMargin()) in
+                          let bandBottom = floatToInt(intToFloat(h) * (1.0 - ppMargin())) in
+                          let bgKey = ppmSampleBg(ppm, dataStart, pixelBytes, 0, mapEmpty()) in
+                          let bgR = (bgKey / 256) * 16 + 8 in
+                          let bgG = ((bgKey / 16) % 16) * 16 + 8 in
+                          let bgB = (bgKey % 16) * 16 + 8 in
+                          match ppmCountDrawn(ppm, dataStart, masked, w, bandTop, bandBottom, 0,
+                                              bgR, bgG, bgB, 0, 0) {
+                            (drawn, total) =>
+                              if total > 0 then intToFloat(drawn) / intToFloat(total) else 0.0
+                          }
+                  }
+            }
+      }
+}
+
+-- =====================================================================
+-- Page word counts (port of _poppler_page_word_counts)
+-- =====================================================================
+
+pure func ppBlockWords(b: Block) -> int =
+  match b {
+    TableBlock(t) =>
+      let hdrW = foldl(\n c. n + listLength(strWords(c.text)), 0, t.headers) in
+      let rowW = foldl(\n row.
+        n + foldl(\m c. m + listLength(strWords(c.text)), 0, row),
+        0, t.rows) in
+      hdrW + rowW,
+    ListBlock(l) =>
+      foldl(\n it. n + listLength(strWords(it)), 0, l.items),
+    HeadingBlock(h) => listLength(strWords(h.text)),
+    TextBlock(t) => listLength(strWords(t.text)),
+    SectionBlock(s) =>
+      if s.kind == "page-break" then 0
+      else foldl(\n inner. n + ppBlockWords(inner), 0, s.blocks),
+    _ => 0
+  }
+
+export pure func popplerPageWordCounts(blocks: [Block], pageCount: int) -> [int] =
+  if pageCount <= 0 then []
+  else
+    let writes = ppWordCountWrites(blocks, pageCount, 1, []) in
+    let init = arrayMake(pageCount, 0) in
+    let arr = arrayAccumulate(init, writes, \a b. a + b) in
+    map(\i. arrayGet(arr, i), range(0, pageCount))
+
+pure func ppWordCountWrites(blocks: [Block], pageCount: int, curPage: int,
+                            acc: [(int, int)]) -> [(int, int)] =
+  match blocks {
+    [] => acc,
+    b :: rest =>
+      match b {
+        SectionBlock(s) =>
+          if s.kind == "page-break" then
+            let nextPage = match stringToInt(trim(s.name)) {
+              Some(pno) => if pno >= 1 then pno else curPage,
+              None => curPage
+            } in
+            ppWordCountWrites(rest, pageCount, nextPage, acc)
+          else
+            let wc = ppBlockWords(b) in
+            let nextAcc = if wc > 0 && curPage >= 1 && curPage <= pageCount
+                          then (curPage - 1, wc) :: acc else acc in
+            ppWordCountWrites(rest, pageCount, curPage, nextAcc),
+        _ =>
+          let wc = ppBlockWords(b) in
+          let nextAcc = if wc > 0 && curPage >= 1 && curPage <= pageCount
+                        then (curPage - 1, wc) :: acc else acc in
+          ppWordCountWrites(rest, pageCount, curPage, nextAcc)
+      }
+  }
+
+-- =====================================================================
+-- Page text helper (matching run_poppler's page_text fed into _text_layer)
+-- =====================================================================
+
+pure func ppRawPageTexts(pages: [PpPage]) -> [string] =
+  map(\p.
+    join("\n", map(\line. join(" ", map(\w. w.text, line.words)), p.lines)),
+    pages
+  )
+
+-- =====================================================================
+-- Pure diagram candidate detection (port of _pp_diagram_page geometry)
+-- =====================================================================
+
+pure func ppTakeTitleRows(body: [[PpLine]], bodySize: float, firstSize: Option[float],
+                          acc: [[PpLine]]) -> ([[PpLine]], [[PpLine]]) =
+  match body {
+    [] => (reverse(acc), []),
+    r :: rest =>
+      match ppRowHeadingSize(r, bodySize) {
+        None => (reverse(acc), body),
+        Some(sz) =>
+          match firstSize {
+            None => ppTakeTitleRows(rest, bodySize, Some(sz), r :: acc),
+            Some(sz0) =>
+              if absFloat(sz - sz0) < 0.6
+              then ppTakeTitleRows(rest, bodySize, firstSize, r :: acc)
+              else (reverse(acc), body)
+          }
+      }
+  }
+
+pure func ppRowMinX0(row: [PpLine]) -> float =
+  match row {
+    [] => 0.0,
+    first :: rest => foldl(\m l. ppMinFloat(m, l.x0), first.x0, rest)
+  }
+
+pure func ppRowMinY0(row: [PpLine]) -> float =
+  match row {
+    [] => 0.0,
+    first :: rest => foldl(\m l. ppMinFloat(m, l.y0), first.y0, rest)
+  }
+
+pure func ppRowMaxY1(row: [PpLine]) -> float =
+  match row {
+    [] => 0.0,
+    first :: rest => foldl(\m l. ppMaxFloat(m, l.y1), first.y1, rest)
+  }
+
+pure func ppDiagramCandidate(page: PpPage, pno: int, rows: [[PpLine]], furn: PpFurniture,
+                             bodySize: float, htmlOpt: Option[PpHtmlPage]) -> Option[PpDiagramCandidate] = {
+  let body = filter(\r. length(ppIsMarginFurniture(r, page, furn)) == 0, rows);
+  match body {
+    [] => None,
+    _ =>
+      match ppTakeTitleRows(body, bodySize, None, []) {
+        (titleRows0, rest0) =>
+          let wrapped = match (titleRows0, rest0) {
+            (tr0 :: _, nxt :: rtail) =>
+              match ppRowHeadingSize(tr0, bodySize) {
+                Some(size0) =>
+                  let tx0 = ppRowMinX0(tr0) in
+                  let wrapLines = filter(\l. absFloat(ppLineSize(l) - size0) < 0.6 && absFloat(l.x0 - tx0) <= 20.0, nxt) in
+                  match wrapLines {
+                    [] => (titleRows0, rest0),
+                    _ =>
+                      let others = filter(\l. not (absFloat(ppLineSize(l) - size0) < 0.6 && absFloat(l.x0 - tx0) <= 20.0), nxt) in
+                      let nextRest = match others { [] => rtail, _ => others :: rtail } in
+                      (titleRows0 ++ [wrapLines], nextRest)
+                  },
+                None => (titleRows0, rest0)
+              },
+            _ => (titleRows0, rest0)
+          } in
+          match wrapped {
+            (titleRows, rest) =>
+              let frags = flatMap(\r. r, rest) in
+              let fragCount = listLength(frags) in
+              if fragCount < 3 then None
+              else
+                let wcList = map(\l. listLength(strWords(ppLineText(l))), frags) in
+                let shortCount = foldl(\n w. if w <= 5 then n + 1 else n, 0, wcList) in
+                let maxW = foldl(ppMaxInt, 0, wcList) in
+                let shortRatio = intToFloat(shortCount) / intToFloat(fragCount) in
+                let restLen = listLength(rest) in
+                let bulletCount = foldl(\n r. match ppRowBullet(r) { Some(_) => n + 1, None => n }, 0, rest) in
+                let bulletRatio = intToFloat(bulletCount) / intToFloat(ppMaxInt(restLen, 1)) in
+                if shortRatio < ppDiagramShort() || maxW >= 15 || bulletRatio >= 0.5 then None
+                else
+                  let multi = filter(\r. listLength(r) >= 2, rest) in
+                  let isTable = listLength(multi) >= 2 &&
+                                intToFloat(listLength(multi)) >= 0.8 * intToFloat(restLen) &&
+                                (match ppTable(multi, page.w) {
+                                  Some(PpReadTable(_)) => true,
+                                  _ => false
+                                }) in
+                  if isTable then None
+                  else
+                    let textBoxes = flatMap(\r. map(\l. (l.x0, l.y0, l.x1, l.y1), r), body) in
+                    let imageBoxes = match htmlOpt {
+                      None => [],
+                      Some(hp) =>
+                        if page.h > 0.0 && hp.h > 0.0 then
+                          let scale = hp.h / page.h in
+                          map(\im. (im.x0 / scale, im.y0 / scale, im.x1 / scale, im.y1 / scale), hp.images)
+                        else []
+                    } in
+                    let topPt = match titleRows {
+                      [] => page.h * ppMargin(),
+                      firstTr :: _ =>
+                        let lastTr = foldl(\_ tr. tr, firstTr, titleRows) in
+                        let titleBottom = ppRowMaxY1(lastTr) in
+                        let firstOther = match frags {
+                          [] => titleBottom,
+                          f0 :: frest => foldl(\m l. ppMinFloat(m, l.y0), f0.y0, frest)
+                        } in
+                        (if firstOther >= titleBottom then titleBottom else ppRowMaxY1(firstTr)) + 4.0
+                    } in
+                    let bottomPt = page.h * (1.0 - ppMargin()) in
+                    Some({
+                      pno: pno,
+                      pageW: page.w,
+                      pageH: page.h,
+                      titleRows: titleRows,
+                      rest: rest,
+                      textBoxes: textBoxes,
+                      imageBoxes: imageBoxes,
+                      topPt: topPt,
+                      bottomPt: bottomPt
+                    })
+          }
+      }
+  }
+}
+
+-- =====================================================================
+-- Block emitter helpers
+-- =====================================================================
+
+pure func emptyEmitState(pendingImages: [PpBodyImage]) -> PpEmitState = {
+  blocks: [],
+  lastPage: 0,
+  paraRev: [],
+  paraFirst: None,
+  paraLen: 0,
+  itemsRev: [],
+  itemXRev: [],
+  ordered: false,
+  tableRev: [],
+  pendingImages: pendingImages,
+  taken: mapEmpty(),
+  hasLastHead: false,
+  lastHeadRi: -1,
+  lastHeadSize: 0.0,
+  lastHeadBottom: 0.0,
+  prevSeg: -1,
+  hasPrevBottom: false,
+  prevBottom: 0.0,
+  colLeft: 0.0,
+  colRight: 0.0,
+  shortLine: 0.0
+}
+
+pure func emitPlaced(st: PpEmitState, block: Block, pno: int, region: string) -> PpEmitState = {
+  let wrapped = if region == "header" || region == "footer" || region == "notes"
+                then mkSection(region, [block]) else block;
+  if pno > 0 && pno != st.lastPage
+  then {st | blocks: wrapped :: mkNamedSection("page-break", show(pno), []) :: st.blocks, lastPage: pno}
+  else {st | blocks: wrapped :: st.blocks}
+}
+
+pure func flushPara(st: PpEmitState, pno: int) -> PpEmitState =
+  match st.paraRev {
+    [] => st,
+    _ =>
+      let lines = reverse(st.paraRev) in
+      let ws = flatMap(\l. l.words, lines) in
+      let rawText = join(" ", map(\w. w.text, ws)) in
+      let hasHyphenBreak = ppAnyNonLastEndsWithHyphen(lines) in
+      let text = ppTranslatePua(if hasHyphenBreak then ppJoinHyphens(rawText) else rawText) in
+      let runs = ppBuildRuns(ws) in
+      let block = if listLength(runs) > 0
+                  then mkTextRuns(text, "Normal", 0, runs)
+                  else mkText(text, "Normal", 0) in
+      let st1 = emitPlaced(st, block, pno, "body") in
+      {st1 | paraRev: [], paraFirst: None, paraLen: 0}
+  }
+
+pure func ppAnyNonLastEndsWithHyphen(lines: [PpLine]) -> bool =
+  match lines {
+    [] => false,
+    [_] => false,
+    l :: rest => endsWith(ppLineText(l), "-") || ppAnyNonLastEndsWithHyphen(rest)
+  }
+
+pure func flushItems(st: PpEmitState, pno: int) -> PpEmitState =
+  match st.itemsRev {
+    [] => st,
+    _ =>
+      let items = reverse(st.itemsRev) in
+      let xs = reverse(st.itemXRev) in
+      let base = match xs { [] => 0.0, x0 :: xrest => foldl(ppMinFloat, x0, xrest) } in
+      let levels = map(\x. if x - base < 8.0 then 0 else 1, xs) in
+      let keptLevels = if any(\lvl. lvl > 0, levels) then levels else [] in
+      let block = mkListNested(items, st.ordered, [], keptLevels) in
+      let st1 = emitPlaced(st, block, pno, "body") in
+      {st1 | itemsRev: [], itemXRev: [], ordered: false}
+  }
+
+pure func flushTable(st: PpEmitState, pno: int, pageW: float) -> PpEmitState =
+  match st.tableRev {
+    [] => st,
+    _ =>
+      let rows = reverse(st.tableRev) in
+      let st1 = match ppTable(rows, pageW) {
+        Some(PpReadTable(tbl)) => emitPlaced(st, tbl, pno, "body"),
+        Some(PpReadColumns(cols)) =>
+          foldl(\s t. emitPlaced(s, mkText(t, "Normal", 0), pno, "body"), st, cols),
+        None =>
+          foldl(\s r. emitPlaced(s, mkText(join("  ", map(ppLineText, r)), "Normal", 0), pno, "body"), st, rows)
+      } in
+      {st1 | tableRev: []}
+  }
+
+pure func flushAll(st: PpEmitState, pno: int, pageW: float) -> PpEmitState =
+  flushTable(flushItems(flushPara(st, pno), pno), pno, pageW)
+
+pure func emitImagesAbove(st: PpEmitState, y: float, pno: int, pageW: float,
+                          loadedImgs: Map[string, PpLoadedImage]) -> PpEmitState =
+  match st.pendingImages {
+    [] => st,
+    im :: rest =>
+      if im.y0 >= y then st
+      else
+        let key = "${show(pno)}:${im.src}" in
+        let st1 = {st | pendingImages: rest} in
+        let st2 = match mapLookup(loadedImgs, key) {
+          None => st1,
+          Some(loaded) =>
+            let stF = flushAll(st1, pno, pageW) in
+            let b64 = toBase64(loaded.data) in
+            let wPx = ppRoundInt(im.w * 96.0 / 72.0) in
+            let hPx = ppRoundInt(im.h * 96.0 / 72.0) in
+            emitPlaced(stF, mkImageFull(b64, "", loaded.mime, wPx, hPx, "", "", ""), pno, "body")
+        } in
+        emitImagesAbove(st2, y, pno, pageW, loadedImgs)
+  }
+
+-- =====================================================================
+-- Diagram emission (pure, given pre-rendered PNG bytes)
+-- =====================================================================
+
+pure func emitDiagram(blocksAcc: [Block], lastPage: int, sr: PpSlideRender,
+                      rows: [[PpLine]], page: PpPage, furn: PpFurniture,
+                      bodySize: float, ranks: Map[float, int]) -> ([Block], int) = {
+  let c = sr.candidate;
+  let st0 = {emptyEmitState([]) | blocks: blocksAcc, lastPage: lastPage};
+  let st1 = match c.titleRows {
+    [] => st0,
+    firstTr :: _ =>
+      let title = join(" ", flatMap(\r. map(ppLineText, r), c.titleRows)) in
+      let lvl = match ppRowHeadingSize(firstTr, bodySize) {
+        Some(sz) => getOrElse(mapLookup(ranks, sz), 1),
+        None => 1
+      } in
+      emitPlaced(st0, mkHeading(title, lvl), c.pno, "body")
+  };
+  let st2 = match sr.png {
+    None => st1,
+    Some(pngBytes) =>
+      let wPx = ppRoundInt(c.pageW * 96.0 / 72.0) in
+      let hPx = ppRoundInt((c.bottomPt - c.topPt) * 96.0 / 72.0) in
+      emitPlaced(st1, mkImageFull(toBase64(pngBytes), "Diagram from page ${show(c.pno)}", "image/png", wPx, hPx, "", "", ""), c.pno, "body")
+  };
+  let st3 = foldl(\s r.
+    emitPlaced(s, mkText(join("  ", map(ppLineText, r)), "Normal", 0), c.pno, "notes"),
+    st2,
+    c.rest
+  );
+  let st4 = foldl(\s r.
+    let reg = ppIsMarginFurniture(r, page, furn) in
+    if length(reg) > 0
+    then foldl(\s2 l. emitPlaced(s2, mkText(ppLineText(l), "Normal", 0), c.pno, reg), s, r)
+    else s,
+    st3,
+    rows
+  );
+  (st4.blocks, st4.lastPage)
+}
+
+-- =====================================================================
+-- Core pure block layout (shared by popplerBlocksPure and runPopplerRaw)
+-- =====================================================================
+
+pure func popplerBlocksCore(
+  styledPages: [PpPage],
+  htmlPages: [PpHtmlPage],
+  outline: Map[int, Map[string, int]],
+  slides: bool,
+  loadedImgs: Map[string, PpLoadedImage],
+  slideRenders: Map[int, PpSlideRender]
+) -> { blocks: [Block], pageCount: int } = {
+  let pageCount = listLength(styledPages);
+  let hasAnyLines = any(\p. listLength(p.lines) > 0, styledPages);
+  if not hasAnyLines then {blocks: [], pageCount: pageCount}
+  else
+    let bodySize = ppBodySize(styledPages) in
+    let furn = ppFurnitureKeys(styledPages) in
+    let groupedPages = map(\p.
+      {p | groups: if slides then [p.lines] else ppSegments(p.lines, p.w)},
+      styledPages
+    ) in
+    let lineGap = ppLineGap(groupedPages) in
+    let headSizes = flatMap(\p.
+      flatMap(\g.
+        flatMap(\r.
+          match ppRowHeadingSize(r, bodySize) {
+            Some(sz) => [sz],
+            None => []
+          },
+          ppRows(g)
+        ),
+        p.groups
+      ),
+      groupedPages
+    ) in
+    let ranks = ppRankLevels(headSizes, 3, 0.75) in
+    let finalSt = ppProcessPages(groupedPages, htmlPages, outline, slides, bodySize,
+                                 furn, lineGap, ranks, loadedImgs, slideRenders, 1, [], 0) in
+    match finalSt { (revBlocks, _) => {blocks: reverse(revBlocks), pageCount: pageCount} }
+}
+
+pure func ppProcessPages(
+  pages: [PpPage],
+  htmlPages: [PpHtmlPage],
+  outline: Map[int, Map[string, int]],
+  slides: bool,
+  bodySize: float,
+  furn: PpFurniture,
+  lineGap: float,
+  ranks: Map[float, int],
+  loadedImgs: Map[string, PpLoadedImage],
+  slideRenders: Map[int, PpSlideRender],
+  pno: int,
+  blocksAcc: [Block],
+  lastPage: int
+) -> ([Block], int) =
+  match pages {
+    [] => (blocksAcc, lastPage),
+    page :: restPages =>
+      let (htmlOpt, restHtml) = match htmlPages {
+        [] => (None, []),
+        hp :: hr => (Some(hp), hr)
+      } in
+      let rows = ppRows(page.lines) in
+      match (if slides then mapLookup(slideRenders, pno) else None) {
+        Some(sr) =>
+          match emitDiagram(blocksAcc, lastPage, sr, rows, page, furn, bodySize, ranks) {
+            (nextBlocks, nextLast) =>
+              ppProcessPages(restPages, restHtml, outline, slides, bodySize, furn, lineGap,
+                             ranks, loadedImgs, slideRenders, pno + 1, nextBlocks, nextLast)
+          },
+        None =>
+          let pendingImgs = if mapSizeNonEmpty(loadedImgs) then ppBodyImages(page, htmlOpt) else [] in
+          let pageOutline = match mapLookup(outline, pno) { Some(m) => m, None => mapEmpty() } in
+          let segRows = ppBuildSegRows(page.groups, 0, []) in
+          let singleCol = listLength(page.groups) == 1 in
+          let st0 = {emptyEmitState(pendingImgs) | blocks: blocksAcc, lastPage: lastPage} in
+          let st1 = ppProcessSegRows(segRows, segRows, 0, page, pno, bodySize, furn, lineGap,
+                                     ranks, pageOutline, singleCol, loadedImgs, st0) in
+          let st2 = flushAll(st1, pno, page.w) in
+          let st3 = emitImagesAbove(st2, 1000000000000000000.0, pno, page.w, loadedImgs) in
+          ppProcessPages(restPages, restHtml, outline, slides, bodySize, furn, lineGap,
+                         ranks, loadedImgs, slideRenders, pno + 1, st3.blocks, st3.lastPage)
+      }
+  }
+
+pure func mapSizeNonEmpty(m: Map[string, PpLoadedImage]) -> bool =
+  match mapToList(m) { [] => false, _ => true }
+
+pure func ppBuildSegRows(groups: [[PpLine]], si: int, acc: [(int, [PpLine])]) -> [(int, [PpLine])] =
+  match groups {
+    [] => reverse(acc),
+    g :: rest =>
+      let gr = ppRows(g) in
+      let nextAcc = foldl(\a r. (si, r) :: a, acc, gr) in
+      ppBuildSegRows(rest, si + 1, nextAcc)
+  }
+
+pure func ppComputeColBounds(segRows: [(int, [PpLine])], si: int, pageW: float) -> (float, float, float) = {
+  let singles = flatMap(\sr.
+    match sr {
+      (s, [l]) => if s == si then [l] else [],
+      _ => []
+    },
+    segRows
+  );
+  match singles {
+    [] => (0.0, pageW, 0.15 * ppMaxFloat(pageW, 1.0)),
+    l0 :: lrest =>
+      let left = foldl(\m l. ppMinFloat(m, l.x0), l0.x0, lrest) in
+      let right = foldl(\m l. ppMaxFloat(m, l.x1), l0.x1, lrest) in
+      (left, right, 0.15 * ppMaxFloat(right - left, 1.0))
+  }
+}
+
+pure func ppItemMinX(xs: [float]) -> float =
+  match xs {
+    [] => 0.0,
+    x0 :: rest => foldl(ppMinFloat, x0, rest)
+  }
+
+pure func ppIsTaken(taken: Map[int, bool], ri: int) -> bool =
+  match mapLookup(taken, ri) { Some(true) => true, _ => false }
+
+pure func ppProcessSegRows(
+  allSegRows: [(int, [PpLine])],
+  rem: [(int, [PpLine])],
+  ri: int,
+  page: PpPage,
+  pno: int,
+  bodySize: float,
+  furn: PpFurniture,
+  lineGap: float,
+  ranks: Map[float, int],
+  pageOutline: Map[string, int],
+  singleCol: bool,
+  loadedImgs: Map[string, PpLoadedImage],
+  st: PpEmitState
+) -> PpEmitState =
+  match rem {
+    [] => st,
+    (si, row) :: rest =>
+      let bottom = ppRowMaxY1(row) in
+      if ppIsTaken(st.taken, ri) then
+        ppProcessSegRows(allSegRows, rest, ri + 1, page, pno, bodySize, furn, lineGap,
+                         ranks, pageOutline, singleCol, loadedImgs,
+                         {st | hasPrevBottom: true, prevBottom: bottom})
+      else
+        let stSeg = if si != st.prevSeg then
+          let sf = flushAll(st, pno, page.w) in
+          match ppComputeColBounds(allSegRows, si, page.w) {
+            (cl, cr, sl) =>
+              {sf | prevSeg: si, hasPrevBottom: false, prevBottom: 0.0,
+                    colLeft: cl, colRight: cr, shortLine: sl}
+          }
+        else st in
+        let top = ppRowMinY0(row) in
+        let stImg = if singleCol then emitImagesAbove(stSeg, top, pno, page.w, loadedImgs) else stSeg in
+        let text = join(" ", map(ppLineText, row)) in
+        let height = bottom - top in
+        let firstInGroup = not stImg.hasPrevBottom in
+        let gap = if stImg.hasPrevBottom then top - stImg.prevBottom else 0.0 in
+        let stGap = {stImg | hasPrevBottom: true, prevBottom: bottom} in
+        let region = ppRowRegion(row, page, furn, text) in
+        if length(region) > 0 then
+          let sf = flushAll(stGap, pno, page.w) in
+          let sEnd = foldl(\s l. emitPlaced(s, mkText(ppLineText(l), "Normal", 0), pno, region), sf, row) in
+          ppProcessSegRows(allSegRows, rest, ri + 1, page, pno, bodySize, furn, lineGap,
+                           ranks, pageOutline, singleCol, loadedImgs, sEnd)
+        else
+          let bulletOpt = ppRowBullet(row) in
+          let hasItems = listLength(stGap.itemsRev) > 0 in
+          let isBulletCont = hasItems && (match bulletOpt { None => true, Some(_) => false }) &&
+                             (match row { [r0] => r0.x0 > ppItemMinX(stGap.itemXRev) + 4.0 && gap < height, _ => false }) in
+          if isBulletCont then
+            let nextItems = match stGap.itemsRev {
+              lastIt :: tail => "${lastIt} ${text}" :: tail,
+              [] => [text]
+            } in
+            ppProcessSegRows(allSegRows, rest, ri + 1, page, pno, bodySize, furn, lineGap,
+                             ranks, pageOutline, singleCol, loadedImgs, {stGap | itemsRev: nextItems})
+          else
+            let rowKey = ppHeadingKey(text) in
+            let outlineLvl = if length(text) <= 200 then mapLookup(pageOutline, rowKey) else None in
+            match outlineLvl {
+              Some(olvl) =>
+                let sf = flushAll(stGap, pno, page.w) in
+                let sEnd = emitPlaced(sf, mkHeading(text, olvl), pno, "body") in
+                ppProcessSegRows(allSegRows, rest, ri + 1, page, pno, bodySize, furn, lineGap,
+                                 ranks, pageOutline, singleCol, loadedImgs, sEnd),
+              None =>
+                let wrappedOutline = if length(rowKey) >= 3 then
+                  match rest {
+                    (nsi, nrow) :: _ =>
+                      if nsi == si then
+                        let nxtText = join(" ", map(ppLineText, nrow)) in
+                        let joined = ppHeadingKey("${text} ${nxtText}") in
+                        if length(text) + length(nxtText) <= 200 then
+                          match mapLookup(pageOutline, joined) {
+                            Some(olvl) => Some((nxtText, olvl)),
+                            None => None
+                          }
+                        else None
+                      else None,
+                    [] => None
+                  }
+                else None in
+                match wrappedOutline {
+                  Some((nxtText, olvl)) =>
+                    let sf = flushAll(stGap, pno, page.w) in
+                    let sHead = emitPlaced(sf, mkHeading("${text} ${nxtText}", olvl), pno, "body") in
+                    let sEnd = {sHead | taken: mapInsert(sHead.taken, ri + 1, true)} in
+                    ppProcessSegRows(allSegRows, rest, ri + 1, page, pno, bodySize, furn, lineGap,
+                                     ranks, pageOutline, singleCol, loadedImgs, sEnd),
+                  None =>
+                    let sizeOpt = ppRowHeadingSize(row, bodySize) in
+                    let isUnorderedBullet = match bulletOpt { Some(b) => not b.ordered, None => false } in
+                    match (sizeOpt, isUnorderedBullet) {
+                      (Some(sz), false) =>
+                        let sf = flushAll(stGap, pno, page.w) in
+                        let firstWord = match row {
+                          r0 :: _ => match r0.words { w0 :: _ => w0.text, [] => "" },
+                          [] => ""
+                        } in
+                        let canMergeHead = sf.hasLastHead && sf.lastHeadRi == ri - 1 &&
+                                           sf.lastHeadSize == sz &&
+                                           top - sf.lastHeadBottom < 0.6 * height &&
+                                           ppSectionNumberDepth(firstWord) == 0 in
+                        let sHead = if canMergeHead then
+                          match sf.blocks {
+                            HeadingBlock(hb) :: btail =>
+                              {sf | blocks: mkHeading("${hb.text} ${text}", hb.level) :: btail}
+                            ,
+                            _ => emitPlaced(sf, mkHeading(text, getOrElse(mapLookup(ranks, sz), 3)), pno, "body")
+                          }
+                        else
+                          emitPlaced(sf, mkHeading(text, getOrElse(mapLookup(ranks, sz), 3)), pno, "body") in
+                        let sEnd = {sHead | hasLastHead: true, lastHeadRi: ri, lastHeadSize: sz, lastHeadBottom: bottom} in
+                        ppProcessSegRows(allSegRows, rest, ri + 1, page, pno, bodySize, furn, lineGap,
+                                         ranks, pageOutline, singleCol, loadedImgs, sEnd),
+                      _ =>
+                        let rowEndX = match row {
+                          [] => 0.0,
+                          r0 :: rrest => foldl(\m l. ppMaxFloat(m, l.x1), r0.x1, rrest)
+                        } in
+                        let standsApart = (firstInGroup || gap > lineGap + 0.5 * height) &&
+                                          rowEndX < stGap.colRight - stGap.shortLine in
+                        let numLvl = ppNumberedHeading(row, standsApart) in
+                        if numLvl > 0 then
+                          let sf = flushAll(stGap, pno, page.w) in
+                          let sEnd = emitPlaced(sf, mkHeading(text, numLvl), pno, "body") in
+                          ppProcessSegRows(allSegRows, rest, ri + 1, page, pno, bodySize, furn, lineGap,
+                                           ranks, pageOutline, singleCol, loadedImgs, sEnd)
+                        else match bulletOpt {
+                          Some(b) =>
+                            let sf = flushTable(flushPara(stGap, pno), pno, page.w) in
+                            let nextOrd = if listLength(sf.itemsRev) == 0 then b.ordered else sf.ordered in
+                            let itemText = join(" ", map(ppLineText, b.content)) in
+                            let rowX0 = match row { r0 :: _ => r0.x0, [] => 0.0 } in
+                            let sEnd = {sf | ordered: nextOrd, itemsRev: itemText :: sf.itemsRev, itemXRev: rowX0 :: sf.itemXRev} in
+                            ppProcessSegRows(allSegRows, rest, ri + 1, page, pno, bodySize, furn, lineGap,
+                                             ranks, pageOutline, singleCol, loadedImgs, sEnd),
+                          None =>
+                            let foldedOpt = if listLength(stGap.tableRev) > 0 && gap <= lineGap + 0.5 * height then
+                              match row {
+                                [r0] => ppFoldIntoCellRev(stGap.tableRev, r0),
+                                _ => None
+                              }
+                            else None in
+                            match foldedOpt {
+                              Some(nextTbl) =>
+                                ppProcessSegRows(allSegRows, rest, ri + 1, page, pno, bodySize, furn, lineGap,
+                                                 ranks, pageOutline, singleCol, loadedImgs, {stGap | tableRev: nextTbl}),
+                              None =>
+                                let sfItems = flushItems(stGap, pno) in
+                                if listLength(row) >= 2 then
+                                  let sfPara = flushPara(sfItems, pno) in
+                                  let sfTbl = if listLength(sfPara.tableRev) > 0 &&
+                                                 not ppContinuesTable(reverse(sfPara.tableRev), row, gap, height)
+                                              then flushTable(sfPara, pno, page.w)
+                                              else sfPara in
+                                  ppProcessSegRows(allSegRows, rest, ri + 1, page, pno, bodySize, furn, lineGap,
+                                                   ranks, pageOutline, singleCol, loadedImgs,
+                                                   {sfTbl | tableRev: row :: sfTbl.tableRev})
+                                else
+                                  let sfTbl = flushTable(sfItems, pno, page.w) in
+                                  let line = match row { [l] => l, l :: _ => l, [] => {lid: 0, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, words: []} } in
+                                  let sfPara = match sfTbl.paraRev {
+                                    [] => sfTbl,
+                                    last :: _ =>
+                                      let first = match sfTbl.paraFirst { Some(f) => f, None => last } in
+                                      let sameSize = absFloat(ppLineSize(last) - ppLineSize(line)) <= 0.6 in
+                                      let aligned = absFloat(line.x0 - first.x0) <= 4.0 ||
+                                                    absFloat(line.x0 - last.x0) <= 4.0 ||
+                                                    (sfTbl.paraLen == 1 &&
+                                                     absFloat(line.x0 - sfTbl.colLeft) <= 4.0 &&
+                                                     last.x0 - sfTbl.colLeft > 4.0 &&
+                                                     last.x0 - sfTbl.colLeft <= 40.0) in
+                                      let indented = line.x0 > last.x0 + 4.0 in
+                                      let close = gap <= lineGap + 0.25 * (last.y1 - last.y0) in
+                                      let ended = last.x1 < sfTbl.colRight - sfTbl.shortLine in
+                                      if ended || indented || not (sameSize && aligned && close)
+                                      then flushPara(sfTbl, pno)
+                                      else sfTbl
+                                  } in
+                                  let nextFirst = match sfPara.paraFirst { Some(f) => Some(f), None => Some(line) } in
+                                  let sEnd = {sfPara | paraRev: line :: sfPara.paraRev,
+                                                       paraFirst: nextFirst,
+                                                       paraLen: sfPara.paraLen + 1} in
+                                  ppProcessSegRows(allSegRows, rest, ri + 1, page, pno, bodySize, furn, lineGap,
+                                                   ranks, pageOutline, singleCol, loadedImgs, sEnd)
+                            }
+                        }
+                    }
+                }
+            }
+  }
+
+-- =====================================================================
+-- Public pure API
+-- =====================================================================
+
+export pure func popplerBlocksPure(bboxXml: string, htmlXml: string) -> { blocks: [Block], pageCount: int } = {
+  let pages = ppParseBbox(bboxXml);
+  let htmlPages = ppParseHtml(htmlXml);
+  let outline = ppParseOutline(htmlXml);
+  let styledPages = ppStyleAllPages(pages, htmlPages);
+  popplerBlocksCore(styledPages, htmlPages, outline, false, mapEmpty(), mapEmpty())
+}
+
+pure func ppStyleAllPages(pages: [PpPage], htmlPages: [PpHtmlPage]) -> [PpPage] =
+  match pages {
+    [] => [],
+    p :: prest =>
+      match htmlPages {
+        [] => ppStylePage(p, None) :: ppStyleAllPages(prest, []),
+        hp :: hrest => ppStylePage(p, Some(hp)) :: ppStyleAllPages(prest, hrest)
+      }
+  }
+
+-- =====================================================================
+-- Effectful poppler runner (! {FS, Process} only)
+-- =====================================================================
+
+pure func ppBaseName(path: string) -> string = {
+  let slashParts = split(path, "/");
+  let lastSlash = foldl(\_ s. s, path, slashParts);
+  let backParts = split(lastSlash, "\\");
+  foldl(\_ s. s, lastSlash, backParts)
+}
+
+pure func ppMimeForSrc(src: string) -> string = {
+  let parts = split(toLower(src), ".");
+  let ext = foldl(\_ s. s, "", parts);
+  if ext == "jpg" || ext == "jpeg" then "image/jpeg"
+  else if ext == "gif" then "image/gif"
+  else "image/png"
+}
+
+func removeAllFiles(files: [string]) -> () ! {FS} =
+  match files {
+    [] => (),
+    f :: rest => {
+      let _ = removeFileResult(f);
+      removeAllFiles(rest)
+    }
+  }
+
+func removeDirChildren(parent: string, names: [string]) -> () ! {FS} =
+  match names {
+    [] => (),
+    name :: rest => {
+      let child = "${parent}/${name}";
+      let _ = if isDir(child) then removeDirTree(child) else removeFileResult(child);
+      removeDirChildren(parent, rest)
+    }
+  }
+
+func removeDirTree(dir: string) -> Result[(), string] ! {FS} =
+  if not isDir(dir) then Ok(())
+  else {
+    let entries = listDir(dir);
+    removeDirChildren(dir, entries);
+    removeDirResult(dir)
+  }
+
+func cleanupTempDir(dir: string) -> () ! {FS} =
+  if isDir(dir) then {
+    removeAllFiles(walk(dir));
+    let _ = removeDirTree(dir);
+    ()
+  } else ()
+
+func loadPageImages(tmpdir: string, pno: int, bodyImgs: [PpBodyImage],
+                    budget: int, acc: Map[string, PpLoadedImage]) -> (Map[string, PpLoadedImage], int) ! {FS} =
+  match bodyImgs {
+    [] => (acc, budget),
+    im :: rest =>
+      let base = ppBaseName(im.src) in
+      let safe = length(base) > 0 && base != "." && base != ".." in
+      if not safe then loadPageImages(tmpdir, pno, rest, budget, acc)
+      else
+        let path = "${tmpdir}/${base}" in
+        match readFileRaw(path) {
+          Err(_) => loadPageImages(tmpdir, pno, rest, budget, acc),
+          Ok(raw) =>
+            let sz = bytesLength(raw) in
+            if sz <= 0 || sz > budget then
+              loadPageImages(tmpdir, pno, rest, budget, acc)
+            else
+              let key = "${show(pno)}:${im.src}" in
+              let loaded: PpLoadedImage = {data: raw, mime: ppMimeForSrc(base)} in
+              loadPageImages(tmpdir, pno, rest, budget - sz, mapInsert(acc, key, loaded))
+        }
+  }
+
+func maybeRenderDiagram(filepath: string, tmpdir: string, cand: PpDiagramCandidate,
+                        budget: int) -> Option[(PpSlideRender, int)] ! {FS, Process} = {
+  let covPrefix = "${tmpdir}/cov-${intToStr(cand.pno)}";
+  match exec("pdftoppm", ["-r", "24", "-f", intToStr(cand.pno), "-l", intToStr(cand.pno),
+                          "-singlefile", filepath, covPrefix]) {
+    Err(_) => None,
+    Ok(out) =>
+      if out.exitCode != 0 then None
+      else match readFileRaw("${covPrefix}.ppm") {
+        Err(_) => None,
+        Ok(ppm) =>
+          let cov = popplerPpmCoverage(ppm, cand.pageW, cand.pageH, cand.textBoxes ++ cand.imageBoxes) in
+          if cov < ppDiagramCoverage() then None
+          else
+            let dpi = 110 in
+            let diagPrefix = "${tmpdir}/diagram-${intToStr(cand.pno)}" in
+            let yPx = floatToInt(cand.topPt * intToFloat(dpi) / 72.0) in
+            let wPx = floatToInt(cand.pageW * intToFloat(dpi) / 72.0) in
+            let hPx = floatToInt((cand.bottomPt - cand.topPt) * intToFloat(dpi) / 72.0) in
+            let rendered = match exec("pdftoppm", [
+              "-r", intToStr(dpi), "-f", intToStr(cand.pno), "-l", intToStr(cand.pno),
+              "-singlefile", "-png", "-x", "0", "-y", intToStr(yPx),
+              "-W", intToStr(wPx), "-H", intToStr(hPx), filepath, diagPrefix
+            ]) {
+              Err(_) => None,
+              Ok(rout) =>
+                if rout.exitCode != 0 then None
+                else match readFileRaw("${diagPrefix}.png") {
+                  Err(_) => None,
+                  Ok(png) =>
+                    let sz = bytesLength(png) in
+                    if sz > 0 && sz <= budget then Some(png) else None
+                }
+            } in
+            let used = match rendered { Some(png) => bytesLength(png), None => 0 } in
+            Some(({candidate: cand, png: rendered}, budget - used))
+      }
+  }
+}
+
+func preloadAssets(
+  filepath: string,
+  tmpdir: string,
+  styledPages: [PpPage],
+  htmlPages: [PpHtmlPage],
+  slides: bool,
+  bodySize: float,
+  furn: PpFurniture,
+  pno: int,
+  budget: int,
+  imgAcc: Map[string, PpLoadedImage],
+  slideAcc: Map[int, PpSlideRender]
+) -> (Map[string, PpLoadedImage], Map[int, PpSlideRender]) ! {FS, Process} =
+  match styledPages {
+    [] => (imgAcc, slideAcc),
+    page :: prest =>
+      let (htmlOpt, hrest) = match htmlPages {
+        [] => (None, []),
+        hp :: hr => (Some(hp), hr)
+      } in
+      let diagRes = if slides then
+        match ppDiagramCandidate(page, pno, ppRows(page.lines), furn, bodySize, htmlOpt) {
+          None => None,
+          Some(cand) => maybeRenderDiagram(filepath, tmpdir, cand, budget)
+        }
+      else None in
+      match diagRes {
+        Some((sr, nextBudget)) =>
+          preloadAssets(filepath, tmpdir, prest, hrest, slides, bodySize, furn,
+                        pno + 1, nextBudget, imgAcc, mapInsert(slideAcc, pno, sr)),
+        None =>
+          let bodyImgs = ppBodyImages(page, htmlOpt) in
+          match loadPageImages(tmpdir, pno, bodyImgs, budget, imgAcc) {
+            (nextImgs, nextBudget) =>
+              preloadAssets(filepath, tmpdir, prest, hrest, slides, bodySize, furn,
+                            pno + 1, nextBudget, nextImgs, slideAcc)
+          }
+      }
+  }
+
+func runPopplerInTmp(filepath: string, slides: bool, bboxXml: string,
+                     tmpdir: string) -> Result[PopplerLayoutRaw, string] ! {FS, Process} = {
+  let htmlXml = match exec("pdftohtml", ["-xml", "-q", "-fmt", "png", filepath, "${tmpdir}/page"]) {
+    Err(_) => "",
+    Ok(out) =>
+      if out.exitCode == 0 && fileExists("${tmpdir}/page.xml")
+      then readFile("${tmpdir}/page.xml")
+      else ""
+  };
+  let pages = ppParseBbox(bboxXml);
+  let htmlPages = ppParseHtml(htmlXml);
+  let outline = ppParseOutline(htmlXml);
+  let styledPages = ppStyleAllPages(pages, htmlPages);
+  let hasAnyLines = any(\p. listLength(p.lines) > 0, styledPages);
+  let (loadedImgs, slideRenders) = if hasAnyLines && length(htmlXml) > 0 then
+    let bodySize = ppBodySize(styledPages) in
+    let furn = ppFurnitureKeys(styledPages) in
+    preloadAssets(filepath, tmpdir, styledPages, htmlPages, slides, bodySize, furn,
+                  1, ppImageBudget(), mapEmpty(), mapEmpty())
+  else if hasAnyLines && slides then
+    let bodySize = ppBodySize(styledPages) in
+    let furn = ppFurnitureKeys(styledPages) in
+    preloadAssets(filepath, tmpdir, styledPages, htmlPages, slides, bodySize, furn,
+                  1, ppImageBudget(), mapEmpty(), mapEmpty())
+  else (mapEmpty(), mapEmpty());
+  let res = popplerBlocksCore(styledPages, htmlPages, outline, slides, loadedImgs, slideRenders);
+  let pageTexts = ppRawPageTexts(pages);
+  let pdftotextWords = map(\t. listLength(strWords(t)), pageTexts);
+  let popplerWords = popplerPageWordCounts(res.blocks, res.pageCount);
+  Ok({
+    blocks: res.blocks,
+    pageCount: res.pageCount,
+    pageTexts: pageTexts,
+    popplerPageWords: popplerWords,
+    pdftotextPageWords: pdftotextWords
+  })
+}
+
+export func runPopplerRaw(filepath: string, slides: bool)
+    -> Result[PopplerLayoutRaw, string] ! {FS, Process} =
+  match exec("pdftotext", ["-bbox-layout", filepath, "-"]) {
+    Err(pe) => Err("pdftotext -bbox-layout failed: ${show(pe)}"),
+    Ok(bboxOut) =>
+      if bboxOut.exitCode != 0 then
+        Err("pdftotext -bbox-layout exited ${intToStr(bboxOut.exitCode)}: ${trim(bytesToString(bboxOut.stderr))}")
+      else
+        let bboxXml = bytesToString(bboxOut.stdout) in
+        match exec("mktemp", ["-d", "/tmp/docparse-poppler-XXXXXX"]) {
+          Err(pe) => Err("mktemp failed: ${show(pe)}"),
+          Ok(mkOut) =>
+            if mkOut.exitCode != 0 then
+              Err("mktemp exited ${intToStr(mkOut.exitCode)}: ${trim(bytesToString(mkOut.stderr))}")
+            else {
+              let tmpdir = trim(bytesToString(mkOut.stdout));
+              let result = runPopplerInTmp(filepath, slides, bboxXml, tmpdir);
+              cleanupTempDir(tmpdir);
+              result
+            }
+        }
+  }
+
+-- =====================================================================
+-- Inline tests (ported from tests/test_pdf_adapter.py)
+-- =====================================================================
+
+pure func mkXmlLine(x0: float, y0: float, x1: float, y1: float, text: string,
+                    size: float, bold: bool, href: string) -> (string, string, (float, bool)) = {
+  let ws = strWords(text);
+  let n = listLength(ws);
+  let step = if n > 0 then (x1 - x0) / intToFloat(n) else 0.0;
+  let wXml = join("", map(\iw.
+    match iw {
+      (i, w) =>
+        let wx0 = x0 + intToFloat(i) * step in
+        let wx1 = x0 + intToFloat(i + 1) * step - 2.0 in
+        "<word xMin=\"${show(wx0)}\" yMin=\"${show(y0)}\" xMax=\"${show(wx1)}\" yMax=\"${show(y1)}\">${w}</word>"
+    },
+    zip(range(0, n), ws)
+  ));
+  let bLine = "<line xMin=\"${show(x0)}\" yMin=\"${show(y0)}\" xMax=\"${show(x1)}\" yMax=\"${show(y1)}\">${wXml}</line>";
+  let inner = if length(href) > 0 then "<a href=\"${href}\">${text}</a>" else text;
+  let fid = "${show(size)}:${show(bold)}";
+  let hLine = "<text top=\"${show(y0 * 1.5)}\" left=\"${show(x0 * 1.5)}\" width=\"${show((x1 - x0) * 1.5)}\" height=\"${show((y1 - y0) * 1.5)}\" font=\"${fid}\">${inner}</text>";
+  (bLine, hLine, (size, bold))
+}
+
+pure func mkTestXml(pages: [[(float, float, float, float, string, float, bool, string)]],
+                    outline: string) -> (string, string) = {
+  let built = map(\lines.
+    let items = map(\ln. match ln {
+      (x0, y0, x1, y1, text, sz, bold, href) => mkXmlLine(x0, y0, x1, y1, text, sz, bold, href)
+    }, lines) in
+    let bPage = "<page width=\"600.0\" height=\"800.0\"><flow><block>${join("", map(\it. match it { (b, _, _) => b }, items))}</block></flow></page>" in
+    let fonts = foldl(\m it.
+      match it {
+        (_, _, (sz, bold)) =>
+          let fid = "${show(sz)}:${show(bold)}" in
+          let fam = if bold then "Sans-Bold" else "Sans" in
+          mapInsert(m, fid, "<fontspec id=\"${fid}\" size=\"${show(sz * 1.5)}\" family=\"${fam}\" color=\"#000\"/>")
+      },
+      mapEmpty(),
+      items
+    ) in
+    let fXml = join("", map(\kv. match kv { (_, v) => v }, mapToList(fonts))) in
+    let hPage = "<page number=\"1\" top=\"0\" left=\"0\" height=\"1200.0\" width=\"900.0\">${fXml}${join("", map(\it. match it { (_, h, _) => h }, items))}</page>" in
+    (bPage, hPage),
+    pages
+  );
+  let bbox = "<doc>${join("", map(\p. match p { (b, _) => b }, built))}</doc>";
+  let html = "<?xml version=\"1.0\"?><pdf2xml>${join("", map(\p. match p { (_, h) => h }, built))}${outline}</pdf2xml>";
+  (bbox, html)
+}
+
+pure func testPageBody(n: int) -> [(float, float, float, float, string, float, bool, string)] = [
+  (50.0, 20.0, 200.0, 30.0, "ACME QUARTERLY", 8.0, false, ""),
+  (50.0, 60.0, 300.0, 84.0, "Part ${intToStr(n)} title", 20.0, true, ""),
+  (50.0, 100.0, 550.0, 112.0, "First line of a paragraph that runs the full width of", 10.0, false, ""),
+  (50.0, 114.0, 300.0, 126.0, "the column and then stops.", 10.0, false, ""),
+  (50.0, 140.0, 550.0, 152.0, "A second paragraph that also runs the full width of the", 10.0, false, ""),
+  (50.0, 154.0, 200.0, 166.0, "column here.", 10.0, false, ""),
+  (60.0, 180.0, 66.0, 190.0, "•", 10.0, false, ""),
+  (80.0, 180.0, 300.0, 192.0, "first point", 10.0, false, ""),
+  (60.0, 196.0, 66.0, 206.0, "•", 10.0, false, ""),
+  (80.0, 196.0, 300.0, 208.0, "second point", 10.0, false, ""),
+  (50.0, 230.0, 300.0, 244.0, "A subsection", 14.0, true, ""),
+  (60.0, 260.0, 120.0, 272.0, "Region", 10.0, true, ""),
+  (200.0, 260.0, 240.0, 272.0, "Q1", 10.0, true, ""),
+  (300.0, 260.0, 340.0, 272.0, "Q2", 10.0, true, ""),
+  (60.0, 280.0, 120.0, 292.0, "North", 10.0, false, ""),
+  (200.0, 280.0, 240.0, 292.0, "10", 10.0, false, ""),
+  (300.0, 280.0, 340.0, 292.0, "12", 10.0, false, ""),
+  (60.0, 300.0, 120.0, 312.0, "South", 10.0, false, ""),
+  (200.0, 300.0, 240.0, 312.0, "7", 10.0, false, ""),
+  (300.0, 300.0, 340.0, 312.0, "9", 10.0, false, ""),
+  (50.0, 330.0, 300.0, 342.0, "See the site for more.", 10.0, false, "https://acme.test"),
+  (50.0, 760.0, 250.0, 770.0, "Acme Ltd · acme.test", 8.0, false, ""),
+  (540.0, 760.0, 550.0, 770.0, intToStr(n), 8.0, false, "")
+]
+
+pure func blockKindTag(b: Block) -> string =
+  match b {
+    HeadingBlock(h) => "h${show(h.level)}:${h.text}",
+    TextBlock(t) =>
+      if any(\r. length(r.href) > 0, t.runs) then "link:${t.text}"
+      else "t:${t.text}",
+    ListBlock(l) => "list:${show(l.ordered)}:${join(",", l.items)}",
+    TableBlock(t) => "tbl:${show(listLength(t.headers))}x${show(listLength(t.rows))}",
+    SectionBlock(s) =>
+      if s.kind == "page-break" then "pb:${s.name}"
+      else "${s.kind}[${join(",", map(blockKindTag, s.blocks))}]",
+    _ => "other"
+  }
+
+pure func ppTestBasicLayout(mode: int) -> string
+  tests [
+    (0, "2"),
+    (1, "pb:1|header[t:ACME QUARTERLY]|h1:Part 1 title|t:First line of a paragraph that runs the full width of the column and then stops.|t:A second paragraph that also runs the full width of the column here.|list:false:first point,second point|h2:A subsection|tbl:3x2|link:See the site for more.|footer[t:Acme Ltd · acme.test]|footer[t:1]|pb:2|header[t:ACME QUARTERLY]|h1:Part 2 title|t:First line of a paragraph that runs the full width of the column and then stops.|t:A second paragraph that also runs the full width of the column here.|list:false:first point,second point|h2:A subsection|tbl:3x2|link:See the site for more.|footer[t:Acme Ltd · acme.test]|footer[t:2]")
+  ]
+{
+  match mkTestXml([testPageBody(1), testPageBody(2)], "") {
+    (bbox, html) =>
+      let res = popplerBlocksPure(bbox, html) in
+      if mode == 0 then show(res.pageCount)
+      else join("|", map(blockKindTag, res.blocks))
+  }
+}
+
+pure func ppTestOutlineAndColumns(mode: int) -> string
+  tests [
+    (0, "h1:1 Overview|h2:2 Scope"),
+    (1, "h1:2 Towards Reducing Internal Covariate Shift"),
+    (2, "h1:Method|t:left|t:right|t:right")
+  ]
+{
+  let body = "Body text at the body size, long enough to fill the line fully.";
+  if mode == 0 then
+    let page = [
+      (50.0, 100.0, 200.0, 110.0, "1 Overview", 10.0, false, ""),
+      (50.0, 114.0, 550.0, 124.0, body, 10.0, false, ""),
+      (50.0, 128.0, 550.0, 138.0, body, 10.0, false, ""),
+      (50.0, 150.0, 200.0, 160.0, "2 Scope", 10.0, false, ""),
+      (50.0, 164.0, 550.0, 174.0, body, 10.0, false, ""),
+      (50.0, 178.0, 550.0, 188.0, body, 10.0, false, "")
+    ] in
+    let outline = "<outline><item page=\"1\">1 Overview</item><outline><item page=\"1\">Scope</item></outline></outline>" in
+    match mkTestXml([page], outline) {
+      (bbox, html) =>
+        join("|", map(blockKindTag, filter(\b. match b { HeadingBlock(_) => true, _ => false }, popplerBlocksPure(bbox, html).blocks)))
+    }
+  else if mode == 1 then
+    let page = [
+      (50.0, 100.0, 300.0, 110.0, "2 Towards Reducing Internal", 10.0, false, ""),
+      (50.0, 112.0, 200.0, 122.0, "Covariate Shift", 10.0, false, ""),
+      (50.0, 140.0, 550.0, 150.0, body, 10.0, false, ""),
+      (50.0, 154.0, 550.0, 164.0, body, 10.0, false, "")
+    ] in
+    let outline = "<outline><item page=\"1\">2 Towards Reducing Internal Covariate Shift</item></outline>" in
+    match mkTestXml([page], outline) {
+      (bbox, html) =>
+        join("|", map(blockKindTag, filter(\b. match b { HeadingBlock(_) => true, _ => false }, popplerBlocksPure(bbox, html).blocks)))
+    }
+  else
+    let bodyL = "left column prose that fills the whole width of its column" in
+    let bodyR = "right column prose that fills the whole width of its column" in
+    let lLines = map(\i. (50.0, 200.0 + intToFloat(i) * 14.0, 290.0, 210.0 + intToFloat(i) * 14.0, bodyL, 10.0, false, ""), range(0, 10)) in
+    let rLines = map(\i. (310.0, 200.0 + intToFloat(i) * 14.0, 550.0, 210.0 + intToFloat(i) * 14.0, bodyR, 10.0, false, ""), range(0, 10)) in
+    let page = (50.0, 172.0, 150.0, 186.0, "Method", 14.0, true, "") ::
+               (310.0, 172.0, 550.0, 182.0, bodyR, 10.0, false, "") :: (lLines ++ rLines) in
+    match mkTestXml([page], "") {
+      (bbox, html) =>
+        let res = popplerBlocksPure(bbox, html) in
+        let hs = filter(\b. match b { HeadingBlock(_) => true, _ => false }, res.blocks) in
+        let ts = filter(\b. match b { TextBlock(_) => true, _ => false }, res.blocks) in
+        let tTags = map(\b. match b {
+          TextBlock(t) => if length(t.text) >= 5 && substring(t.text, 0, 5) == "right" then "t:right" else "t:left",
+          _ => "t:other"
+        }, ts) in
+        join("|", map(blockKindTag, hs) ++ tTags)
+    }
+}
+
+pure func ppTestHeadingsAndTables(mode: int) -> string
+  tests [
+    (0, "h1:1. Overview"),
+    (1, "h3:3.2 Causal Convolutions"),
+    (2, "tbl:3x2|tbl:2x1"),
+    (3, "tbl:2x2|t:Afterwards")
+  ]
+{
+  let body = "Body text at the body size, long enough to fill the line fully.";
+  if mode == 0 then
+    let page = [
+      (50.0, 60.0, 70.0, 80.0, "1.", 16.0, true, ""),
+      (75.0, 60.0, 200.0, 80.0, "Overview", 16.0, true, ""),
+      (50.0, 100.0, 550.0, 112.0, body, 10.0, false, ""),
+      (50.0, 114.0, 550.0, 126.0, body, 10.0, false, "")
+    ] in
+    match mkTestXml([page], "") {
+      (bbox, html) =>
+        join("|", map(blockKindTag, filter(\b. match b { HeadingBlock(_) => true, _ => false }, popplerBlocksPure(bbox, html).blocks)))
+    }
+  else if mode == 1 then
+    let page = [
+      (50.0, 100.0, 550.0, 110.0, body, 10.0, false, ""),
+      (50.0, 112.0, 550.0, 122.0, body, 10.0, false, ""),
+      (50.0, 152.0, 74.0, 162.0, "3.2", 10.0, true, ""),
+      (80.0, 152.0, 300.0, 162.0, "Causal Convolutions", 10.0, true, ""),
+      (50.0, 170.0, 550.0, 180.0, body, 10.0, false, ""),
+      (50.0, 182.0, 550.0, 192.0, body, 10.0, false, "")
+    ] in
+    match mkTestXml([page], "") {
+      (bbox, html) =>
+        join("|", map(blockKindTag, filter(\b. match b { HeadingBlock(_) => true, _ => false }, popplerBlocksPure(bbox, html).blocks)))
+    }
+  else if mode == 2 then
+    let page = [
+      (60.0, 100.0, 110.0, 112.0, "Name", 10.0, false, ""),
+      (200.0, 100.0, 250.0, 112.0, "Game", 10.0, false, ""),
+      (340.0, 100.0, 390.0, 112.0, "Fame", 10.0, false, ""),
+      (60.0, 114.0, 110.0, 126.0, "Ann", 10.0, false, ""),
+      (200.0, 114.0, 250.0, 126.0, "Chess", 10.0, false, ""),
+      (340.0, 114.0, 390.0, 126.0, "High", 10.0, false, ""),
+      (60.0, 128.0, 110.0, 140.0, "Bob", 10.0, false, ""),
+      (200.0, 128.0, 250.0, 140.0, "Go", 10.0, false, ""),
+      (340.0, 128.0, 390.0, 140.0, "Low", 10.0, false, ""),
+      (60.0, 150.0, 110.0, 162.0, "Left", 10.0, false, ""),
+      (270.0, 150.0, 320.0, 162.0, "Right", 10.0, false, ""),
+      (60.0, 164.0, 110.0, 176.0, "Up", 10.0, false, ""),
+      (270.0, 164.0, 320.0, 176.0, "Down", 10.0, false, "")
+    ] in
+    match mkTestXml([page], "") {
+      (bbox, html) =>
+        join("|", map(blockKindTag, filter(\b. match b { TableBlock(_) => true, _ => false }, popplerBlocksPure(bbox, html).blocks)))
+    }
+  else
+    let page = [
+      (60.0, 100.0, 110.0, 112.0, "Item", 10.0, true, ""),
+      (200.0, 100.0, 260.0, 112.0, "Detail", 10.0, true, ""),
+      (60.0, 114.0, 110.0, 126.0, "Alpha", 10.0, false, ""),
+      (200.0, 114.0, 380.0, 126.0, "first half of a", 10.0, false, ""),
+      (200.0, 127.0, 300.0, 139.0, "wrapped cell", 10.0, false, ""),
+      (60.0, 141.0, 110.0, 153.0, "Beta", 10.0, false, ""),
+      (200.0, 141.0, 300.0, 153.0, "short", 10.0, false, ""),
+      (50.0, 155.0, 120.0, 167.0, "Afterwards", 10.0, false, "")
+    ] in
+    match mkTestXml([page], "") {
+      (bbox, html) =>
+        join("|", map(blockKindTag, filter(\b. match b { SectionBlock(_) => false, _ => true }, popplerBlocksPure(bbox, html).blocks)))
+    }
+}
+
+pure func ppTestWordCounts(mode: int) -> string
+  tests [(0, "5,3")]
+{
+  let _ = mode;
+  let blocks = [
+    mkNamedSection("page-break", "1", []),
+    mkHeading("Hello world", 1),
+    mkListNested(["one", "two three"], false, [], []),
+    mkNamedSection("page-break", "2", []),
+    mkSection("footer", [mkText("Page two end", "Normal", 0)])
+  ];
+  join(",", map(intToStr, popplerPageWordCounts(blocks, 2)))
+}
+
+pure func ppTestPpmCoverage(mode: int) -> string
+  tests [
+    (0, "100"),
+    (1, "0")
+  ]
+{
+  let hdr = bytesFromString("P6\n10 10\n255\n");
+  let px = fromInts(flatMap(\y.
+    flatMap(\x.
+      if y >= 4 && y < 7 && x >= 4 && x < 7 then [0, 0, 0] else [255, 255, 255],
+      range(0, 10)
+    ),
+    range(0, 10)
+  ));
+  let ppm = bytesConcat(hdr, px);
+  let cov = if mode == 0
+            then popplerPpmCoverage(ppm, 100.0, 100.0, [])
+            else popplerPpmCoverage(ppm, 100.0, 100.0, [(40.0, 40.0, 70.0, 70.0)]);
+  show(ppRoundInt(cov * 1000.0))
+}
