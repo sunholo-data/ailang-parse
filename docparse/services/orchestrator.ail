@@ -50,6 +50,7 @@ import std/env (getEnvOr)
 import std/fs (readFile, readFileBase64, fileExists, removeFile, mkdirAllResult)
 import std/process (exec)
 import std/bytes (fromBase64, toInts, fromString, fromInts, toString as bytesToString)
+import std/crypto (sha256Hex)
 import std/option (Some, None)
 import std/io (println)
 import std/result (Ok, Err)
@@ -93,6 +94,7 @@ import docparse/services/xml_spec_parser (parseXmlSpec, parseSec)
 import docparse/services/ics_parser (parseIcs)
 import docparse/services/ies_parser (parseIes)
 import docparse/services/xls_backend_external (parseXlsViaBackend)
+import docparse/services/doc_backend_external (convertDocToDocx)
 
 -- Full-ladder only
 import docparse/services/tex_parser (parseLatex, parseLatexMetadata)
@@ -188,7 +190,8 @@ pure func mkOutcome(format: string, filepath: string, meta: DocMetadata,
 func orchDispatchExt(filepath: string) -> string ! {FS} {
   let ext = toLower(getExtension(filepath));
   if isTarGz(filepath) then ext
-  else if detectFormat(ext) == "unknown" then toLower(resolveFormat(filepath).ext)
+  else if detectFormat(ext) == "unknown" || detectFormat(ext) == "doc-legacy"
+    then toLower(resolveFormat(filepath).ext)
   else ext
 }
 
@@ -223,7 +226,7 @@ export func parseDocumentPure(filepath: string, opts: ParseOptions)
   else if format == "ics" then orchIcs(filepath)
   else if format == "ies" then orchIes(filepath)
   else if format == "zip" then orchZipManifest(filepath)
-  else if format == "doc-legacy" then Err("legacy binary .doc (Word 97-2003 OLE2) is not supported; convert to .docx or .rtf")
+  else if format == "doc-legacy" then Err("legacy binary .doc (Word 97-2003 OLE2) requires parseDocument (LibreOffice headless external adapter needs Process)")
   else if format == "text" then Ok(orchText(filepath))
   else Err(orchPureRefusal(format))
 }
@@ -962,6 +965,42 @@ func orchXls(filepath: string, opts: ParseOptions) -> Result[ParseOutcome, AIErr
     Err(msg) => Err(orchParseError("parse_failed", "${filepath}: XLS parse failed: ${msg}"))
   }
 
+pure func docLegacyWarning() -> string =
+  "Converted from legacy Word .doc (97-2003) via LibreOffice; minor layout or metadata differences from the original binary format may occur"
+
+pure func docLegacyErrorCode(msg: string) -> string =
+  if contains(msg, "soffice_unavailable") then "parse_refused"
+  else "parse_failed"
+
+func orchDocLegacy(filepath: string, opts: ParseOptions) -> Result[ParseOutcome, AIError] ! {FS, Process} = {
+  let _ = mkdirAllResult(embeddedTempDir());
+  let contentHash = match readFileBase64(filepath) {
+    Ok(b64) => sha256Hex(b64),
+    Err(_) => sha256Hex(filepath)
+  };
+  let tempDocx = "${embeddedTempStem(filepath, contentHash, 0)}.docx";
+  match convertDocToDocx(filepath, tempDocx, opts.projectRoot) {
+    Err(msg) => {
+      let _ = if fileExists(tempDocx) then removeFile(tempDocx) else ();
+      Err(orchParseError(docLegacyErrorCode(msg), "${filepath}: DOC parse failed: ${msg}"))
+    },
+    Ok(_) => {
+      let parsed = orchWithDocProperties(tempDocx, "zip-office", orchOffice(tempDocx, "docx", opts));
+      let _ = if fileExists(tempDocx) then removeFile(tempDocx) else ();
+      match parsed {
+        Err(msg) => Err(orchParseError("parse_failed", "${filepath}: DOC parse failed: ${msg}")),
+        Ok(o) => {
+          let doc = o.document;
+          let renamedDoc = { doc | filename: filepath, format: "doc" };
+          let warns = concat([docLegacyWarning()], o.warnings);
+          let notes = concat(["Converted legacy Word .doc via LibreOffice"], o.notes);
+          Ok({ o | document: renamedDoc, warnings: warns, notes: notes })
+        }
+      }
+    }
+  }
+}
+
 func orchZipManifest(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
   match listEntries(filepath) {
     Err(e) => Err("ZIP read failed: ${e}"),
@@ -1116,6 +1155,7 @@ export func parseDocument(filepath: string, opts: ParseOptions)
   let format = if isTarGz(filepath) then "latex" else detectFormat(ext);
   if format == "pdf" then orchPdf(filepath, opts)
   else if format == "xls" then orchXls(filepath, opts)
+  else if format == "doc-legacy" then orchDocLegacy(filepath, opts)
   else if format == "csv" then {
     let maxRows = match stringToInt(getEnvOr("DOCPARSE_MAX_TABLE_ROWS", "0")) {
       Some(n) => if n > 0 then n else 0,

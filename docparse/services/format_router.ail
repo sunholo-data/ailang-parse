@@ -225,6 +225,7 @@ export pure func strategyDescription(format: string) -> string
     ("ics", "RFC 5545 iCalendar schedule parser (pure AILANG)"),
     ("ies", "IESNA LM-63 photometric parser (pure AILANG)"),
     ("xls", "Legacy Excel 97-2003 BIFF8 adapter (xlrd)"),
+    ("doc-legacy", "Legacy Word 97-2003 OLE2 adapter (LibreOffice headless)"),
     ("zip", "ZIP archive manifest (+ --deep inner document parsing)"),
     ("text", "Direct text reading"),
     ("unknown", "AI multimodal extraction (best effort)")
@@ -255,7 +256,7 @@ export pure func strategyDescription(format: string) -> string
   else if format == "ics" then "RFC 5545 iCalendar schedule parser (pure AILANG)"
   else if format == "ies" then "IESNA LM-63 photometric parser (pure AILANG)"
   else if format == "xls" then "Legacy Excel 97-2003 BIFF8 adapter (xlrd)"
-  else if format == "doc-legacy" then "Unsupported legacy binary .doc (convert to .docx or .rtf)"
+  else if format == "doc-legacy" then "Legacy Word 97-2003 OLE2 adapter (LibreOffice headless)"
   else if format == "zip" then "ZIP archive manifest (+ --deep inner document parsing)"
   else if format == "text" then "Direct text reading"
   else "AI multimodal extraction (best effort)"
@@ -578,6 +579,55 @@ export type ResolvedFormat = {
   source: string      -- "extension" | "content" | "extension-confirmed"
 }
 
+-- Strip UTF-8 BOM and leading ASCII whitespace (bounded to the head sample)
+-- so disguised RTF/HTML .doc files with a leading newline or BOM still match.
+pure func sniffStripLeadingChars(s: string, remaining: int) -> string {
+  let n = length(s);
+  if n == 0 || remaining <= 0 then s
+  else {
+    let ch = substring(s, 0, 1);
+    if ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "\u{feff}"
+    then sniffStripLeadingChars(substring(s, 1, n), remaining - 1)
+    else s
+  }
+}
+
+-- Classify decoded head bytes of a .doc file so disguised RTF or HTML files
+-- route to native pure-AILANG parsers instead of LibreOffice.
+export pure func sniffDisguisedDocHead(head: string) -> string
+  tests [
+    ("{\\rtf1\\ansi Hello}", "rtf"),
+    ("  \n{\\rtf1\\adeflang1025}", "rtf"),
+    ("\u{feff}{\\rtf1\\ansi}", "rtf"),
+    ("<!DOCTYPE html><html><body>Hi</body></html>", "html"),
+    ("  <!doctype HTML>", "html"),
+    ("<html><body>Hello</body></html>", "html"),
+    ("<HTML><HEAD></HEAD></HTML>", "html"),
+    ("plain garbage text", "doc-legacy"),
+    ("", "doc-legacy")
+  ]
+{
+  let trimmed = sniffStripLeadingChars(head, 256);
+  let low = toLower(trimmed);
+  if startsWith(trimmed, "{\\rtf") then "rtf"
+  else if startsWith(low, "<!doctype") || startsWith(low, "<html") then "html"
+  else "doc-legacy"
+}
+
+-- Pure content sniff for a .doc file given its base64 bytes (for non-ZIP cases).
+export pure func sniffDisguisedDocB64(b64: string) -> string
+  tests [
+    ("0M8R4KGxGuEAAAAAAAAAAAAAAAA=", "doc-legacy"),
+    ("e1xydGYxXGFuc2kgSGVsbG99", "rtf"),
+    ("PCFET0NUWVBFIGh0bWw+PGh0bWw+PC9odG1sPg==", "html"),
+    ("PGh0bWw+PGJvZHk+SGk8L2JvZHk+PC9odG1sPg==", "html"),
+    ("bm90IGEgZG9j", "doc-legacy")
+  ]
+{
+  if startsWith(b64, "0M8R4KGxGuE") then "doc-legacy"
+  else sniffDisguisedDocHead(sniffHeadText(b64))
+}
+
 -- Combined extension + content resolution.
 -- Precedence:
 --   1. Extension recognized AND (no need to sniff) -> use extension
@@ -614,6 +664,33 @@ export func resolveFormat(filepath: string) -> ResolvedFormat ! {FS} {
     else {
       let sniffedFormat = detectFormat(sniffed);
       {ext: sniffed, format: sniffedFormat, source: "content"}
+    }
+  }
+  else if extFormat == "doc-legacy" then {
+    -- Many real-world .doc files (including macOS textutil .doc output) are
+    -- actually RTF, HTML, or OOXML ZIP archives wearing a .doc extension.
+    -- Sniff content FIRST so disguised files parse natively without LibreOffice;
+    -- OLE2 and unrecognized/corrupt bytes stay doc-legacy for the adapter.
+    if not fileExists(filepath) then {ext: ext, format: "doc-legacy", source: "extension"}
+    else match readFileBase64(filepath) {
+      Err(_) => {ext: ext, format: "doc-legacy", source: "extension"},
+      Ok(b64) =>
+        if startsWith(b64, "0M8R4KGxGuE") then
+          {ext: "doc", format: "doc-legacy", source: "extension-confirmed"}
+        else if startsWith(b64, "UEsDB") then {
+          let zsub = sniffZipSubtype(filepath);
+          if zsub == "docx" || zsub == "pptx" || zsub == "xlsx" ||
+             zsub == "odt" || zsub == "odp" || zsub == "ods" ||
+             zsub == "epub" || zsub == "fcstd"
+          then {ext: zsub, format: detectFormat(zsub), source: "content"}
+          else {ext: "doc", format: "doc-legacy", source: "extension"}
+        }
+        else {
+          let detected = sniffDisguisedDocB64(b64);
+          if detected == "doc-legacy"
+          then {ext: "doc", format: "doc-legacy", source: "extension"}
+          else {ext: detected, format: detectFormat(detected), source: "content"}
+        }
     }
   }
   else

@@ -1,0 +1,73 @@
+module docparse/services/doc_backend_external
+
+-- External legacy Word 97-2003 (.doc OLE2) backend bridge.
+--
+-- Mirrors xls_backend_external.ail: invokes assets/doc_backends/adapter.py
+-- via stdlib-only `python3` (no `uv` download latency, works air-gapped).
+-- The adapter performs pure-Python OLE2/encryption pre-flight checks and runs
+-- headless LibreOffice (soffice) in an isolated temp dir with a scrubbed env.
+
+import std/json (getString, getBool)
+import std/option (getOrElse)
+import std/result (Result, Ok, Err)
+import std/string (length as strLength)
+import std/fs (fileExists)
+import std/package (assetPath)
+import pkg/sunholo/external_backend/runner (runJson, formatError)
+
+-- Resolve the adapter path relative to projectRoot (Z3-verified non-empty).
+export pure func docAdapterPath(projectRoot: string) -> string
+  ensures { strLength(result) > 0 }
+  tests [
+    ("", "docparse/services/doc_backends/adapter.py"),
+    ("/app", "/app/docparse/services/doc_backends/adapter.py")
+  ]
+{
+  if strLength(projectRoot) == 0
+    then "docparse/services/doc_backends/adapter.py"
+    else "${projectRoot}/docparse/services/doc_backends/adapter.py"
+}
+
+export func resolveDocAdapter(projectRoot: string) -> string ! {FS} =
+  if strLength(projectRoot) > 0 && fileExists(docAdapterPath(projectRoot))
+    then docAdapterPath(projectRoot)
+  else if fileExists("assets/doc_backends/adapter.py")
+    then "assets/doc_backends/adapter.py"
+  else if fileExists(docAdapterPath(""))
+    then docAdapterPath("")
+  else match assetPath("sunholo/ailang_parse", "doc_backends/adapter.py") {
+    Ok(p) => p,
+    Err(_) => docAdapterPath("")
+  }
+
+-- Cheap filesystem check for standard soffice install locations without
+-- spawning Python (suitable for capability/format listing endpoints).
+export func hasSofficeBinary() -> bool ! {FS} =
+  fileExists("/opt/homebrew/bin/soffice")
+  || fileExists("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+  || fileExists("/usr/bin/soffice")
+  || fileExists("/usr/local/bin/soffice")
+
+-- Full availability check via adapter.py --check-available (honours
+-- DOCPARSE_SOFFICE_BIN and PATH).
+export func docBackendAvailable(projectRoot: string) -> bool ! {FS, Process} = {
+  let adapter = resolveDocAdapter(projectRoot);
+  match runJson("python3", [adapter, "--check-available"]) {
+    Err(_) => false,
+    Ok(j) => getOrElse(getBool(j, "available"), false)
+  }
+}
+
+-- Convert a binary .doc file to OOXML .docx at outDocxPath via the hardened
+-- LibreOffice adapter. Returns Ok(sofficeVersion) or Err("ERR: <code>: ...").
+export func convertDocToDocx(filepath: string, outDocxPath: string, projectRoot: string)
+    -> Result[string, string] ! {FS, Process} = {
+  let adapter = resolveDocAdapter(projectRoot);
+  match runJson("python3", [adapter, filepath, outDocxPath]) {
+    Err(e) => Err(formatError(e)),
+    Ok(doc) =>
+      if getOrElse(getBool(doc, "ok"), false)
+      then Ok(getOrElse(getString(doc, "soffice_version"), "unknown"))
+      else Err("conversion_failed: legacy .doc adapter did not confirm conversion of ${filepath}")
+  }
+}

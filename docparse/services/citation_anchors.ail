@@ -213,7 +213,7 @@ pure func resolveTextInRef(anchorText: string, ref: AnchorRef) -> CommentTarget 
 -- Initial format context
 pure func initialCtx(fmtRaw: string) -> WalkCtx {
   let fmt = toLower(trim(fmtRaw));
-  if fmt == "docx" then {fmt: fmt, part: "word/document.xml", prefix: "body", page: 0, useBIdx: false, xlsxSheetPrefix: ""}
+  if fmt == "docx" || fmt == "doc" then {fmt: "docx", part: "word/document.xml", prefix: "body", page: 0, useBIdx: false, xlsxSheetPrefix: ""}
   else if fmt == "pptx" then {fmt: fmt, part: "ppt/presentation.xml", prefix: "deck", page: 0, useBIdx: true, xlsxSheetPrefix: ""}
   else if fmt == "xlsx" then {fmt: fmt, part: "xl/workbook.xml", prefix: "workbook", page: 0, useBIdx: false, xlsxSheetPrefix: ""}
   else if fmt == "pdf" then {fmt: fmt, part: "pdf", prefix: "doc", page: 0, useBIdx: true, xlsxSheetPrefix: ""}
@@ -928,4 +928,32 @@ pure func testCommentAnchorResolution(dummy: int) -> bool
   -- Header (6) + "\n\n" (2) + "Clause alpha beta gamma." (bodyIdx 0 starts at 8, "beta" at 8+13=21..25)
   substring(res.plainText, 21, 25) == "beta" &&
   listLength(res.blocksJson) == 3
+}
+
+pure func testDocLegacySourcePaths(dummy: int) -> bool
+  tests [(0, true)]
+{
+  let doc = {
+    format: "doc",
+    filename: "legacy.doc",
+    metadata: {title: "", author: "", created: "", modified: "", pageCount: 0, properties: []},
+    blocks: [
+      TextBlock({text: "Body paragraph.", style: "normal", level: 0, runs: [], bookmarks: []}),
+      SectionBlock({kind: "footnote", name: "", blocks: [
+        TextBlock({text: "Footnote text.", style: "normal", level: 0, runs: [], bookmarks: []})
+      ]}),
+      SectionBlock({kind: "comment", name: "", blocks: [
+        CommentBlock({
+          id: "1", author: "Bob", date: "2026-01-01", text: "Note",
+          anchorText: "Body", anchorKind: "range", anchored: true,
+          anchorBlockIndex: 0, parentId: "", resolved: false
+        })
+      ]})
+    ]
+  };
+  let rendered = formatResult({document: doc, warnings: [], aiCallsUsed: 0});
+  find(rendered, "\"format\":\"doc\"") >= 0 &&
+  find(rendered, "\"part\":\"word/document.xml\"") >= 0 &&
+  find(rendered, "\"part\":\"word/footnotes.xml\"") >= 0 &&
+  find(rendered, "\"part\":\"word/comments.xml\"") >= 0
 }
