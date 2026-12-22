@@ -9,6 +9,27 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.76.0](https://github.com/sunholo-data/ailang-parse/compare/v0.75.0...v0.76.0) — 2026-12-22
+
+**Requires AILANG >= 1.3.0.** DOCX run highlights, block bookmarks, footnote/endnote reference runs & exact approximation warnings, XLSX shared/array/typed-cache formula fidelity, multi-table single-sheet XLSX export (`## Sheet:`), and DXF `INSERT` rotation + unattributed per-instance tables (`#190`, `#240`, `#241`).
+
+### Added
+- **DOCX run highlights, block bookmarks, footnote/endnote reference runs & exact warnings (#190):**
+  - Added `InlineRun.highlight` (`w:highlight` named palette + run-level `w:shd` fill), `TextBlock.bookmarks`, `HeadingBlock.bookmarks`, `withBookmarks`, `blockBookmarks`, and `cellDisplayText` in `docparse/types/document.ail`.
+  - Added `docparse/services/docx_inline.ail` and `docparse/services/docx_warnings.ail` (custom-style, cached-field, unattached-bookmark, missing-footnotes-part, and orphan-comment warnings surfaced cleanly in `warnings[]`).
+  - Linked inline footnote/endnote reference runs (`[1]` / `[e1]`, `href: "#footnote-N"` / `"#endnote-N"`, `vertAlign: "superscript"`) to named `footnote`/`endnote` sections, rendered as `[^1]`/`[^1]:` and `[^e1]`/`[^e1]:` in Markdown and `<a href="#footnote-N">` / `id="footnote-N"` in HTML.
+  - Serialized `highlight` and `bookmarks` in both `citation_anchors.ail` and `output_formatter.ail`, preserved highlights across DOCX→DOCX (`w:shd`), HTML (`background-color`), ODF (`fo:background-color`), and PPTX (`<a:highlight>`), and exposed `InlineRun.highlight` and `Block.bookmarks` across all 4 client SDKs (`sdk-v0.16.0`).
+  - Added `benchmarks/check_docx_runs.py` (6/6 exact checks) to CI.
+- **XLSX shared formula shifting, array/boolean/error formulas & cached values (#190):**
+  - Added `xlsxShiftFormula` in `docparse/services/xlsx_refs.ail` and shared-formula master/dependent shifting, array formulas, typed cached results (`str`, `b`→`TRUE`/`FALSE`, `e`→`#DIV/0!`), uncached-formula warnings, and Markdown `=formula` fallback (`cellDisplayText`).
+  - Added `benchmarks/create_formula_fixtures.py --verify` + `data/test_files/xlsx_formulas.xlsx` to CI.
+- **XLSX multi-table single-sheet export (`## Sheet: <name>`) (#240):**
+  - Explicit case-insensitive `Sheet: <name>` headings in `docparse/services/xlsx_generator.ail` group subheadings, text, links, comments, and multiple tables onto a single worksheet with blank-row spacing, while preserving exact backwards compatibility when no `Sheet:` markers are present.
+- **DXF `INSERT` rotation & unattributed per-instance table (#241):**
+  - Extracts DXF group code `50` rotation angle on `INSERT` entities in `docparse/services/dxf_parser.ail` and emits a capped (500-row) `Unattributed Block References` per-instance table (`Block | Layer | X | Y | Rotation (deg)`).
+
+---
+
 ## [v0.75.0](https://github.com/sunholo-data/ailang-parse/compare/v0.74.0...v0.75.0) — 2026-12-21
 
 **Requires AILANG >= 1.3.0.** Full AILANG `v1.3.0` feature adoption across CLI, browser WASM, AI error handling, and pure schema validation.
