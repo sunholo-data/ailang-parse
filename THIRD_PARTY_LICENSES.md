@@ -51,7 +51,7 @@ These tools are installed separately by the user via their OS package manager an
 | Tool / Binary | Typical License | Where Invoked | Purpose |
 |---|---|---|---|
 | `poppler` (`pdftotext`, `pdfinfo`, `pdftoppm`) | `GPL-2.0` / `GPL-3.0` | `docparse/services/orchestrator.ail`, `assets/pdf_backends/adapter.py`, `docparse/services/document_render.ail` | Default text-layer PDF extraction, page count, PDF-to-PNG rendering |
-| `LibreOffice` (`soffice`) | `MPL-2.0` | `docparse/services/document_render.ail`, `assets/doc_backends/adapter.py` | Optional Office-to-PDF rendering in `docparse-render` and optional legacy Word `.doc` (97-2003 OLE2) → `.docx` conversion |
+| `LibreOffice` (`soffice`) | `MPL-2.0` | `docparse/services/document_render.ail`, `docparse/services/doc_backend_external.ail` | Optional Office-to-PDF rendering in `docparse-render` and optional legacy Word `.doc` (97-2003 OLE2) → `.docx` conversion |
 | `LibreDWG` (`dwg2dxf`) | `GPL-3.0-or-later` | `docparse/services/orchestrator.ail` | Optional proprietary `.dwg` → ASCII `.dxf` conversion (otherwise `.dwg` is refused cleanly) |
 
 Pure deterministic parsing of DOCX, PPTX, XLSX, ODT, ODP, ODS, HTML, Markdown, CSV, TSV, EPUB, EML, MBOX, LaTeX, RTF, ASCII DXF, IFC, STEP, FCStd, PLY, IDF, Akoma Ntoso, XML specs, ICS, and IES requires **none** of these external binaries.

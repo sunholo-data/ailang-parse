@@ -15,6 +15,8 @@ documents sourced from the **Apache POI** repository under the **Apache License 
 | `HeaderFooterUnicode.doc` | 28 KiB | Headers, footers, and Unicode text |
 | `PasswordProtected.doc` | 20 KiB | Legacy RC4/password-protected `.doc` (rejected pre-flight) |
 | `password_password_cryptoapi.doc` | 27 KiB | CryptoAPI-encrypted `.doc` (rejected pre-flight) |
+| `textutil-table.doc` | 19 KiB | Synthetic macOS `textutil -convert doc` table fixture (Apache-2.0, generated locally) — verifies `0x07` flattened-table warning |
+| `textutil-plain.doc` | 19 KiB | Synthetic macOS `textutil -convert doc` plain-paragraph fixture (Apache-2.0, generated locally) — verifies no false-positive table warning |
 
 ## Note on `challenge_footnote_no_part.docx` and `challenge_footnotes.docx`
 

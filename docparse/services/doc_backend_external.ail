@@ -1,73 +1,301 @@
 module docparse/services/doc_backend_external
 
--- External legacy Word 97-2003 (.doc OLE2) backend bridge.
+-- Pure AILANG legacy Word 97-2003 (.doc OLE2) backend bridge.
 --
--- Mirrors xls_backend_external.ail: invokes assets/doc_backends/adapter.py
--- via stdlib-only `python3` (no `uv` download latency, works air-gapped).
--- The adapter performs pure-Python OLE2/encryption pre-flight checks and runs
--- headless LibreOffice (soffice) in an isolated temp dir with a scrubbed env.
+-- Zero Python: performs pure-AILANG OLE2/encryption/table-marker pre-flight
+-- via docparse/services/ole2_doc, runs headless LibreOffice (soffice) directly
+-- via std/process.execWith with clearEnv: true in an isolated throwaway temp
+-- dir (macros and external link updates disabled), validates the produced
+-- .docx contains word/document.xml via std/zip.readEntry, and cleans up the
+-- temp dir on every exit path.
 
-import std/json (getString, getBool)
-import std/option (getOrElse)
+import std/bytes (toString as bytesToString)
+import std/clock (now)
+import std/crypto (sha256Hex)
+import std/env (getEnvOr, getPid)
+import std/fs (
+  fileExists, isDir, listDir, walk,
+  readFileRaw, writeFileResult, writeFileBytesResult,
+  mkdirAllResult, removeFileResult, removeDirResult
+)
+import std/list (any)
+import std/option (Option, Some, None)
+import std/process (
+  execWith, ExecOptions, ProcessEnvVar, ProcessOutput, ProcessError,
+  NotAllowed, NotFound, PermissionDenied, Timeout, OutputLimitExceeded,
+  SpawnFailed, AbnormalExit
+)
 import std/result (Result, Ok, Err)
-import std/string (length as strLength)
-import std/fs (fileExists)
-import std/package (assetPath)
-import pkg/sunholo/external_backend/runner (runJson, formatError)
+import std/string (length as strLength, substring, toLower, trim, contains, stringToInt, join)
+import std/zip (readEntry)
 
--- Resolve the adapter path relative to projectRoot (Z3-verified non-empty).
-export pure func docAdapterPath(projectRoot: string) -> string
-  ensures { strLength(result) > 0 }
+import docparse/services/ole2_doc (
+  preflightOle2Doc, Ole2DocPreflight, Ole2Ok, Ole2PasswordProtected, Ole2Corrupt
+)
+
+pure func registryModificationsXcu() -> string =
+  join("\n", [
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+    "<oor:items xmlns:oor=\"http://openoffice.org/2001/registry\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    "  <item oor:path=\"/org.openoffice.Office.Common/Security/Scripting\">",
+    "    <prop oor:name=\"MacroSecurityLevel\" oor:op=\"fuse\"><value>3</value></prop>",
+    "    <prop oor:name=\"DisableMacrosExecution\" oor:op=\"fuse\"><value>true</value></prop>",
+    "  </item>",
+    "  <item oor:path=\"/org.openoffice.Office.Writer/Content/Update\">",
+    "    <prop oor:name=\"Link\" oor:op=\"fuse\"><value>0</value></prop>",
+    "  </item>",
+    "  <item oor:path=\"/org.openoffice.Office.Common/Filter\">",
+    "    <prop oor:name=\"UpdateLinks\" oor:op=\"fuse\"><value>0</value></prop>",
+    "  </item>",
+    "</oor:items>",
+    ""
+  ])
+
+export pure func containsPasswordKeyword(text: string) -> bool
   tests [
-    ("", "docparse/services/doc_backends/adapter.py"),
-    ("/app", "/app/docparse/services/doc_backends/adapter.py")
+    ("Error: wrong password provided", true),
+    ("File is Encrypted and cannot be opened", true),
+    ("Document is protected", true),
+    ("General input/output error", false),
+    ("", false)
   ]
 {
-  if strLength(projectRoot) == 0
-    then "docparse/services/doc_backends/adapter.py"
-    else "${projectRoot}/docparse/services/doc_backends/adapter.py"
+  let low = toLower(text);
+  any(\kw. contains(low, kw), ["password", "encrypted", "encryption", "protected", "decrypt"])
 }
 
-export func resolveDocAdapter(projectRoot: string) -> string ! {FS} =
-  if strLength(projectRoot) > 0 && fileExists(docAdapterPath(projectRoot))
-    then docAdapterPath(projectRoot)
-  else if fileExists("assets/doc_backends/adapter.py")
-    then "assets/doc_backends/adapter.py"
-  else if fileExists(docAdapterPath(""))
-    then docAdapterPath("")
-  else match assetPath("sunholo/ailang_parse", "doc_backends/adapter.py") {
-    Ok(p) => p,
-    Err(_) => docAdapterPath("")
+export pure func parseDocTimeoutSec(raw: string) -> int
+  ensures { result > 0 }
+  tests [
+    ("", 30),
+    ("45", 45),
+    ("0", 30),
+    ("-10", 30),
+    ("abc", 30)
+  ]
+{
+  match stringToInt(trim(raw)) {
+    Some(n) => if n > 0 then n else 30,
+    None => 30
   }
+}
 
--- Cheap filesystem check for standard soffice install locations without
--- spawning Python (suitable for capability/format listing endpoints).
+export pure func buildScrubbedEnv(tmpdir: string, pathVal: string, fontconfigPath: string) -> [ProcessEnvVar] = {
+  let effectivePath = if strLength(trim(pathVal)) > 0 then pathVal else "/usr/local/bin:/usr/bin:/bin";
+  let base = [
+    { key: "PATH", value: effectivePath },
+    { key: "HOME", value: "${tmpdir}/home" },
+    { key: "TMPDIR", value: tmpdir },
+    { key: "LANG", value: "C.UTF-8" },
+    { key: "LC_ALL", value: "C.UTF-8" },
+    { key: "SAL_USE_VCLPLUGIN", value: "svp" }
+  ];
+  let fc = trim(fontconfigPath);
+  if strLength(fc) > 0
+    then { key: "FONTCONFIG_PATH", value: fc } :: base
+    else base
+}
+
+-- Resolve LibreOffice soffice binary.
+-- If DOCPARSE_SOFFICE_BIN is set and non-empty, honour it STRICTLY (no fallback).
+export func resolveSofficeBin() -> Option[string] ! {FS, Env} = {
+  let override = trim(getEnvOr("DOCPARSE_SOFFICE_BIN", ""));
+  if strLength(override) > 0 then
+    if fileExists(override) then Some(override) else None
+  else if fileExists("/opt/homebrew/bin/soffice") then Some("/opt/homebrew/bin/soffice")
+  else if fileExists("/Applications/LibreOffice.app/Contents/MacOS/soffice") then Some("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+  else if fileExists("/usr/bin/soffice") then Some("/usr/bin/soffice")
+  else if fileExists("/usr/local/bin/soffice") then Some("/usr/local/bin/soffice")
+  else None
+}
+
+-- Cheap filesystem check for standard soffice install locations (kept for
+-- backwards compatibility).
 export func hasSofficeBinary() -> bool ! {FS} =
   fileExists("/opt/homebrew/bin/soffice")
   || fileExists("/Applications/LibreOffice.app/Contents/MacOS/soffice")
   || fileExists("/usr/bin/soffice")
   || fileExists("/usr/local/bin/soffice")
 
--- Full availability check via adapter.py --check-available (honours
--- DOCPARSE_SOFFICE_BIN and PATH).
-export func docBackendAvailable(projectRoot: string) -> bool ! {FS, Process} = {
-  let adapter = resolveDocAdapter(projectRoot);
-  match runJson("python3", [adapter, "--check-available"]) {
-    Err(_) => false,
-    Ok(j) => getOrElse(getBool(j, "available"), false)
+-- Full availability check honouring DOCPARSE_SOFFICE_BIN strictly.
+export func docBackendAvailable() -> bool ! {FS, Env} =
+  match resolveSofficeBin() {
+    Some(_) => true,
+    None => false
+  }
+
+func removeAllFiles(files: [string]) -> () ! {FS} =
+  match files {
+    [] => (),
+    f :: rest => {
+      let _ = removeFileResult(f);
+      removeAllFiles(rest)
+    }
+  }
+
+func removeDirChildren(parent: string, names: [string]) -> () ! {FS} =
+  match names {
+    [] => (),
+    name :: rest => {
+      let child = "${parent}/${name}";
+      let _ = if isDir(child) then removeDirTree(child) else removeFileResult(child);
+      removeDirChildren(parent, rest)
+    }
+  }
+
+func removeDirTree(dir: string) -> Result[(), string] ! {FS} = {
+  if not isDir(dir) then Ok(())
+  else {
+    let entries = listDir(dir);
+    removeDirChildren(dir, entries);
+    removeDirResult(dir)
   }
 }
 
--- Convert a binary .doc file to OOXML .docx at outDocxPath via the hardened
--- LibreOffice adapter. Returns Ok(sofficeVersion) or Err("ERR: <code>: ...").
-export func convertDocToDocx(filepath: string, outDocxPath: string, projectRoot: string)
-    -> Result[string, string] ! {FS, Process} = {
-  let adapter = resolveDocAdapter(projectRoot);
-  match runJson("python3", [adapter, filepath, outDocxPath]) {
-    Err(e) => Err(formatError(e)),
-    Ok(doc) =>
-      if getOrElse(getBool(doc, "ok"), false)
-      then Ok(getOrElse(getString(doc, "soffice_version"), "unknown"))
-      else Err("conversion_failed: legacy .doc adapter did not confirm conversion of ${filepath}")
+func cleanupTempDir(dir: string) -> () ! {FS} = {
+  if isDir(dir) then {
+    removeAllFiles(walk(dir));
+    let _ = removeDirTree(dir);
+    ()
+  } else ()
+}
+
+pure func formatConversionFailure(exitCode: int, combined: string) -> string = {
+  let low = toLower(combined);
+  if containsPasswordKeyword(low)
+    then "password_protected: legacy .doc file is password-protected or encrypted"
+  else if contains(low, "could not be loaded") || contains(low, "corrupt") || contains(low, "invalid")
+    then "corrupt_file: LibreOffice could not load .doc file: ${combined}"
+  else "conversion_failed: LibreOffice failed to produce a valid .docx (exit ${show(exitCode)}): ${if strLength(trim(combined)) > 0 then combined else "missing or invalid word/document.xml"}"
+}
+
+pure func formatProcessError(pe: ProcessError, timeoutSec: int) -> string =
+  match pe {
+    Timeout(_, _, _) => "timeout: LibreOffice timed out after ${show(timeoutSec)}s converting .doc file",
+    NotAllowed(msg) => "conversion_failed: soffice execution not allowed: ${msg}",
+    NotFound(msg) => "soffice_unavailable: LibreOffice (soffice) not found: ${msg}",
+    PermissionDenied(msg) => "conversion_failed: permission denied running soffice: ${msg}",
+    OutputLimitExceeded(_, outB, errB) =>
+      formatConversionFailure(-1, "${bytesToString(errB)}\n${bytesToString(outB)}"),
+    SpawnFailed(msg) => "conversion_failed: failed to spawn soffice: ${msg}",
+    AbnormalExit(code, msg, outB, errB) =>
+      formatConversionFailure(code, "${msg}\n${bytesToString(errB)}\n${bytesToString(outB)}")
+  }
+
+func verifyDocx(outDocx: string) -> bool ! {FS} =
+  if not fileExists(outDocx) then false
+  else match readEntry(outDocx, "word/document.xml") {
+    Ok(xml) => strLength(xml) > 0,
+    Err(_) => false
+  }
+
+func copyVerifiedDocx(outDocx: string, outDocxPath: string) -> Result[(), string] ! {FS} =
+  match readFileRaw(outDocx) {
+    Err(e) => Err("conversion_failed: failed reading converted .docx: ${e}"),
+    Ok(rawDocx) =>
+      match writeFileBytesResult(outDocxPath, rawDocx) {
+        Err(e) => Err("conversion_failed: failed writing output .docx: ${e}"),
+        Ok(_) => Ok(())
+      }
+  }
+
+func runSofficeConversion(
+  soffice: string,
+  raw: bytes,
+  tmpdir: string,
+  outDocxPath: string,
+  timeoutSec: int
+) -> Result[(), string] ! {FS, Env, Process} = {
+  let inDir = "${tmpdir}/in";
+  let outDir = "${tmpdir}/out";
+  let homeDir = "${tmpdir}/home";
+  let profileUserDir = "${tmpdir}/profile/user";
+  let stagedIn = "${inDir}/document.doc";
+  let outDocx = "${outDir}/document.docx";
+
+  match mkdirAllResult(inDir) {
+    Err(e) => Err("conversion_failed: could not create temp in dir: ${e}"),
+    Ok(_) => match mkdirAllResult(outDir) {
+      Err(e) => Err("conversion_failed: could not create temp out dir: ${e}"),
+      Ok(_) => match mkdirAllResult(homeDir) {
+        Err(e) => Err("conversion_failed: could not create temp home dir: ${e}"),
+        Ok(_) => match mkdirAllResult(profileUserDir) {
+          Err(e) => Err("conversion_failed: could not create temp profile dir: ${e}"),
+          Ok(_) => match writeFileResult("${profileUserDir}/registrymodifications.xcu", registryModificationsXcu()) {
+            Err(e) => Err("conversion_failed: could not write LibreOffice security profile: ${e}"),
+            Ok(_) => match writeFileBytesResult(stagedIn, raw) {
+              Err(e) => Err("conversion_failed: could not stage .doc input: ${e}"),
+              Ok(_) => {
+                let envVars = buildScrubbedEnv(
+                  tmpdir,
+                  getEnvOr("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                  getEnvOr("FONTCONFIG_PATH", "")
+                );
+                let opts: ExecOptions = {
+                  cmd: soffice,
+                  args: [
+                    "--headless",
+                    "--nologo",
+                    "--nodefault",
+                    "--nofirststartwizard",
+                    "--norestore",
+                    "--nolockcheck",
+                    "-env:UserInstallation=file://${tmpdir}/profile",
+                    "--convert-to",
+                    "docx:MS Word 2007 XML",
+                    "--outdir",
+                    outDir,
+                    stagedIn
+                  ],
+                  env: envVars,
+                  clearEnv: true,
+                  cwd: tmpdir,
+                  timeoutMs: timeoutSec * 1000
+                };
+                match execWith(opts) {
+                  Err(pe) => Err(formatProcessError(pe, timeoutSec)),
+                  Ok(out) =>
+                    if verifyDocx(outDocx) then copyVerifiedDocx(outDocx, outDocxPath)
+                    else {
+                      let combined = trim("${bytesToString(out.stderr)}\n${bytesToString(out.stdout)}");
+                      Err(formatConversionFailure(out.exitCode, combined))
+                    }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
+
+-- Convert a binary .doc file to OOXML .docx at outDocxPath via pure-AILANG
+-- OLE2 pre-flight + headless LibreOffice (soffice) via std/process.execWith.
+export func convertDocToDocx(filepath: string, outDocxPath: string)
+    -> Result[{ hasTableMarks: bool }, string] ! {FS, Env, Clock, Process} =
+  match readFileRaw(filepath) {
+    Err(e) => Err("corrupt_file: could not read input file: ${e}"),
+    Ok(raw) =>
+      match preflightOle2Doc(raw) {
+        Ole2PasswordProtected(msg) => Err("password_protected: ${msg}"),
+        Ole2Corrupt(msg) => Err("corrupt_file: ${msg}"),
+        Ole2Ok(info) =>
+          match resolveSofficeBin() {
+            None => Err("soffice_unavailable: LibreOffice (soffice) is not installed; install LibreOffice or convert .doc to .docx"),
+            Some(soffice) => {
+              let timeoutSec = parseDocTimeoutSec(getEnvOr("DOCPARSE_DOC_TIMEOUT", "30"));
+              let prefix = substring(sha256Hex(filepath), 0, 12);
+              let ts = now();
+              let pid = getPid();
+              let tmpdir = "/tmp/docparse-doc-${prefix}-${show(ts)}-${show(pid)}";
+              let res = runSofficeConversion(soffice, raw, tmpdir, outDocxPath, timeoutSec);
+              cleanupTempDir(tmpdir);
+              match res {
+                Ok(_) => Ok({ hasTableMarks: info.hasTableMarks }),
+                Err(msg) => Err(msg)
+              }
+            }
+          }
+      }
+  }

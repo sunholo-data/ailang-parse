@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end test suite for legacy Word .doc (Word 97-2003 OLE2) support.
+# End-to-end test suite for pure-AILANG legacy Word .doc (Word 97-2003 OLE2) support.
 # Covers:
+#   - Pure-AILANG inline tests (ole2_doc.ail + doc_backend_external.ail)
 #   - Real Apache-2.0 MS Word .doc fixtures (tables, footnotes, endnotes,
 #     comments, tracked changes, headers/footers, Unicode, citation anchors,
-#     conversion warning)
+#     conversion warning, zero false-positive flattened-table warnings)
+#   - Synthetic macOS textutil .doc fixtures (0x07 UTF-16-LE flattened-table
+#     warning fires on textutil-table.doc and NOT on textutil-plain.doc)
 #   - Password-protected / CryptoAPI-encrypted .doc rejection (pre-flight)
 #   - Corrupt / truncated .doc rejection
 #   - Disguised RTF / HTML / DOCX files with .doc extension (bypass soffice)
 #   - Missing soffice binary (clean refusal)
-#   - Scrubbed subprocess environment canary test + --check-available
+#   - Scrubbed subprocess environment canary test (clearEnv: true)
+#   - Zero leftover /tmp/docparse-doc-* or /tmp/docparse-embedded/* temp files
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 CLI="$ROOT/bin/docparse"
 FIX="$ROOT/tests/fixtures/doc_legacy"
-ADAPTER="$ROOT/assets/doc_backends/adapter.py"
 TMP="$(mktemp -d -t docparse-doc-legacy-test-XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -41,58 +44,11 @@ run_parse() {
   "$CLI" "$@" --output-dir "$outdir"
 }
 
-echo "=== 1. Python adapter unit checks (scrubbed env, --check-available, preflight) ==="
-if python3 - "$ADAPTER" "$FIX" <<'PY'; then
-import json, os, pathlib, subprocess, sys, tempfile
-
-adapter_path = pathlib.Path(sys.argv[1])
-fix_dir = pathlib.Path(sys.argv[2])
-sys.path.insert(0, str(adapter_path.parent))
-import adapter
-
-# Scrubbed env must drop arbitrary secrets/API keys.
-os.environ["DOCPARSE_SECRET_CANARY"] = "leak_check"
-os.environ["OPENAI_API_KEY"] = "sk-canary"
-os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = "/tmp/fake-creds.json"
-env = adapter._scrubbed_env("/tmp/fake-docparse-dir")
-assert "DOCPARSE_SECRET_CANARY" not in env, f"canary leaked: {env}"
-assert "OPENAI_API_KEY" not in env, f"OPENAI_API_KEY leaked: {env}"
-assert "GOOGLE_APPLICATION_CREDENTIALS" not in env, f"GCP creds leaked: {env}"
-assert env["HOME"] == "/tmp/fake-docparse-dir/home"
-assert env["TMPDIR"] == "/tmp/fake-docparse-dir"
-assert env["SAL_USE_VCLPLUGIN"] == "svp"
-
-# Pre-flight encryption & corruption checks.
-assert adapter.preflight_check_doc(fix_dir / "PasswordProtected.doc")[0] == "password_protected"
-assert adapter.preflight_check_doc(fix_dir / "password_password_cryptoapi.doc")[0] == "password_protected"
-assert adapter.preflight_check_doc(fix_dir / "simple-table.doc") == (None, None)
-
-with tempfile.NamedTemporaryFile(suffix=".doc", delete=False) as tf:
-    tf.write(adapter.OLE2_MAGIC + b"\x00" * 50)
-    trunc = pathlib.Path(tf.name)
-try:
-    assert adapter.preflight_check_doc(trunc)[0] == "corrupt_file"
-finally:
-    trunc.unlink(missing_ok=True)
-
-# --check-available (normal + forced missing).
-r1 = subprocess.run([sys.executable, str(adapter_path), "--check-available"], capture_output=True, text=True)
-assert r1.returncode == 0, f"check-available rc={r1.returncode} err={r1.stderr}"
-j1 = json.loads(r1.stdout)
-assert j1.get("available") is True and j1.get("soffice"), f"expected soffice available: {j1}"
-
-env2 = dict(os.environ)
-env2["DOCPARSE_SOFFICE_BIN"] = "/nonexistent/soffice"
-r2 = subprocess.run([sys.executable, str(adapter_path), "--check-available"], env=env2, capture_output=True, text=True)
-assert r2.returncode == 0, f"check-available missing rc={r2.returncode}"
-j2 = json.loads(r2.stdout)
-assert j2 == {"available": False}, f"expected unavailable: {j2}"
-
-print("adapter unit checks OK")
-PY
-  ok "adapter unit checks (scrubbed env, preflight, --check-available)"
+echo "=== 1. Pure-AILANG inline tests (ole2_doc.ail + doc_backend_external.ail) ==="
+if ailang test --allow-skips docparse/services/ole2_doc.ail docparse/services/doc_backend_external.ail; then
+  ok "ailang test ole2_doc.ail doc_backend_external.ail"
 else
-  bad "adapter unit checks failed"
+  bad "ailang test failed"
 fi
 
 echo "=== 2. Real MS Word .doc fixtures ==="
@@ -121,6 +77,8 @@ assert len(plain.strip()) > 0, "plainText is empty"
 
 warnings = data.get("warnings", [])
 assert any("Converted from legacy Word .doc" in w for w in warnings), f"missing conversion warning: {warnings}"
+flat_needle = "table cell markers (0x07) but LibreOffice produced no tables"
+has_flat = any(flat_needle in w for w in warnings)
 
 def walk(blocks):
     for b in blocks:
@@ -150,19 +108,28 @@ kinds = {b.get("kind") for b in all_blocks if b.get("type") == "section"}
 
 if check == "table":
     assert "table" in types, f"expected table block, got types={types}"
+    assert not has_flat, f"unexpected flattened-table warning on {name}: {warnings}"
 elif check == "footnote":
     assert "footnote" in kinds, f"expected footnote section, got kinds={kinds}"
     assert "word/footnotes.xml" in parts, f"expected word/footnotes.xml, got {parts}"
     assert "endnote" in kinds or "comment" in kinds, f"expected endnote/comment section, got kinds={kinds}"
+    assert not has_flat, f"unexpected flattened-table warning on {name}: {warnings}"
 elif check == "revisions":
     assert "comment" in kinds, f"expected comment section, got kinds={kinds}"
     assert "word/comments.xml" in parts, f"expected word/comments.xml, got {parts}"
     assert "change" in types, f"expected tracked change block, got types={types}"
+    assert not has_flat, f"unexpected flattened-table warning on {name}: {warnings}"
 elif check == "headerfooter":
     assert "header" in kinds and "footer" in kinds, f"expected header+footer sections, got kinds={kinds}"
     assert "word/header.xml" in parts and "word/footer.xml" in parts, f"got parts={parts}"
+    assert not has_flat, f"unexpected flattened-table warning on {name}: {warnings}"
+elif check == "textutil_table":
+    assert has_flat, f"expected flattened-table warning on {name}, got {warnings}"
+    assert "table" not in types, f"expected no table block on {name}, got types={types}"
+elif check == "textutil_plain":
+    assert not has_flat, f"unexpected flattened-table warning on {name}: {warnings}"
 
-print(f"{name}: blocks={len(all_blocks)} types={sorted(types)} kinds={sorted(kinds)} parts={sorted(parts)}")
+print(f"{name}: blocks={len(all_blocks)} types={sorted(types)} kinds={sorted(kinds)} parts={sorted(parts)} flatWarn={has_flat}")
 PY
       ok "$name ($extra_check)"
     else
@@ -178,6 +145,8 @@ check_real_doc "simple-table.doc" "table"
 check_real_doc "footnote.doc" "footnote"
 check_real_doc "MarkAuthorsTable.doc" "revisions"
 check_real_doc "HeaderFooterUnicode.doc" "headerfooter"
+check_real_doc "textutil-table.doc" "textutil_table"
+check_real_doc "textutil-plain.doc" "textutil_plain"
 
 echo "=== 3. Password-protected & encrypted .doc rejection ==="
 for enc in PasswordProtected.doc password_password_cryptoapi.doc; do
@@ -281,6 +250,46 @@ else
   else
     bad "missing soffice unexpected error: $(cat "$log")"
   fi
+fi
+
+echo "=== 7. Scrubbed subprocess environment canary test (clearEnv: true) ==="
+FAKE_SOFFICE="$TMP/fake_soffice.sh"
+ENV_DUMP="$TMP/stub_env.txt"
+cat > "$FAKE_SOFFICE" <<EOF
+#!/usr/bin/env bash
+env > "$ENV_DUMP"
+echo "stub invoked" >&2
+exit 1
+EOF
+chmod +x "$FAKE_SOFFICE"
+outdir="$TMP/out_env_canary"
+log="$TMP/log_env_canary.txt"
+DOCPARSE_SECRET_CANARY=super_secret_canary \
+OPENAI_API_KEY=sk-canary-test \
+DOCPARSE_SOFFICE_BIN="$FAKE_SOFFICE" \
+  run_parse "$outdir" "$FIX/simple-table.doc" >"$log" 2>&1 || true
+if [ ! -f "$ENV_DUMP" ]; then
+  bad "fake soffice stub was not executed"
+elif grep -qE "DOCPARSE_SECRET_CANARY|super_secret_canary|OPENAI_API_KEY|sk-canary-test" "$ENV_DUMP"; then
+  bad "secret env leaked to soffice subprocess: $(cat "$ENV_DUMP")"
+elif grep -q "^SAL_USE_VCLPLUGIN=svp$" "$ENV_DUMP" && grep -q "^TMPDIR=/tmp/docparse-doc-" "$ENV_DUMP"; then
+  ok "clearEnv: true dropped secrets and set isolated SAL_USE_VCLPLUGIN/TMPDIR"
+else
+  bad "expected isolated env vars missing in stub dump: $(cat "$ENV_DUMP")"
+fi
+
+echo "=== 8. Temp directory cleanup check ==="
+LEFTOVER_DOC="$(find /tmp -maxdepth 1 -name 'docparse-doc-*' 2>/dev/null || true)"
+LEFTOVER_EMB="$(find /tmp/docparse-embedded -mindepth 1 2>/dev/null || true)"
+if [ -n "$LEFTOVER_DOC" ]; then
+  bad "leftover /tmp/docparse-doc-* entries: $LEFTOVER_DOC"
+else
+  ok "zero leftover /tmp/docparse-doc-* temp dirs"
+fi
+if [ -n "$LEFTOVER_EMB" ]; then
+  bad "leftover /tmp/docparse-embedded/* entries: $LEFTOVER_EMB"
+else
+  ok "zero leftover /tmp/docparse-embedded/* temp files"
 fi
 
 echo ""
