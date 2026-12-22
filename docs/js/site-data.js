@@ -106,7 +106,8 @@ var DP_DATA = {
       "ZIP",
       "PDF",
       "PNG",
-      "JPG"
+      "JPG",
+      "DOC"
     ],
     "generate": [
       "DOCX",
@@ -135,7 +136,7 @@ var DP_DATA = {
     "ai_on_request": [
       "PDF"
     ],
-    "input_count": 28,
+    "input_count": 29,
     "generate_count": 9,
     "parse_output_count": 4,
     "output": [
