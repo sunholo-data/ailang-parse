@@ -1,0 +1,135 @@
+module docparse/services/doc_backend_external
+
+-- External legacy Word 97-2003 (.doc OLE2) backend bridge.
+--
+-- Mirrors xls_backend_external.ail: runs assets/doc_backends/adapter.py,
+-- which converts the binary .doc to .docx with headless LibreOffice and
+-- prints one JSON object {"docx": <path>, "warnings": [...]}. The existing
+-- DOCX parser then runs on the converted file (the orchestrator owns that
+-- step), so tables, comments and tracked changes come through the same code
+-- path a .docx upload gets.
+--
+-- Unlike the xls/pdf bridges this module shells out directly through
+-- std/process.exec instead of the external_backend runner: the conversion
+-- needs the adapter's stderr verbatim to classify password-protected and
+-- damaged files, which formatError's summary would blur.
+--
+-- The adapter hardens the conversion itself (throwaway LibreOffice profile
+-- with macros disabled, sanitized environment, process-group kill on
+-- timeout); it also checks for the OUTPUT FILE rather than trusting the
+-- exit status, because soffice can report success while writing nothing.
+
+import std/json (decode, getString, getArray, asString)
+import std/option (Some, None, getOrElse)
+import std/list (map)
+import std/result (Result, Ok, Err)
+import std/string (length as strLength, startsWith, substring, trim)
+import std/fs (fileExists, mkdirAllResult)
+import std/process (exec)
+import std/bytes (toString as bytesToString)
+import std/package (assetPath)
+import docparse/services/embedded_doc (embeddedTempDir)
+
+-- The converted document plus whatever the adapter had to say about it.
+-- `docx` is an absolute path the CALLER must removeFile after parsing.
+export type DocConverted = {
+  docx: string,
+  warnings: [string]
+}
+
+-- Resolve the adapter path relative to projectRoot (Z3-verified non-empty).
+export pure func docAdapterPath(projectRoot: string) -> string
+  ensures { strLength(result) > 0 }
+  tests [("", "docparse/services/doc_backends/adapter.py"), ("/app", "/app/docparse/services/doc_backends/adapter.py")]
+{
+  if strLength(projectRoot) == 0
+    then "docparse/services/doc_backends/adapter.py"
+    else "${projectRoot}/docparse/services/doc_backends/adapter.py"
+}
+
+func resolveDocAdapter(projectRoot: string) -> string ! {FS} =
+  if strLength(projectRoot) > 0 && fileExists(docAdapterPath(projectRoot))
+    then docAdapterPath(projectRoot)
+  else if fileExists("assets/doc_backends/adapter.py")
+    then "assets/doc_backends/adapter.py"
+  else if fileExists(docAdapterPath(""))
+    then docAdapterPath("")
+  else match assetPath("sunholo/ailang_parse", "doc_backends/adapter.py") {
+    Ok(p) => p,
+    Err(_) => docAdapterPath("")
+  }
+
+-- The one warning every converted document carries, so any loss the
+-- conversion introduced is visible on every output surface.
+export pure func docConversionWarning() -> string =
+  "Converted from legacy Word 97-2003 .doc via LibreOffice: content is conversion-quality. Track-change moves become a delete+insert pair; verify tables, comments and tracked changes before relying on them"
+
+-- The adapter's failure message: its single "ERR: ..." line, minus the prefix.
+pure func adapterErrText(stderr: string) -> string
+  tests [
+    ("ERR: the .doc file is password-protected; remove the password and try again\n",
+     "the .doc file is password-protected; remove the password and try again"),
+    ("", "legacy .doc conversion failed with an unknown error"),
+    ("soffice died unexpectedly", "soffice died unexpectedly"),
+    ("ERR: LibreOffice (soffice) is not installed; install LibreOffice\n",
+     "LibreOffice (soffice) is not installed; install LibreOffice")
+  ]
+{
+  let msg = trim(stderr);
+  if strLength(msg) == 0 then "legacy .doc conversion failed with an unknown error"
+  else if startsWith(msg, "ERR: ") then substring(msg, 5, strLength(msg))
+  else msg
+}
+
+-- Adapter stdout/stderr + exit status -> the converted document or a reason.
+-- A non-zero exit is the adapter's classified error (password-protected,
+-- damaged, no LibreOffice); a zero exit with unreadable JSON is a broken
+-- bridge, and is reported as such.
+func decodeAdapterOut(stdout: string, stderr: string, exitCode: int)
+  -> Result[DocConverted, string] =
+  if exitCode != 0 then Err(adapterErrText(stderr))
+  else match decode(stdout) {
+    Err(msg) => Err("legacy .doc conversion adapter produced no readable result: ${msg}"),
+    Ok(j) => {
+      let docx = getOrElse(getString(j, "docx"), "");
+      let warns = map(\w. getOrElse(asString(w), ""), getOrElse(getArray(j, "warnings"), []));
+      if strLength(docx) == 0
+        then Err("legacy .doc conversion adapter returned no DOCX path")
+        else Ok({docx: docx, warnings: warns})
+    }
+  }
+
+-- Run the adapter: through uv (the pipeline's managed Python, as the xls and
+-- pdf backends do), falling back to a plain python3 when uv is not installed.
+-- The adapter needs only the Python standard library, so python3 alone is
+-- enough; a MISSING ADAPTER or a failed conversion is the adapter's own
+-- non-zero exit, not a spawn failure, and is never retried.
+func runAdapter(adapter: string, filepath: string, outDir: string)
+  -> Result[DocConverted, string] ! {FS, Process} =
+  match exec("uv", ["run", "--no-project", "python", adapter, filepath, outDir]) {
+    Err(_) =>
+      match exec("python3", [adapter, filepath, outDir]) {
+        Err(_) => Err("neither uv nor python3 is available to run the .doc conversion adapter; install Python 3 (and LibreOffice)"),
+        Ok(out) => decodeAdapterOut(bytesToString(out.stdout), bytesToString(out.stderr), out.exitCode)
+      },
+    Ok(out) => decodeAdapterOut(bytesToString(out.stdout), bytesToString(out.stderr), out.exitCode)
+  }
+
+-- Convert a legacy .doc to .docx and return the converted path. The caller
+-- parses it with the DOCX parser and then removes the file. The adapter
+-- classifies password-protected and damaged files; the file-existence check
+-- here is the second half of the "LibreOffice exited 0 but wrote nothing"
+-- failure mode this backend exists to catch, so a lying exit status cannot
+-- reach the parser as an empty success.
+export func convertDocToDocx(filepath: string, projectRoot: string)
+  -> Result[DocConverted, string] ! {FS, Process} = {
+  let adapter = resolveDocAdapter(projectRoot);
+  let outDir = embeddedTempDir();
+  let _ = mkdirAllResult(outDir);
+  match runAdapter(adapter, filepath, outDir) {
+    Err(msg) => Err(msg),
+    Ok(conv) =>
+      if fileExists(conv.docx) then Ok(conv)
+      else Err("legacy .doc conversion adapter reported ${conv.docx} but the file does not exist")
+  }
+}

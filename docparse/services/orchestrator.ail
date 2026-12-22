@@ -47,7 +47,7 @@ module docparse/services/orchestrator
 import std/string (length, toLower, toUpper, startsWith, endsWith, substring, join, contains, stringToInt, split, trim, find)
 import std/list (concat, map, filter, take, any, length as listLength)
 import std/env (getEnvOr)
-import std/fs (readFile, readFileBase64, fileExists, removeFile, mkdirAllResult)
+import std/fs (readFile, readFileBase64, fileExists, removeFile, mkdirAllResult, removeFileResult)
 import std/process (exec)
 import std/bytes (fromBase64, toInts, fromString, fromInts, toString as bytesToString)
 import std/option (Some, None)
@@ -93,6 +93,7 @@ import docparse/services/xml_spec_parser (parseXmlSpec, parseSec)
 import docparse/services/ics_parser (parseIcs)
 import docparse/services/ies_parser (parseIes)
 import docparse/services/xls_backend_external (parseXlsViaBackend)
+import docparse/services/doc_backend_external (convertDocToDocx, docConversionWarning)
 
 -- Full-ladder only
 import docparse/services/tex_parser (parseLatex, parseLatexMetadata)
@@ -223,7 +224,7 @@ export func parseDocumentPure(filepath: string, opts: ParseOptions)
   else if format == "ics" then orchIcs(filepath)
   else if format == "ies" then orchIes(filepath)
   else if format == "zip" then orchZipManifest(filepath)
-  else if format == "doc-legacy" then Err("legacy binary .doc (Word 97-2003 OLE2) is not supported; convert to .docx or .rtf")
+  else if format == "doc-legacy" then Err("legacy binary .doc (Word 97-2003 OLE2) requires parseDocument: the LibreOffice conversion backend needs Process; convert to .docx or .rtf as an alternative")
   else if format == "text" then Ok(orchText(filepath))
   else Err(orchPureRefusal(format))
 }
@@ -962,6 +963,65 @@ func orchXls(filepath: string, opts: ParseOptions) -> Result[ParseOutcome, AIErr
     Err(msg) => Err(orchParseError("parse_failed", "${filepath}: XLS parse failed: ${msg}"))
   }
 
+-- Legacy Word 97-2003 .doc: converted to .docx with headless LibreOffice
+-- (doc_backend_external), then parsed with the SAME DOCX recipe orchOffice
+-- uses, so tables, comments and tracked changes come through the code path a
+-- .docx upload gets. The converted document carries a "converted from .doc"
+-- warning so any loss the conversion introduced is visible, and it is
+-- removed afterwards.
+--
+-- Failure codes: a missing tool (no LibreOffice, no Python) is parse_refused
+-- — the environment, not the file, is the problem; everything else
+-- (password-protected, damaged, unreadable conversion output) is the file —
+-- parse_failed.
+func orchDocLegacy(filepath: string, opts: ParseOptions)
+  -> Result[ParseOutcome, AIError] ! {FS, Process} =
+  match convertDocToDocx(filepath, opts.projectRoot) {
+    Err(msg) =>
+      if startsWith(msg, "LibreOffice (soffice)") || startsWith(msg, "neither uv nor python3")
+        then Err(orchParseError("parse_refused", "${filepath}: ${msg}"))
+        else Err(orchParseError("parse_failed", "${filepath}: ${msg}")),
+    Ok(conv) => {
+      let outcome = orchDocViaDocx(filepath, conv.docx, conv.warnings);
+      let _ = removeFileResult(conv.docx);
+      outcome
+    }
+  }
+
+-- Parse the converted DOCX with the .docx recipe and report it as format
+-- "doc": container check, headers ++ body ++ footers ++ footnotes ++
+-- endnotes ++ images, fatal-parse detection, and the document properties of
+-- the converted package (LibreOffice preserves core properties in
+-- docProps/core.xml).
+func orchDocViaDocx(filepath: string, docxPath: string, adapterWarnings: [string])
+  -> Result[ParseOutcome, AIError] ! {FS} =
+  match orchZipCheck(docxPath, "DOCX (converted .doc)") {
+    Some(msg) => Err(orchParseError("parse_failed", "${filepath}: ${msg}")),
+    None => {
+      let parsedBody = parseDocxWithEmbeddedWarned(docxPath);
+      let body = parsedBody.blocks;
+      let fatal = orchFatalParseError(body);
+      if length(fatal) > 0
+      then Err(orchParseError("parse_failed", "${filepath}: .doc conversion produced an unreadable DOCX: ${fatal}"))
+      else {
+        let images = parseDocxImages(docxPath);
+        let blocks = concat(parseDocxHeaders(docxPath),
+          concat(body,
+            concat(parseDocxFooters(docxPath),
+              concat(parseDocxFootnotes(docxPath),
+                concat(parseDocxEndnotes(docxPath), images)))));
+        let warnings = concat([docConversionWarning()],
+          concat(adapterWarnings, parsedBody.warnings));
+        let outcome = mkOutcome("doc", filepath, parseDocxMetadata(docxPath), blocks,
+          ["Parsed DOC (converted): ${show(countBlocks(blocks))} blocks"], warnings, 0);
+        match orchWithDocProperties(docxPath, "zip-office", Ok(outcome)) {
+          Ok(o) => Ok(o),
+          Err(e) => Err(orchParseError("parse_failed", "${filepath}: ${e}"))
+        }
+      }
+    }
+  }
+
 func orchZipManifest(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
   match listEntries(filepath) {
     Err(e) => Err("ZIP read failed: ${e}"),
@@ -1171,7 +1231,7 @@ export func parseDocument(filepath: string, opts: ParseOptions)
 -- markdown / email / rtf / text would silently add spend that the previous
 -- behaviour never incurred. A refactor should not change the bill.
 pure func orchEnrichable(format: string) -> bool =
-  format == "docx" || format == "pptx" || format == "xlsx"
+  format == "docx" || format == "doc" || format == "pptx" || format == "xlsx"
   || format == "odt" || format == "odp" || format == "ods"
   || format == "html" || format == "epub" || format == "latex"
 
@@ -1868,6 +1928,20 @@ func orchEmlParseAttachment(filepath: string, ext: string, projectRoot: string)
     concat(parsed.blocks, map(\w. mkText(w, "warning", 0), parsed.warnings))
   }
   else if ext == "pptx" then parsePptxWithEmbedded(filepath)
+  else if ext == "doc" then
+    -- Legacy .doc attachment: converted to .docx with the same external
+    -- backend a top-level .doc upload uses, then parsed with the embedded
+    -- DOCX recipe. The conversion warning rides along as warning-styled
+    -- blocks, the way the workbook branch carries its colour warnings.
+    match convertDocToDocx(filepath, projectRoot) {
+      Ok(conv) => {
+        let parsed = parseDocxWithEmbedded(conv.docx);
+        let _ = removeFileResult(conv.docx);
+        concat(parsed,
+          mkText(docConversionWarning(), "warning", 0) :: map(\w. mkText(w, "warning", 0), conv.warnings))
+      },
+      Err(msg) => [mkText("[unreadable .doc attachment: ${msg}]", "error", 0)]
+    }
   else if ext == "pdf" then {
     match parsePdfWithFallback("pdftotext", filepath, projectRoot) {
       Ok(outcome) => {
@@ -1897,7 +1971,7 @@ func orchEmlParseAttachment(filepath: string, ext: string, projectRoot: string)
 -- --deep would vanish with it. An extension that is not in this set is left
 -- untouched instead, data block and all.
 pure func orchEmlCanParseExt(ext: string) -> bool =
-  ext == "docx" || ext == "xlsx" || ext == "pptx" || ext == "pdf"
+  ext == "docx" || ext == "xlsx" || ext == "pptx" || ext == "pdf" || ext == "doc"
 
 pure func orchEmlHasData(blocks: [Block]) -> bool =
   match blocks {
