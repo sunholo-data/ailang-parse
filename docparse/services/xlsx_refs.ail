@@ -1,8 +1,8 @@
 module docparse/services/xlsx_refs
 
-import std/string (length, find, substring, intToStr, endsWith, charCode, charAt, stringToInt, split)
-import std/option (getOrElse)
-import std/list (nth)
+import std/string (length, find, substring, intToStr, endsWith, charCode, charAt, stringToInt, split, join, chars)
+import std/option (Option, Some, None, getOrElse)
+import std/list (nth, length as listLength, reverse, concat)
 
 -- Shared cell/range coordinates for streaming rows, merges and hyperlinks.
 export type XlsxMerge = {startCol: int, endCol: int, startRow: int, endRow: int}
@@ -106,4 +106,112 @@ export pure func xlsxValidLinkCell(ref: string) -> bool
       ref == "${xlsxCellRefColStr(ref)}${intToStr(r)}"
   }
 }
+
+-- Move every relative A1 reference in a formula by (dr rows, dc columns), as
+-- Excel does when a shared formula is filled across a range. $-anchored parts
+-- stay put; string literals ("…") and quoted sheet names ('…') are copied
+-- untouched. A reference moved off the sheet becomes #REF!, as in Excel.
+-- Whole-row/column ranges (A:A, 1:1) and R1C1 are not moved.
+export pure func xlsxShiftFormula(f: string, dr: int, dc: int) -> string
+  tests [
+    (("B2-C2", 1, 0), "B3-C3"),
+    (("SUM(B2:B3)", 0, 1), "SUM(C2:C3)"),
+    (("$B$2*C2", 2, 2), "$B$2*E4"),
+    (("B$2+$C2", 3, 1), "C$2+$C5"),
+    (("Sheet2!A1&\"A1\"", 1, 0), "Sheet2!A2&\"A1\""),
+    (("'Q1 Data'!B2*LOG10(A1)", 1, 0), "'Q1 Data'!B3*LOG10(A2)"),
+    (("A1-1", -1, 0), "#REF!-1"),
+    (("XFD1+Z9", 0, 0), "XFD1+Z9")
+  ]
+{
+  if dr == 0 && dc == 0 then f
+  else join("", xlsxShiftChars(chars(f), dr, dc, ""))
+}
+
+pure func xlsxShiftChars(cs: [string], dr: int, dc: int, prev: string) -> [string] =
+  match cs {
+    [] => [],
+    c :: rest =>
+      if c == "\"" || c == "'" then {
+        let q = xlsxSpanQuoted(rest, c, [c]);
+        concat(reverse(q.taken), xlsxShiftChars(q.rest, dr, dc, c))
+      }
+      else if (c == "$" || xlsxIsColLetter(c)) && xlsxIsRefBoundary(prev) then
+        match xlsxMatchRef(cs) {
+          Some(r) => xlsxMovedRef(r, dr, dc) :: xlsxShiftChars(r.rest, dr, dc, "1"),
+          None => c :: xlsxShiftChars(rest, dr, dc, c)
+        }
+      else c :: xlsxShiftChars(rest, dr, dc, c)
+  }
+
+-- Characters up to and including the closing quote (reversed in `taken`).
+pure func xlsxSpanQuoted(cs: [string], q: string, taken: [string]) -> { taken: [string], rest: [string] } =
+  match cs {
+    [] => { taken: taken, rest: [] },
+    c :: rest => if c == q then { taken: c :: taken, rest: rest } else xlsxSpanQuoted(rest, q, c :: taken)
+  }
+
+-- A reference starts only after an operator, separator or "!": never inside
+-- an identifier (SUMX2, a defined name) or a number.
+pure func xlsxIsRefBoundary(prev: string) -> bool =
+  prev == "" || (xlsxIsColLetter(prev) == false && xlsxIsDigit(prev) == false
+                 && prev != "_" && prev != "." && find("abcdefghijklmnopqrstuvwxyz", prev) < 0)
+
+pure func xlsxIsDigit(c: string) -> bool =
+  length(c) == 1 && find("0123456789", c) >= 0
+
+type XlsxRef = { colAbs: bool, col: int, rowAbs: bool, row: int, rest: [string] }
+
+-- [$]LETTERS[$]DIGITS, 1-3 letters within XFD, row 1..1048576, and not
+-- followed by anything that would make it a name or a function (LOG10( ).
+pure func xlsxMatchRef(cs: [string]) -> Option[XlsxRef] {
+  let colAbs = match cs { c :: _ => c == "$", [] => false };
+  let cs1 = if colAbs then xlsxTail(cs) else cs;
+  let letters = xlsxTakeWhile(xlsxIsColLetter, cs1, []);
+  let cs2 = xlsxDrop(cs1, listLength(letters));
+  let rowAbs = match cs2 { c :: _ => c == "$", [] => false };
+  let cs3 = if rowAbs then xlsxTail(cs2) else cs2;
+  let digits = xlsxTakeWhile(xlsxIsDigit, cs3, []);
+  let cs4 = xlsxDrop(cs3, listLength(digits));
+  let nextOk = match cs4 {
+    [] => true,
+    n :: _ => xlsxIsColLetter(n) == false && xlsxIsDigit(n) == false && n != "(" && n != "_"
+              && n != "." && n != "!" && find("abcdefghijklmnopqrstuvwxyz", n) < 0
+  };
+  let nl = listLength(letters);
+  let col = xlsxColToNumber(join("", letters), 0, 0);
+  let row = getOrElse(stringToInt(join("", digits)), 0);
+  if nl >= 1 && nl <= 3 && listLength(digits) >= 1 && nextOk && col <= 16384 && row >= 1 && row <= 1048576
+  then Some({ colAbs: colAbs, col: col, rowAbs: rowAbs, row: row, rest: cs4 })
+  else None
+}
+
+pure func xlsxMovedRef(r: XlsxRef, dr: int, dc: int) -> string {
+  let col = if r.colAbs then r.col else r.col + dc;
+  let row = if r.rowAbs then r.row else r.row + dr;
+  if col < 1 || col > 16384 || row < 1 || row > 1048576 then "#REF!"
+  else "${if r.colAbs then "$" else ""}${xlsxColLetters(col)}${if r.rowAbs then "$" else ""}${intToStr(row)}"
+}
+
+-- 1-based column number to letters: 1 -> "A", 27 -> "AA", 16384 -> "XFD".
+pure func xlsxColLetters(n: int) -> string
+  tests [(1, "A"), (26, "Z"), (27, "AA"), (702, "ZZ"), (703, "AAA"), (16384, "XFD")]
+{
+  if n <= 0 then ""
+  else {
+    let m = (n - 1) % 26;
+    "${xlsxColLetters((n - 1) / 26)}${substring("ABCDEFGHIJKLMNOPQRSTUVWXYZ", m, m + 1)}"
+  }
+}
+
+pure func xlsxTail(xs: [string]) -> [string] = match xs { [] => [], _ :: t => t }
+
+pure func xlsxDrop(xs: [string], n: int) -> [string] =
+  if n <= 0 then xs else xlsxDrop(xlsxTail(xs), n - 1)
+
+pure func xlsxTakeWhile(p: string -> bool, xs: [string], acc: [string]) -> [string] =
+  match xs {
+    [] => reverse(acc),
+    x :: rest => if p(x) then xlsxTakeWhile(p, rest, x :: acc) else reverse(acc)
+  }
 

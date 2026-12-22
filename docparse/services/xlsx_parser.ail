@@ -6,10 +6,10 @@ import std/iter (FoldStep, Continue, Stop)
 import std/option (Some, None, flatMap as optFlatMap, map as optMap, getOrElse)
 import std/result (Ok, Err)
 import std/string (contains, length, trim, stringToInt, join, startsWith, endsWith, substring, intToStr, split, find, charAt, charCode, toLower)
-import std/list (map, flatMap, filter, nth, length as listLength, concat, take, reverse, foldl, foldlE, mapE, flatMapE, any, dedup, sortBy)
+import std/list (map, flatMap, filter, nth, length as listLength, concat, take, drop, reverse, foldl, foldlE, mapE, flatMapE, any, dedup, sortBy)
 import std/map (empty as emptyMap, insert as mapInsert, lookup as mapLookup, size as mapSize, fromList as mapFromList, values as mapValues)
 import docparse/types/document (mkHeading, mkText, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, spanCell, mergedCell, mkTable, mkAnchoredComment, mkUnanchoredComment, mkSection, mkNamedSection, withCellColours)
-import docparse/services/xlsx_refs (XlsxMerge, xlsxCellRefCol, xlsxCellRefRow, xlsxRowRefCol, xlsxParseMergeRef)
+import docparse/services/xlsx_refs (XlsxMerge, xlsxCellRefCol, xlsxCellRefRow, xlsxRowRefCol, xlsxParseMergeRef, xlsxShiftFormula)
 import docparse/services/xlsx_dates (xlsxDate1904, xlsxNumFmtDateKind, xlsxSerialText)
 import docparse/services/xlsx_hyperlinks (XlsxLink, XlsxLinks, xlsxEmptyLinks, xlsxHyperlinkRels, xlsxFoldLink, xlsxApplyLinks)
 import docparse/services/colour (normaliseHex, applyTint, parseTint, indexedColour, themeSlotName)
@@ -495,8 +495,7 @@ pure func xlsxDropBlankCells(cells: [XmlNode], ss: Map[int, string], styles: Map
     [] => [],
     c :: rest => {
       let cell = parseXlsxStyledCell(c, ss, styles);
-      let blank = length(cell.text) == 0 && length(cell.fill) == 0 && length(cell.color) == 0
-                  && length(cell.formula) == 0;
+      let blank = length(cell.text) == 0 && length(cell.fill) == 0 && length(cell.color) == 0;
       if blank && xlsxInAnyMerge(merges, xlsxCellRefCol(getOrElse(getAttr(c, "r"), "")), rowNum) == false
       then xlsxDropBlankCells(rest, ss, styles, merges, rowNum)
       else cells
@@ -726,15 +725,9 @@ func xlsxParseOneSheet(filepath: string, entry: string, sharedStrings: Map[int, 
   { blocks: concat(blocks, wrapped),
     warnings: concat(linked.warnings, concat(concat(xlsxCondFmtWarning(cleanName, condFmt),
                             concat(xlsxFlagWarnings(cleanName, streamed.flags),
-                                   xlsxNoValueWarning(cleanName, streamed.noValue))),
-                     map(\g. xlsxGapWarning(cleanName, g), streamed.gaps))) }
+                                   map(\g. xlsxGapWarning(cleanName, g), streamed.gaps))),
+                     xlsxUncachedWarning(cleanName, streamed.uncached))) }
 }
-
--- A formula the workbook carries without a cached result: the cell keeps its
--- formula, but no value can be shown because none was stored.
-pure func xlsxNoValueWarning(sheet: string, count: int) -> [string] =
-  if count == 0 then []
-  else ["Sheet \"${sheet}\": ${show(count)} formula cell(s) have no cached value; the formulas are kept but their results are not computed"]
 
 -- Fold-accumulator record for streaming one worksheet out of the ZIP.
 type XlsxStreamFold = {
@@ -756,8 +749,10 @@ type XlsxStreamFold = {
   -- to fill (see xlsxPlaceRow).
   lastRow: int,
   gaps: [(int, int)],
-  -- Formula cells with no cached value: structure kept, results not computed
-  noValue: int
+  -- Shared-formula masters seen so far, by si (see xlsxRowFormulas), and the
+  -- number of formula cells saved without a cached value.
+  shared: Map[int, XlsxSharedF],
+  uncached: int
 }
 
 -- Stream one worksheet straight out of the ZIP archive: one streaming pass
@@ -765,17 +760,17 @@ type XlsxStreamFold = {
 -- <row>. Returns rows in document order plus the displayed text of any cell
 -- referenced by a comment. The sheet XML string is never materialised.
 func xlsxStreamSheet(filepath: string, entry: string, ss: Map[int, string], styles: Map[int, XlsxXfColour], refs: [string])
-    -> { rows: [[TableCell]], positions: [int], texts: [(string, string)], flags: [string], gaps: [(int, int)], noValue: int } ! {FS} {
+    -> { rows: [[TableCell]], positions: [int], texts: [(string, string)], flags: [string], gaps: [(int, int)], uncached: int } ! {FS} {
   let merges = match scanFoldStep(filepath, entry, "mergeCell", { merges: [], count: 0 }, xlsxFoldMerge) {
     Ok(acc) => reverse(acc.merges),
     Err(_) => []
   };
   match scanFoldStep(filepath, entry, "row",
     { rows: [], positions: [], count: 0, ss: ss, styles: styles, flagged: xlsxAnyFlagged(styles), flags: [],
-      merges: merges, refs: refs, texts: [], lastRow: 0, gaps: [], noValue: 0 },
+      merges: merges, refs: refs, texts: [], lastRow: 0, gaps: [], shared: emptyMap(), uncached: 0 },
     xlsxFoldRowStep) {
-    Ok(acc) => { rows: reverse(acc.rows), positions: reverse(acc.positions), texts: acc.texts, flags: acc.flags, gaps: reverse(acc.gaps), noValue: acc.noValue },
-    Err(_) => { rows: [], positions: [], texts: [], flags: [], gaps: [], noValue: 0 }
+    Ok(acc) => { rows: reverse(acc.rows), positions: reverse(acc.positions), texts: acc.texts, flags: acc.flags, gaps: reverse(acc.gaps), uncached: acc.uncached },
+    Err(_) => { rows: [], positions: [], texts: [], flags: [], gaps: [], uncached: 0 }
   }
 }
 
@@ -797,17 +792,26 @@ pure func xlsxFoldRowStep(acc: XlsxStreamFold, rowNode: XmlNode) -> FoldStep[Xls
     (if xlsxRefsAllFound(acc.refs, acc.texts) then Stop(acc) else Continue(acc))
   else {
     let rowNum = xlsxRowNumber(rowNode);
-    let cells = xlsxBuildRowAt(rowNode, rowNum, acc.ss, acc.styles, acc.merges);
+    let built = xlsxBuildRowAt(rowNode, rowNum, acc.ss, acc.styles, acc.merges);
+    -- Formulas are laid onto the built row afterwards, and only for a row
+    -- that has one: one descendant search per row, nothing per cell, so a
+    -- sheet of plain values runs exactly the code it ran before formulas.
+    let fx = match findFirst(rowNode, "f") {
+      Some(_) => xlsxRowFormulas(findAll(rowNode, "c"), rowNum, acc.shared, acc.uncached, []),
+      None => { shared: acc.shared, uncached: acc.uncached, cols: [] }
+    };
+    let cells = match fx.cols {
+      [] => built,
+      cols => foldl(\cs cf. xlsxApplyFormula(cs, cf, acc.merges, rowNum), built, reverse(cols))
+    };
     let texts = if listLength(acc.refs) > 0
       then xlsxCollectRefTexts(findAll(rowNode, "c"), acc.ss, acc.refs, acc.texts)
       else acc.texts;
     let flags = if acc.flagged
       then xlsxCollectFlags(findAll(rowNode, "c"), acc.styles, acc.flags)
       else acc.flags;
-    let acc2 = { acc | texts: texts, flags: flags };
-    let noValue = acc2.noValue + listLength(filter(xlsxFormulaWithoutValue, cells));
-    let acc4 = { acc2 | noValue: noValue };
-    let acc3 = if xlsxRowHasCells(rowNode) then xlsxPlaceRow(acc4, cells, rowNum) else acc4;
+    let acc2 = { acc | texts: texts, flags: flags, shared: fx.shared, uncached: fx.uncached };
+    let acc3 = if xlsxRowHasCells(rowNode) then xlsxPlaceRow(acc2, cells, rowNum) else acc2;
     if acc3.count >= 5000 && xlsxRefsAllFound(acc3.refs, acc3.texts)
     then Stop(acc3)
     else Continue(acc3)
@@ -960,18 +964,18 @@ export pure func parseSheetXmlWithRels(xml: string, sharedStrings: Map[int, stri
     };
     let folded = match parseFoldStep(sanitizeXml(xml), "row",
       { rows: [], positions: [], count: 0, ss: sharedStrings, styles: emptyMap(), flagged: false, flags: [],
-        merges: merges, refs: [], texts: [], lastRow: 0, gaps: [], noValue: 0 }, xlsxFoldRowStep) {
+        merges: merges, refs: [], texts: [], lastRow: 0, gaps: [], shared: emptyMap(), uncached: 0 }, xlsxFoldRowStep) {
       Ok(acc) => acc,
       Err(_) => { rows: [], positions: [], count: 0, ss: sharedStrings, styles: emptyMap(), flagged: false, flags: [],
-        merges: merges, refs: [], texts: [], lastRow: 0, gaps: [], noValue: 0 }
+        merges: merges, refs: [], texts: [], lastRow: 0, gaps: [], shared: emptyMap(), uncached: 0 }
     };
     let links = match parseFoldStep(sanitizeXml(xml), "hyperlink", xlsxEmptyLinks(xlsxHyperlinkRels(relsXml)), xlsxFoldLink) {
       Ok(acc) => acc, Err(_) => xlsxEmptyLinks(emptyMap())
     };
     let linked = xlsxApplyLinks(reverse(folded.rows), reverse(folded.positions), links, sheetName);
     { blocks: xlsxSheetBlocks(linked.rows, sheetName),
-      warnings: concat(linked.warnings, concat(xlsxNoValueWarning(sheetName, folded.noValue),
-        map(\g. xlsxGapWarning(sheetName, g), reverse(folded.gaps)))) }
+      warnings: concat(linked.warnings, concat(map(\g. xlsxGapWarning(sheetName, g), reverse(folded.gaps)),
+        xlsxUncachedWarning(sheetName, folded.uncached))) }
   }
 }
 
@@ -1069,38 +1073,19 @@ pure func xlsxCellXf(c: XmlNode, styles: Map[int, XlsxXfColour]) -> Option[XlsxX
   }
 
 -- Parse a single cell
--- Reads t= attribute for type, resolves shared strings
---
--- A formula cell (<c><f>expr</f><v>cached</v></c>) keeps BOTH: `text` is the
--- CACHED value the workbook last computed (what Excel displays), and `formula`
--- is the formula itself in "=A1+B1" form. When the workbook carries no cached
--- value (hand-built files write an empty <v/>), text is empty and the formula
--- stands alone — the caller warns, since the formula is never evaluated here.
--- Shared formulas (<f t="shared" si="n"/>) carry no text of their own and are
--- left blank rather than duplicated from the defining cell.
+-- Reads t= attribute for type, resolves shared strings.
+-- Formula text is overlaid per row by xlsxRowFormulas so plain-value rows do
+-- not pay for <f> lookups per cell.
 pure func parseXlsxCell(c: XmlNode, sharedStrings: Map[int, string]) -> TableCell {
   let cellType = getCellType(c);
   let text = if cellType == "s" then resolveSharedString(c, sharedStrings)
     else if cellType == "inlineStr" then getInlineString(c)
     else if cellType == "b" then getBooleanValue(c)
     else if cellType == "e" then getErrorValue(c)
+    else if cellType == "str" then getNumericValue(c)
     else getNumericValue(c);
-  { simpleCell(text) | formula: xlsxCellFormula(c) }
+  simpleCell(text)
 }
-
--- The cell's formula, "=expr" form, or "" when the cell holds a literal value.
-pure func xlsxCellFormula(c: XmlNode) -> string =
-  match findFirst(c, "f") {
-    Some(f) =>
-      if getOrElse(getAttr(f, "t"), "") == "shared" then ""
-      else "=${getText(f)}",
-    None => ""
-  }
-
--- A formula cell with no cached value: structure the reader must see, so it
--- is never dropped as a blank cell.
-pure func xlsxFormulaWithoutValue(cell: TableCell) -> bool =
-  length(cell.formula) > 0 && length(cell.text) == 0
 
 -- Flat "text=formula" view of every cell of a one-sheet parse, for inline
 -- tests (the harness compares scalar literals only). Literal cells render as
@@ -1109,10 +1094,13 @@ pure func xlsxFormulaCellView(xml: string) -> string
   tests [
     -- formula with an EMPTY cached value: formula kept, no fake value
     ("<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H</t></is></c></row><row r=\"2\"><c r=\"A2\"><f>B2-C2</f><v></v></c></row></sheetData></worksheet>",
-     "H|==B2-C2"),
+     "H|=B2-C2"),
     -- formula WITH a cached value: the cached value is the text
     ("<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H</t></is></c></row><row r=\"2\"><c r=\"A2\"><f>B2-C2</f><v>20000</v></c></row></sheetData></worksheet>",
-     "H|20000==B2-C2"),
+     "H|20000=B2-C2"),
+    -- shared formula master + shifted dependent, array formula, typed cached values
+    ("<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>D</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>E</t></is></c></row><row r=\"2\"><c r=\"A2\"><f t=\"shared\" ref=\"A2:A3\" si=\"0\">B2*Rates!$A$1</f><v>20</v></c><c r=\"B2\" t=\"str\"><f t=\"shared\" ref=\"B2:B3\" si=\"1\">IF(A2&gt;10,\"over A1\",\"ok\")</f><v>over A1</v></c></row><row r=\"3\"><c r=\"A3\"><f t=\"shared\" si=\"0\"/><v>15</v></c><c r=\"B3\" t=\"b\"><f t=\"shared\" si=\"1\"/><v>1</v></c></row><row r=\"4\"><c r=\"A4\"><f t=\"array\" ref=\"A4:A4\">B2:B3*2</f><v>40</v></c><c r=\"B4\" t=\"e\"><f>A4/0</f><v>#DIV/0!</v></c></row></sheetData></worksheet>",
+     "D|E|20=B2*Rates!$A$1|over A1=IF(A2>10,\"over A1\",\"ok\")|15=B3*Rates!$A$1|TRUE=IF(A3>10,\"over A1\",\"ok\")|40=B2:B3*2|#DIV/0!=A4/0"),
     -- literal cells are unchanged
     ("<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>plain</t></is></c></row></sheetData></worksheet>",
      "H|plain")
@@ -1163,9 +1151,109 @@ pure func getBooleanValue(c: XmlNode) -> string =
 pure func getErrorValue(c: XmlNode) -> string =
   getOrElse(optMap(getText, findFirst(c, "v")), "")
 
--- Get numeric value
+-- Get numeric value (also used for t="str" cached formula strings)
 pure func getNumericValue(c: XmlNode) -> string =
   getOrElse(optMap(getText, findFirst(c, "v")), "")
+
+-- === Formulas (ECMA-376 §18.3.1.40 f, §18.17) ============================
+--
+-- A formula cell is <c r="D2"><f>B2-C2</f><v>20000</v></c>: <f> holds the
+-- formula, <v> the result the application cached when it last saved, typed by
+-- t= like any other cell (t="str" string, "b" boolean, "e" error). The cell's
+-- text is that cached value; the formula rides alongside in TableCell.formula
+-- (without a leading "=").
+--
+-- A file written by a library that does not calculate (openpyxl, most
+-- generators) saves <v></v> or no <v> at all: there is no value to report, so
+-- the cell carries only its formula and the sheet gets a warning. A formula
+-- engine is out of scope; the numbers are never computed here.
+--
+-- Shared formulas (§18.3.1.40 t="shared"): the master cell writes the text
+-- with si= and ref=, and every other cell of the range writes only
+-- <f t="shared" si="N"/>. A dependent's formula is the master's with its
+-- relative references moved by the dependent's offset from the master, which
+-- is what Excel shows in that cell. Array formulas (t="array") write their
+-- text on the top-left cell, which reports it; the other cells of the array
+-- hold only values.
+type XlsxSharedF = { text: string, row: int, col: int }
+
+-- A shared-formula dependent (<f t="shared" si="N"/>, no text): the
+-- master's formula moved by this cell's offset from the master. "" for an
+-- unknown si or any other empty <f> (t="dataTable").
+pure func xlsxSharedFormula(f: XmlNode, row: int, col: int, shared: Map[int, XlsxSharedF]) -> string =
+  if getOrElse(getAttr(f, "t"), "") != "shared" then ""
+  else match optFlatMap(stringToInt, getAttr(f, "si")) {
+    Some(si) => match mapLookup(shared, si) {
+      Some(m) => xlsxShiftFormula(m.text, row - m.row, col - m.col),
+      None => ""
+    },
+    None => ""
+  }
+
+-- One pass over a row that has a formula: record shared-formula masters (a
+-- dependent can sit in the same row as its master, after it), collect each
+-- formula cell's (column, formula) — reversed — and count the ones saved
+-- with no cached value. A formula cell is placed by its r= (Excel and every
+-- generator write it); one without r= keeps its value but not its formula.
+pure func xlsxRowFormulas(cells: [XmlNode], rowNum: int, shared: Map[int, XlsxSharedF], uncached: int,
+                          cols: [(int, string)]) -> { shared: Map[int, XlsxSharedF], uncached: int, cols: [(int, string)] } =
+  match cells {
+    [] => { shared: shared, uncached: uncached, cols: cols },
+    c :: rest => match findFirst(c, "f") {
+      None => xlsxRowFormulas(rest, rowNum, shared, uncached, cols),
+      Some(f) => {
+        let n = if xlsxHasCachedValue(c) then uncached else uncached + 1;
+        match getAttr(c, "r") {
+          None => xlsxRowFormulas(rest, rowNum, shared, n, cols),
+          Some(r) => {
+            let col = xlsxRowRefCol(r, rowNum);
+            let text = getText(f);
+            if length(text) > 0 then {
+              let shared2 = if getOrElse(getAttr(f, "t"), "") == "shared"
+                then match optFlatMap(stringToInt, getAttr(f, "si")) {
+                  Some(si) => mapInsert(shared, si, { text: text, row: rowNum, col: col }),
+                  None => shared
+                }
+                else shared;
+              xlsxRowFormulas(rest, rowNum, shared2, n, (col, text) :: cols)
+            } else {
+              let formula = xlsxSharedFormula(f, rowNum, col, shared);
+              xlsxRowFormulas(rest, rowNum, shared, n, if length(formula) > 0 then (col, formula) :: cols else cols)
+            }
+          }
+        }
+      }
+    }
+  }
+
+-- Lay one (column, formula) onto a built row; the row index is the column
+-- (xlsxBuildRowWithMerges fills every gap). A formula cell with no cached
+-- value and nothing after it was trimmed as blank, so a column past the end
+-- is padded back out to. take/drop keep this off the per-cell path.
+pure func xlsxApplyFormula(cells: [TableCell], cf: (int, string), merges: [XlsxMerge], rowNum: int) -> [TableCell] =
+  match cf {
+    (col, f) => {
+      let n = listLength(cells);
+      if col < n then match nth(cells, col) {
+        Some(c) => concat(take(col, cells), { c | formula: f } :: drop(col + 1, cells)),
+        None => cells
+      }
+      else concat(cells, concat(xlsxFillGap(merges, rowNum, n, col), [{ simpleCell("") | formula: f }]))
+    }
+  }
+
+-- A cached value is a non-empty <v>, or an empty one on a string-typed cell
+-- (a formula whose result is the empty string). openpyxl's <v></v> on an
+-- untyped cell is not a value: "" is not a number.
+pure func xlsxHasCachedValue(c: XmlNode) -> bool =
+  match findFirst(c, "v") {
+    None => false,
+    Some(v) => length(getText(v)) > 0 || getCellType(c) == "str"
+  }
+
+pure func xlsxUncachedWarning(sheet: string, n: int) -> [string] =
+  if n == 0 then []
+  else ["Sheet \"${sheet}\": ${show(n)} formula cell(s) have no cached value (the file was saved without calculating them); their formula is reported instead of a value"]
 
 -- Extract metadata from core.xml
 pure func extractXlsxMeta(root: XmlNode) -> DocMetadata {
