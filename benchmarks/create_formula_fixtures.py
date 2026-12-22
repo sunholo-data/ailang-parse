@@ -98,9 +98,20 @@ EXPECTED_MD_LINE = '| Ink | 1 | 40 | 40 | =IF(D4>15,"over A1","ok") | 2 |'
 
 # The public sample: openpyxl wrote <v></v>; the values Excel would cache.
 CHALLENGE_CACHED = {"D2": "20000", "D3": "30000", "B4": "115000", "C4": "65000", "D4": "50000"}
-CHALLENGE_EXPECTED = {(1, 3): ("20000", "B2-C2"), (2, 3): ("30000", "B3-C3"),
-                      (3, 1): ("115000", "SUM(B2:B3)"), (3, 2): ("65000", "SUM(C2:C3)"),
-                      (3, 3): ("50000", "SUM(D2:D3)")}
+# Immutable OfficeDocBench challenge_formulas.xlsx (written by openpyxl with empty <v></v>):
+# formulas are preserved verbatim, uncached warning fires, and Markdown renders "=formula".
+CHALLENGE_UNCACHED_EXPECTED = {
+    (1, 3): ("", "B2-C2"),
+    (2, 3): ("", "B3-C3"),
+    (3, 1): ("", "SUM(B2:B3)"),
+    (3, 2): ("", "SUM(C2:C3)"),
+    (3, 3): ("", "SUM(D2:D3)"),
+}
+CHALLENGE_UNCACHED_WARNINGS = [
+    'Sheet "Revenue": 5 formula cell(s) have no cached value (the file was saved '
+    'without calculating them); their formula is reported instead of a value'
+]
+CHALLENGE_UNCACHED_MD_LINE = "| Total | =SUM(B2:B3) | =SUM(C2:C3) | =SUM(D2:D3) |"
 
 
 def sheet_xml(rows: str) -> str:
@@ -212,18 +223,18 @@ def verify() -> int:
             errors.append(f"markdown lacks {EXPECTED_MD_LINE!r}")
 
         cdoc, cmd = parse(CHALLENGE, out)
-        errors += compare("challenge Revenue", sheet_tables(cdoc).get("Revenue", []), CHALLENGE_EXPECTED, {})
-        if cdoc["warnings"]:
+        errors += compare("challenge Revenue", sheet_tables(cdoc).get("Revenue", []), CHALLENGE_UNCACHED_EXPECTED, {})
+        if cdoc["warnings"] != CHALLENGE_UNCACHED_WARNINGS:
             errors.append(f"challenge warnings: got {cdoc['warnings']}")
-        if "| Total | 115000 | 65000 | 50000 |" not in cmd.splitlines():
-            errors.append("challenge markdown lacks the Total row values")
+        if CHALLENGE_UNCACHED_MD_LINE not in cmd.splitlines():
+            errors.append(f"challenge markdown lacks {CHALLENGE_UNCACHED_MD_LINE!r}")
     if errors:
         print("FAIL xlsx formulas")
         for e in errors:
             print("  " + e)
         return 1
     print(f"OK xlsx formulas: {sum(map(len, EXPECTED.values()))} formula cells (shared, array, "
-          f"typed caches, one uncached + warning) and the challenge sample's {len(CHALLENGE_EXPECTED)}")
+          f"typed caches, one uncached + warning) and the challenge sample's {len(CHALLENGE_UNCACHED_EXPECTED)}")
     return 0
 
 

@@ -141,6 +141,8 @@ def raw_structure(raw):
             elif typ in ("text", "heading"):
                 if b.get("text", "").strip():
                     out["element_order"].append({"type": typ, "text": b["text"]})
+                for bm in b.get("bookmarks", []):
+                    out["bookmarks"].append({"name": bm})
                 runs(b.get("runs") or [{"text": b.get("text", "")}])
             elif typ == "list":
                 levels = b.get("itemLevels", [])

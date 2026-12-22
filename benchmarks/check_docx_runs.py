@@ -207,7 +207,7 @@ def check_pandoc_notes():
 
 
 def check_sample_footnotes():
-    f = C / "challenge_footnotes.docx"
+    f = C / "challenge_footnotes_parts.docx"
     doc, md = parse(f)
     check(section_text(sections(doc, "footnote").get("1", {})) ==
           "This is the first footnote with additional detail.", "challenge_footnotes: footnote text")
