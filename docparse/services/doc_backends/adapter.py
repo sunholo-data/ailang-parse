@@ -1,1 +1,0 @@
-../../../assets/doc_backends/adapter.py

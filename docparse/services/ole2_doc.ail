@@ -1,0 +1,737 @@
+module docparse/services/ole2_doc
+
+-- Pure AILANG OLE2 Compound File Binary (CFB) pre-flight reader for legacy
+-- Word 97-2003 (.doc) files.
+--
+-- Zero effects (! {}): inspects raw bytes using std/bytes to:
+--   1. Validate OLE2 magic, header size, sector shifts, and FAT structure.
+--   2. Detect encryption streams (EncryptedPackage, StrongEncryptionSpace,
+--      StrongEncryptionData, EncryptionInfo, DataSpaceInfo, DRMData,
+--      \x06DataSpaces) without spawning LibreOffice.
+--   3. Locate Root Entry + WordDocument (both regular FAT and MiniFAT),
+--      check FIB wIdent and fEncrypted flag (0x0100).
+--   4. Scan the FIB text range fcMin..fcMac (bounded to 4 MiB) for MS-DOC
+--      table row-end markers: ASCII 0x07 0x07 or UTF-16-LE 0x07 0x00 0x07 0x00.
+
+import std/bytes (length as bytesLength, byteAt, sliceLen, fromInts, concat as bytesConcat, concatList)
+import std/list (reverse, concat as listConcat, any)
+import std/map (empty as mapEmpty, fromList as mapFromList, lookup as mapLookup)
+import std/option (Option, Some, None, getOrElse)
+import std/string (fromCharCode, concat as strConcat)
+
+export type Ole2DocPreflight
+  = Ole2Ok({ hasTableMarks: bool })
+  | Ole2PasswordProtected(string)
+  | Ole2Corrupt(string)
+
+-- Special CFB sector IDs (uint32)
+pure func sidEndOfChain() -> int = 4294967294  -- 0xFFFFFFFE
+pure func sidFreeSect() -> int = 4294967295    -- 0xFFFFFFFF
+pure func sidFirstSpecial() -> int = 4294967292 -- 0xFFFFFFFC
+
+pure func maxDirSectors() -> int = 4096
+pure func maxScanBytes() -> int = 4194304       -- 4 MiB
+pure func maxMiniStreamBytes() -> int = 16777216 -- 16 MiB
+
+pure func corruptMsg() -> string =
+  "not a valid Word 97-2003 OLE2 binary file"
+
+pure func encryptedMsg() -> string =
+  "legacy .doc file is password-protected or encrypted"
+
+-- =====================================================================
+-- Little-endian readers & bounds helpers
+-- =====================================================================
+
+export pure func readU8(b: bytes, off: int) -> int =
+  if off < 0 then 0 else getOrElse(byteAt(b, off), 0)
+
+export pure func readU16LE(b: bytes, off: int) -> int =
+  readU8(b, off) + readU8(b, off + 1) * 256
+
+export pure func readU32LE(b: bytes, off: int) -> int =
+  readU16LE(b, off) + readU16LE(b, off + 2) * 65536
+
+export pure func sectorSizeForShift(shift: int) -> int
+  ensures { result == 0 || result == 512 || result == 4096 }
+  tests [
+    (9, 512),
+    (12, 4096),
+    (6, 0),
+    (0, 0),
+    (16, 0)
+  ]
+{
+  if shift == 9 then 512
+  else if shift == 12 then 4096
+  else 0
+}
+
+export pure func isWordFibIdent(wIdent: int) -> bool
+  tests [
+    (42476, true),  -- 0xA5EC (Word 97-2003)
+    (42460, true),  -- 0xA5DC (Word 6.0/95)
+    (42459, true),  -- 0xA5DB (Word 2.0/6.0 variant)
+    (0, false),
+    (42477, false)
+  ]
+{
+  wIdent == 42476 || wIdent == 42460 || wIdent == 42459
+}
+
+export pure func isFibEncryptedFlag(flags: int) -> bool
+  tests [
+    (0, false),
+    (4608, false),   -- 0x1200 (simple-table.doc)
+    (4864, true),    -- 0x1300 (bit 0x0100 set)
+    (5104, true),    -- 0x13F0 (PasswordProtected.doc)
+    (4848, false),   -- 0x12F0 (HeaderFooterUnicode.doc)
+    (256, true),     -- 0x0100
+    (255, false)     -- 0x00FF
+  ]
+{
+  if flags < 0 then false else (flags / 256) % 2 == 1
+}
+
+export pure func clampScanRange(fcMin: int, fcMac: int, streamLen: int, maxBytes: int)
+  -> { start: int, end: int }
+  requires { streamLen >= 0 && maxBytes >= 0 }
+  ensures { result.start >= 0 && result.end >= result.start && result.end <= streamLen && result.end - result.start <= maxBytes }
+  tests [
+    ((1024, 1264, 4096, 4194304), { start: 1024, end: 1264 }),
+    ((5000, 1000, 4096, 4194304), { start: 4096, end: 4096 }),
+    ((100, 50, 4096, 4194304), { start: 100, end: 100 }),
+    ((10, 1000, 500, 100), { start: 10, end: 110 }),
+    ((-5, 200, 100, 4194304), { start: 0, end: 100 })
+  ]
+{
+  let lo = if fcMin < 0 then 0 else if fcMin > streamLen then streamLen else fcMin;
+  let hiRaw = if fcMac < lo then lo else if fcMac > streamLen then streamLen else fcMac;
+  let hi = if hiRaw - lo > maxBytes then lo + maxBytes else hiRaw;
+  { start: lo, end: hi }
+}
+
+export pure func hasOle2Magic(raw: bytes) -> bool =
+  bytesLength(raw) >= 8
+  && readU8(raw, 0) == 208  -- 0xD0
+  && readU8(raw, 1) == 207  -- 0xCF
+  && readU8(raw, 2) == 17   -- 0x11
+  && readU8(raw, 3) == 224  -- 0xE0
+  && readU8(raw, 4) == 161  -- 0xA1
+  && readU8(raw, 5) == 177  -- 0xB1
+  && readU8(raw, 6) == 26   -- 0x1A
+  && readU8(raw, 7) == 225  -- 0xE1
+
+pure func isSpecialSid(sid: int) -> bool =
+  sid < 0 || sid >= sidFirstSpecial()
+
+pure func isEncryptionStreamName(name: string) -> bool =
+  name == "encryptedpackage"
+  || name == "strongencryptionspace"
+  || name == "strongencryptiondata"
+  || name == "encryptioninfo"
+  || name == "dataspaceinfo"
+  || name == "drmdata"
+  || name == strConcat([fromCharCode(6), "dataspaces"])
+
+-- =====================================================================
+-- Sector, DIFAT, FAT, MiniFAT helpers
+-- =====================================================================
+
+pure func readSector(data: bytes, sid: int, sectorSize: int, numSectors: int) -> Option[bytes] =
+  if sid < 0 || sid >= numSectors || sid >= sidFirstSpecial() || sectorSize <= 0 then None
+  else sliceLen(data, (sid + 1) * sectorSize, sectorSize)
+
+pure func collectHeaderDifat(data: bytes, idx: int, acc: [int]) -> [int] =
+  if idx >= 109 then reverse(acc)
+  else {
+    let sid = readU32LE(data, 76 + idx * 4);  -- 0x4C + idx * 4
+    if sid == sidFreeSect() || sid == sidEndOfChain()
+      then collectHeaderDifat(data, idx + 1, acc)
+      else collectHeaderDifat(data, idx + 1, sid :: acc)
+  }
+
+pure func collectDifatSectorEntries(sec: bytes, idx: int, limit: int, acc: [int]) -> [int] =
+  if idx >= limit then acc
+  else {
+    let sid = readU32LE(sec, idx * 4);
+    if sid == sidFreeSect() || sid == sidEndOfChain()
+      then collectDifatSectorEntries(sec, idx + 1, limit, acc)
+      else collectDifatSectorEntries(sec, idx + 1, limit, sid :: acc)
+  }
+
+pure func listContainsInt(xs: [int], target: int) -> bool =
+  match xs {
+    [] => false,
+    x :: rest => if x == target then true else listContainsInt(rest, target)
+  }
+
+pure func collectDifatChain(
+  data: bytes,
+  difatSid: int,
+  sectorSize: int,
+  numSectors: int,
+  remaining: int,
+  entriesPerSector: int,
+  seen: [int],
+  acc: [int]
+) -> [int] =
+  if remaining <= 0 || isSpecialSid(difatSid) || difatSid >= numSectors || listContainsInt(seen, difatSid)
+    then reverse(acc)
+    else match readSector(data, difatSid, sectorSize, numSectors) {
+      None => reverse(acc),
+      Some(sec) => {
+        let nextAcc = collectDifatSectorEntries(sec, 0, entriesPerSector - 1, acc);
+        let nextSid = readU32LE(sec, (entriesPerSector - 1) * 4);
+        collectDifatChain(data, nextSid, sectorSize, numSectors, remaining - 1, entriesPerSector, difatSid :: seen, nextAcc)
+      }
+    }
+
+pure func dedupInts(xs: [int], seen: [int], acc: [int]) -> [int] =
+  match xs {
+    [] => reverse(acc),
+    x :: rest =>
+      if listContainsInt(seen, x) then dedupInts(rest, seen, acc)
+      else dedupInts(rest, x :: seen, x :: acc)
+  }
+
+pure func decodeTableSector(sec: bytes, entryIdx: int, entriesPerSector: int, baseIdx: int, acc: [(int, int)]) -> [(int, int)] =
+  if entryIdx >= entriesPerSector then acc
+  else {
+    let val = readU32LE(sec, entryIdx * 4);
+    decodeTableSector(sec, entryIdx + 1, entriesPerSector, baseIdx, (baseIdx + entryIdx, val) :: acc)
+  }
+
+pure func buildFatPairs(
+  data: bytes,
+  sids: [int],
+  sectorSize: int,
+  numSectors: int,
+  entriesPerSector: int,
+  baseIdx: int,
+  acc: [(int, int)]
+) -> { pairs: [(int, int)], len: int } =
+  match sids {
+    [] => { pairs: acc, len: baseIdx },
+    sid :: rest =>
+      match readSector(data, sid, sectorSize, numSectors) {
+        None => buildFatPairs(data, rest, sectorSize, numSectors, entriesPerSector, baseIdx, acc),
+        Some(sec) => {
+          let nextAcc = decodeTableSector(sec, 0, entriesPerSector, baseIdx, acc);
+          buildFatPairs(data, rest, sectorSize, numSectors, entriesPerSector, baseIdx + entriesPerSector, nextAcc)
+        }
+      }
+  }
+
+-- Next sector ID in table, or -1 if terminated/out-of-bounds.
+pure func tableNext(table: Map[int, int], tableLen: int, sid: int) -> int =
+  if sid < 0 || sid >= tableLen || isSpecialSid(sid) then -1
+  else match mapLookup(table, sid) {
+    None => -1,
+    Some(nxt) => if nxt == sidEndOfChain() || nxt == sidFreeSect() || isSpecialSid(nxt) || nxt >= tableLen then -1 else nxt
+  }
+
+-- Walk a FAT/MiniFAT chain with Floyd's cycle detection (O(1) extra memory,
+-- bounded by maxSteps).
+pure func walkChainStep(
+  table: Map[int, int],
+  tableLen: int,
+  slow: int,
+  fast: int,
+  steps: int,
+  maxSteps: int,
+  acc: [int]
+) -> [int] =
+  if steps >= maxSteps || slow < 0 || slow >= tableLen || isSpecialSid(slow)
+    then reverse(acc)
+    else {
+      let nextSlow = tableNext(table, tableLen, slow);
+      let fast1 = if fast >= 0 then tableNext(table, tableLen, fast) else -1;
+      let nextFast = if fast1 >= 0 then tableNext(table, tableLen, fast1) else -1;
+      if nextFast >= 0 && nextFast == nextSlow
+        then reverse(slow :: acc)
+        else walkChainStep(table, tableLen, nextSlow, nextFast, steps + 1, maxSteps, slow :: acc)
+    }
+
+pure func walkChain(table: Map[int, int], tableLen: int, startSid: int, maxSteps: int) -> [int] =
+  if maxSteps <= 0 || startSid < 0 || startSid >= tableLen || isSpecialSid(startSid)
+    then []
+    else {
+      let fast0 = tableNext(table, tableLen, startSid);
+      walkChainStep(table, tableLen, startSid, fast0, 0, maxSteps, [])
+    }
+
+-- =====================================================================
+-- Directory parsing
+-- =====================================================================
+
+pure func decodeUtf16Name(sec: bytes, entryOff: int, pos: int, endPos: int, acc: [string]) -> string =
+  if pos + 2 > endPos then strConcat(reverse(acc))
+  else {
+    let cu = readU16LE(sec, entryOff + pos);
+    if cu == 0 then strConcat(reverse(acc))
+    else if cu >= 65 && cu <= 90 then decodeUtf16Name(sec, entryOff, pos + 2, endPos, fromCharCode(cu + 32) :: acc)
+    else if cu >= 55296 && cu <= 57343 then decodeUtf16Name(sec, entryOff, pos + 2, endPos, acc)
+    else decodeUtf16Name(sec, entryOff, pos + 2, endPos, fromCharCode(cu) :: acc)
+  }
+
+type DirEntry = { startSid: int, size: int }
+
+type DirScan = {
+  encrypted: bool,
+  root: Option[DirEntry],
+  wordDoc: Option[DirEntry]
+}
+
+pure func scanDirSectorEntries(sec: bytes, off: int, sectorSize: int, st: DirScan) -> DirScan =
+  if st.encrypted || off + 128 > sectorSize then st
+  else {
+    let objType = readU8(sec, off + 66); -- 0x42
+    if objType == 0
+      then scanDirSectorEntries(sec, off + 128, sectorSize, st)
+      else {
+        let nameLen = readU16LE(sec, off + 64); -- 0x40
+        if nameLen < 2 || nameLen > 64
+          then scanDirSectorEntries(sec, off + 128, sectorSize, st)
+          else {
+            let name = decodeUtf16Name(sec, off, 0, nameLen - 2, []);
+            if isEncryptionStreamName(name)
+              then { st | encrypted: true }
+              else {
+                let startSid = readU32LE(sec, off + 116); -- 0x74
+                let streamSize = readU32LE(sec, off + 120); -- 0x78
+                let nextRoot =
+                  match st.root {
+                    Some(_) => st.root,
+                    None => if objType == 5 then Some({ startSid: startSid, size: streamSize }) else None
+                  };
+                let nextWd =
+                  match st.wordDoc {
+                    Some(_) => st.wordDoc,
+                    None => if objType == 2 && name == "worddocument" then Some({ startSid: startSid, size: streamSize }) else None
+                  };
+                scanDirSectorEntries(sec, off + 128, sectorSize, { st | root: nextRoot, wordDoc: nextWd })
+              }
+          }
+      }
+  }
+
+pure func scanDirChain(
+  data: bytes,
+  chain: [int],
+  sectorSize: int,
+  numSectors: int,
+  st: DirScan
+) -> DirScan =
+  if st.encrypted then st
+  else match chain {
+    [] => st,
+    sid :: rest =>
+      match readSector(data, sid, sectorSize, numSectors) {
+        None => st,
+        Some(sec) => {
+          let nextSt = scanDirSectorEntries(sec, 0, sectorSize, st);
+          scanDirChain(data, rest, sectorSize, numSectors, nextSt)
+        }
+      }
+  }
+
+-- =====================================================================
+-- Stream reading (regular FAT & MiniFAT)
+-- =====================================================================
+
+pure func collectFatChunks(
+  data: bytes,
+  chain: [int],
+  sectorSize: int,
+  numSectors: int,
+  remaining: int,
+  acc: [bytes]
+) -> [bytes] =
+  if remaining <= 0 then reverse(acc)
+  else match chain {
+    [] => reverse(acc),
+    sid :: rest =>
+      match readSector(data, sid, sectorSize, numSectors) {
+        None => reverse(acc),
+        Some(sec) => collectFatChunks(data, rest, sectorSize, numSectors, remaining - sectorSize, sec :: acc)
+      }
+  }
+
+pure func collectMiniChunks(
+  miniStream: bytes,
+  miniLen: int,
+  chain: [int],
+  miniSectorSize: int,
+  remaining: int,
+  acc: [bytes]
+) -> [bytes] =
+  if remaining <= 0 then reverse(acc)
+  else match chain {
+    [] => reverse(acc),
+    msid :: rest => {
+      let off = msid * miniSectorSize;
+      if msid < 0 || off >= miniLen
+        then reverse(acc)
+        else {
+          let takeLen = if off + miniSectorSize > miniLen then miniLen - off else miniSectorSize;
+          match sliceLen(miniStream, off, takeLen) {
+            None => reverse(acc),
+            Some(chunk) => collectMiniChunks(miniStream, miniLen, rest, miniSectorSize, remaining - takeLen, chunk :: acc)
+          }
+        }
+    }
+  }
+
+pure func readStreamBytes(
+  data: bytes,
+  fat: Map[int, int],
+  fatLen: int,
+  minifat: Map[int, int],
+  minifatLen: int,
+  miniStream: bytes,
+  startSid: int,
+  streamSize: int,
+  sectorSize: int,
+  numSectors: int,
+  miniSectorSize: int,
+  miniCutoff: int,
+  maxBytes: int
+) -> bytes = {
+  let wanted = if streamSize < maxBytes then streamSize else maxBytes;
+  if wanted <= 0 then fromInts([])
+  else {
+    let joined =
+      if streamSize < miniCutoff && bytesLength(miniStream) > 0 && minifatLen > 0 && miniSectorSize > 0 then {
+        let needed = (wanted + miniSectorSize - 1) / miniSectorSize;
+        let chain = walkChain(minifat, minifatLen, startSid, needed + 4);
+        concatList(collectMiniChunks(miniStream, bytesLength(miniStream), chain, miniSectorSize, wanted, []))
+      } else {
+        let needed = (wanted + sectorSize - 1) / sectorSize;
+        let chain = walkChain(fat, fatLen, startSid, needed + 4);
+        concatList(collectFatChunks(data, chain, sectorSize, numSectors, wanted, []))
+      };
+    if bytesLength(joined) > wanted
+      then getOrElse(sliceLen(joined, 0, wanted), joined)
+      else joined
+  }
+}
+
+-- =====================================================================
+-- Table marker scanner (0x07 0x07 or 0x07 0x00 0x07 0x00)
+-- =====================================================================
+
+type ScanState = { found: bool, p3: int, p2: int, p1: int }
+
+pure func scanChunkBytes(buf: bytes, idx: int, endIdx: int, st: ScanState) -> ScanState =
+  if st.found || idx >= endIdx then st
+  else {
+    let b = readU8(buf, idx);
+    let hit = (st.p1 == 7 && b == 7) || (st.p3 == 7 && st.p2 == 0 && st.p1 == 7 && b == 0);
+    if hit
+      then { found: true, p3: st.p2, p2: st.p1, p1: b }
+      else scanChunkBytes(buf, idx + 1, endIdx, { found: false, p3: st.p2, p2: st.p1, p1: b })
+  }
+
+-- Chunked scan keeps stack depth tiny even on large WordDocument streams
+-- (outer call steps by 256 bytes, inner call at most 256 deep).
+pure func scanRangeChunks(buf: bytes, pos: int, endPos: int, st: ScanState) -> bool =
+  if st.found then true
+  else if pos >= endPos then false
+  else {
+    let chunkEnd = if pos + 256 > endPos then endPos else pos + 256;
+    let nextSt = scanChunkBytes(buf, pos, chunkEnd, st);
+    if nextSt.found then true
+    else scanRangeChunks(buf, chunkEnd, endPos, nextSt)
+  }
+
+export pure func hasTableRowMarks(buf: bytes, startPos: int, endPos: int) -> bool = {
+  let lo = if startPos < 0 then 0 else startPos;
+  let hi = if endPos > bytesLength(buf) then bytesLength(buf) else endPos;
+  if hi <= lo then false
+  else scanRangeChunks(buf, lo, hi, { found: false, p3: -1, p2: -1, p1: -1 })
+}
+
+-- =====================================================================
+-- Top-level OLE2 pre-flight
+-- =====================================================================
+
+pure func inspectWordDoc(
+  data: bytes,
+  fat: Map[int, int],
+  fatLen: int,
+  sectorSize: int,
+  numSectors: int,
+  miniSectorSize: int,
+  miniCutoff: int,
+  firstMiniFatSector: int,
+  numMiniFatSectors: int,
+  rootOpt: Option[DirEntry],
+  wd: DirEntry
+) -> Ole2DocPreflight = {
+  let useMini =
+    match rootOpt {
+      Some(_) => wd.size < miniCutoff && numMiniFatSectors > 0,
+      None => false
+    };
+  let minifatBuilt =
+    if useMini then {
+      let mfMax = if numMiniFatSectors < numSectors then numMiniFatSectors else numSectors;
+      let mfChain = walkChain(fat, fatLen, firstMiniFatSector, mfMax);
+      buildFatPairs(data, mfChain, sectorSize, numSectors, sectorSize / 4, 0, [])
+    } else { pairs: [], len: 0 };
+  let minifat = mapFromList(minifatBuilt.pairs);
+  let miniStream =
+    if useMini then
+      match rootOpt {
+        None => fromInts([]),
+        Some(root) =>
+          if root.size <= 0 then fromInts([])
+          else readStreamBytes(data, fat, fatLen, mapEmpty(), 0, fromInts([]),
+            root.startSid, root.size, sectorSize, numSectors, miniSectorSize, 0,
+            if root.size < maxMiniStreamBytes() then root.size else maxMiniStreamBytes())
+      }
+    else fromInts([]);
+
+  let wdHead = readStreamBytes(data, fat, fatLen, minifat, minifatBuilt.len, miniStream,
+    wd.startSid, wd.size, sectorSize, numSectors, miniSectorSize, miniCutoff, 32);
+
+  if bytesLength(wdHead) < 12 then Ole2Ok({ hasTableMarks: false })
+  else {
+    let wIdent = readU16LE(wdHead, 0);
+    let flags = readU16LE(wdHead, 10); -- 0x0A
+    if isWordFibIdent(wIdent) && isFibEncryptedFlag(flags)
+      then Ole2PasswordProtected(encryptedMsg())
+      else if bytesLength(wdHead) < 32 || not isWordFibIdent(wIdent)
+        then Ole2Ok({ hasTableMarks: false })
+        else {
+          let fcMin = readU32LE(wdHead, 24); -- 0x18
+          let fcMac = readU32LE(wdHead, 28); -- 0x1C
+          let maxRead = if wd.size < (fcMin + maxScanBytes()) then wd.size else (fcMin + maxScanBytes());
+          let wdBytes =
+            if fcMac <= fcMin || wd.size <= 0
+              then fromInts([])
+              else readStreamBytes(data, fat, fatLen, minifat, minifatBuilt.len, miniStream,
+                wd.startSid, wd.size, sectorSize, numSectors, miniSectorSize, miniCutoff, maxRead);
+          let wdLen = bytesLength(wdBytes);
+          let range = clampScanRange(fcMin, fcMac, wdLen, maxScanBytes());
+          Ole2Ok({ hasTableMarks: hasTableRowMarks(wdBytes, range.start, range.end) })
+        }
+  }
+}
+
+export pure func preflightOle2Doc(raw: bytes) -> Ole2DocPreflight = {
+  let totalLen = bytesLength(raw);
+  if totalLen < 512 || not hasOle2Magic(raw)
+    then Ole2Corrupt(corruptMsg())
+    else {
+      let sectorShift = readU16LE(raw, 30);      -- 0x1E
+      let miniSectorShift = readU16LE(raw, 32);  -- 0x20
+      let sectorSize = sectorSizeForShift(sectorShift);
+      if sectorSize == 0 || miniSectorShift != 6
+        then Ole2Corrupt(corruptMsg())
+        else {
+          let miniSectorSize = 64;
+          let numSectors = (totalLen - sectorSize) / sectorSize;
+          if numSectors <= 0
+            then Ole2Corrupt(corruptMsg())
+            else {
+              let firstDirSector = readU32LE(raw, 48);      -- 0x30
+              let miniCutoff = readU32LE(raw, 56);          -- 0x38
+              let firstMiniFatSector = readU32LE(raw, 60);  -- 0x3C
+              let numMiniFatSectors = readU32LE(raw, 64);   -- 0x40
+              let firstDifatSector = readU32LE(raw, 68);    -- 0x44
+              let numDifatSectors = readU32LE(raw, 72);     -- 0x48
+              let entriesPerSector = sectorSize / 4;
+
+              let hdrFatSids = collectHeaderDifat(raw, 0, []);
+              let difatCap =
+                if numDifatSectors < numSectors
+                  then (if numDifatSectors < maxDirSectors() then numDifatSectors else maxDirSectors())
+                  else (if numSectors < maxDirSectors() then numSectors else maxDirSectors());
+              let chainFatSids =
+                if numDifatSectors > 0
+                  then collectDifatChain(raw, firstDifatSector, sectorSize, numSectors, difatCap, entriesPerSector, [], [])
+                  else [];
+              let fatSids = dedupInts(listConcat(hdrFatSids, chainFatSids), [], []);
+              let fatBuilt = buildFatPairs(raw, fatSids, sectorSize, numSectors, entriesPerSector, 0, []);
+
+              if fatBuilt.len == 0
+                then Ole2Corrupt(corruptMsg())
+                else {
+                  let fat = mapFromList(fatBuilt.pairs);
+                  let dirCap = if numSectors < maxDirSectors() then numSectors else maxDirSectors();
+                  let dirChain = walkChain(fat, fatBuilt.len, firstDirSector, dirCap);
+                  let dir = scanDirChain(raw, dirChain, sectorSize, numSectors, { encrypted: false, root: None, wordDoc: None });
+                  if dir.encrypted
+                    then Ole2PasswordProtected(encryptedMsg())
+                    else match dir.wordDoc {
+                      None => Ole2Ok({ hasTableMarks: false }),
+                      Some(wd) =>
+                        inspectWordDoc(raw, fat, fatBuilt.len, sectorSize, numSectors,
+                          miniSectorSize, miniCutoff, firstMiniFatSector, numMiniFatSectors,
+                          dir.root, wd)
+                    }
+                }
+            }
+        }
+    }
+}
+
+-- =====================================================================
+-- Synthetic test builders & inline tests
+-- =====================================================================
+
+pure func repeatZero(n: int, acc: [int]) -> [int] =
+  if n <= 0 then acc else repeatZero(n - 1, 0 :: acc)
+
+pure func u16Bytes(v: int) -> [int] = [v % 256, (v / 256) % 256]
+
+pure func u32Bytes(v: int) -> [int] =
+  [v % 256, (v / 256) % 256, (v / 65536) % 256, (v / 16777216) % 256]
+
+pure func utf16AsciiBytes(codes: [int]) -> [int] =
+  match codes {
+    [] => [],
+    c :: rest => c :: (0 :: utf16AsciiBytes(rest))
+  }
+
+pure func padTo(xs: [int], targetLen: int) -> [int] = {
+  let missing = targetLen - bytesLength(fromInts(xs));
+  if missing <= 0 then xs else listConcat(xs, repeatZero(missing, []))
+}
+
+pure func mkDirEntry(nameCodes: [int], objType: int, startSid: int, streamSize: int) -> bytes = {
+  let nameRaw = utf16AsciiBytes(nameCodes);
+  let nameBytes = padTo(listConcat(nameRaw, [0, 0]), 64);
+  let nameLen = (bytesLength(fromInts(nameRaw)) + 2);
+  let meta = listConcat(
+    u16Bytes(nameLen),
+    listConcat([objType], listConcat(repeatZero(49, []), listConcat(u32Bytes(startSid), u32Bytes(streamSize))))
+  );
+  let full = listConcat(nameBytes, meta);
+  fromInts(padTo(full, 128))
+}
+
+-- Minimal valid 4-sector OLE2 file:
+--   sector 0: FAT
+--   sector 1: Directory (Root Entry + entry1 + entry2)
+--   sector 2: WordDocument (512 bytes; streamSize=512 or mini!)
+-- For header: DIFAT[0] = 0, rest FREESECT; firstDir=1; miniCutoff=4096;
+-- firstMiniFat=ENDOFCHAIN; numMiniFat=0; firstDifat=ENDOFCHAIN; numDifat=0.
+pure func mkSyntheticOle2(wdHeader: bytes, entry2Name: [int], entry2Size: int, wdReportedSize: int) -> bytes = {
+  let magic = [208, 207, 17, 224, 161, 177, 26, 225];
+  let hdrPrefix = listConcat(
+    listConcat(magic, repeatZero(22, [])),          -- 0x00..0x1D (30 bytes)
+    listConcat(u16Bytes(9),                         -- 0x1E sectorShift = 9 (512)
+    listConcat(u16Bytes(6),                         -- 0x20 miniSectorShift = 6 (64)
+    listConcat(repeatZero(10, []),                  -- 0x22..0x2B
+    listConcat(u32Bytes(1),                         -- 0x2C numFatSectors = 1
+    listConcat(u32Bytes(1),                         -- 0x30 firstDirSector = 1
+    listConcat(u32Bytes(0),                         -- 0x34 txnSig
+    listConcat(u32Bytes(4096),                      -- 0x38 miniCutoff = 4096
+    listConcat(u32Bytes(4294967294),                -- 0x3C firstMiniFat = ENDOFCHAIN
+    listConcat(u32Bytes(0),                         -- 0x40 numMiniFat = 0
+    listConcat(u32Bytes(4294967294),                -- 0x44 firstDifat = ENDOFCHAIN
+    u32Bytes(0))))))))))))                          -- 0x48 numDifat = 0
+  ;
+  let difat0 = u32Bytes(0);
+  let difatRest = repeatZero(0, []); -- filled with 0xFF below
+  let header = bytesConcat(
+    fromInts(listConcat(hdrPrefix, difat0)),
+    fromInts(padTo(difatRest, 0))
+  );
+  -- Build 108 FREESECT entries (432 bytes of 0xFF)
+  let freeBytes = fromInts(mkRepeatedByte(432, 255, []));
+  let hdrFull = bytesConcat(header, freeBytes);
+
+  -- FAT sector: [0]=FATSECT(0xFFFFFFFD), [1]=ENDOFCHAIN, [2]=ENDOFCHAIN, rest FREESECT
+  let fatPrefix = fromInts(listConcat(u32Bytes(4294967293), listConcat(u32Bytes(4294967294), u32Bytes(4294967294))));
+  let fatSec = bytesConcat(fatPrefix, fromInts(mkRepeatedByte(500, 255, [])));
+
+  -- Directory sector: Root Entry, WordDocument, optional entry2, empty slot
+  let rootName = [82, 111, 111, 116, 32, 69, 110, 116, 114, 121]; -- "Root Entry"
+  let wdName = [87, 111, 114, 100, 68, 111, 99, 117, 109, 101, 110, 116]; -- "WordDocument"
+  let e0 = mkDirEntry(rootName, 5, 4294967294, 0);
+  let e1 = mkDirEntry(wdName, 2, 2, wdReportedSize);
+  let e2 = mkDirEntry(entry2Name, 2, 4294967294, entry2Size);
+  let e3 = fromInts(repeatZero(128, []));
+  let dirSec = concatList([e0, e1, e2, e3]);
+
+  -- WordDocument sector padded to 512 bytes
+  let padLen = 512 - bytesLength(wdHeader);
+  let wdSec = if padLen > 0 then bytesConcat(wdHeader, fromInts(repeatZero(padLen, []))) else getOrElse(sliceLen(wdHeader, 0, 512), wdHeader);
+  concatList([hdrFull, fatSec, dirSec, wdSec])
+}
+
+pure func mkRepeatedByte(n: int, v: int, acc: [int]) -> [int] =
+  if n <= 0 then acc else mkRepeatedByte(n - 1, v, v :: acc)
+
+pure func mkFibBytes(wIdent: int, flags: int, fcMin: int, fcMac: int, payload: [int]) -> bytes = {
+  let base = listConcat(
+    u16Bytes(wIdent),
+    listConcat(u16Bytes(193),       -- nFib = 0x00C1
+    listConcat(repeatZero(6, []),   -- 0x04..0x09
+    listConcat(u16Bytes(flags),     -- 0x0A flags
+    listConcat(repeatZero(12, []),  -- 0x0C..0x17
+    listConcat(u32Bytes(fcMin),     -- 0x18 fcMin
+    u32Bytes(fcMac))))))            -- 0x1C fcMac
+  );
+  let head = padTo(base, fcMin);
+  fromInts(listConcat(head, payload))
+}
+
+pure func testPreflightCases() -> [bool] = {
+  let notOle2 = preflightOle2Doc(fromInts([1, 2, 3, 4]));
+  let truncated = preflightOle2Doc(fromInts([208, 207, 17, 224, 161, 177, 26, 225, 0, 0, 0]));
+  let cleanFib = mkFibBytes(42476, 4608, 64, 80, [65, 66, 67, 13]);
+  let cleanDoc = mkSyntheticOle2(cleanFib, [], 0, 512);
+  let encFib = mkFibBytes(42476, 4864, 64, 80, [65, 66, 67, 13]); -- 0x1300
+  let encFibDoc = mkSyntheticOle2(encFib, [], 0, 512);
+  let encFibDb = mkFibBytes(42459, 256, 64, 80, [65, 66, 67, 13]); -- 0xA5DB + 0x0100
+  let encFibDbDoc = mkSyntheticOle2(encFibDb, [], 0, 512);
+  -- "EncryptionInfo"
+  let encInfoName = [69, 110, 99, 114, 121, 112, 116, 105, 111, 110, 73, 110, 102, 111];
+  let encStreamDoc = mkSyntheticOle2(cleanFib, encInfoName, 16, 512);
+  -- "\x06DataSpaces"
+  let dsName = [6, 68, 97, 116, 97, 83, 112, 97, 99, 101, 115];
+  let dsDoc = mkSyntheticOle2(cleanFib, dsName, 16, 512);
+  -- "DRMData"
+  let drmName = [68, 82, 77, 68, 97, 116, 97];
+  let drmDoc = mkSyntheticOle2(cleanFib, drmName, 16, 512);
+  -- ASCII 0x07 0x07 table marker
+  let tblAsciiFib = mkFibBytes(42476, 4608, 64, 80, [67, 49, 7, 67, 50, 7, 7]);
+  let tblAsciiDoc = mkSyntheticOle2(tblAsciiFib, [], 0, 512);
+  -- UTF-16-LE 0x07 0x00 0x07 0x00 table marker
+  let tblU16Fib = mkFibBytes(42476, 4608, 64, 96, [80, 0, 7, 0, 52, 0, 7, 0, 7, 0]);
+  let tblU16Doc = mkSyntheticOle2(tblU16Fib, [], 0, 512);
+  -- False positive guard: 0x07 0x07 outside fcMin..fcMac
+  let outRangeFib = mkFibBytes(42476, 4608, 64, 68, [65, 66, 67, 13, 7, 7]);
+  let outRangeDoc = mkSyntheticOle2(outRangeFib, [], 0, 512);
+
+  [
+    match preflightOle2Doc(fromInts([1, 2, 3, 4])) { Ole2Corrupt(_) => true, _ => false },
+    match notOle2 { Ole2Corrupt(_) => true, _ => false },
+    match truncated { Ole2Corrupt(_) => true, _ => false },
+    match preflightOle2Doc(cleanDoc) { Ole2Ok(r) => not r.hasTableMarks, _ => false },
+    match preflightOle2Doc(encFibDoc) { Ole2PasswordProtected(_) => true, _ => false },
+    match preflightOle2Doc(encFibDbDoc) { Ole2PasswordProtected(_) => true, _ => false },
+    match preflightOle2Doc(encStreamDoc) { Ole2PasswordProtected(_) => true, _ => false },
+    match preflightOle2Doc(dsDoc) { Ole2PasswordProtected(_) => true, _ => false },
+    match preflightOle2Doc(drmDoc) { Ole2PasswordProtected(_) => true, _ => false },
+    match preflightOle2Doc(tblAsciiDoc) { Ole2Ok(r) => r.hasTableMarks, _ => false },
+    match preflightOle2Doc(tblU16Doc) { Ole2Ok(r) => r.hasTableMarks, _ => false },
+    match preflightOle2Doc(outRangeDoc) { Ole2Ok(r) => not r.hasTableMarks, _ => false }
+  ]
+}
+
+test "ole2 preflight synthetic cases" {
+  not any(\ok. not ok, testPreflightCases())
+}
+
+test "hasTableRowMarks boundary patterns" {
+  let a = fromInts([1, 2, 7, 7, 3]);
+  let b = fromInts([1, 7, 0, 7, 0, 3]);
+  let c = fromInts([1, 7, 0, 65, 0, 7, 0]);
+  hasTableRowMarks(a, 0, 5) && hasTableRowMarks(b, 0, 6) && not hasTableRowMarks(c, 0, 7)
+}

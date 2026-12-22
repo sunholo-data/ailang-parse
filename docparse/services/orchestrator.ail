@@ -968,23 +968,37 @@ func orchXls(filepath: string, opts: ParseOptions) -> Result[ParseOutcome, AIErr
 pure func docLegacyWarning() -> string =
   "Converted from legacy Word .doc (97-2003) via LibreOffice; minor layout or metadata differences from the original binary format may occur"
 
+pure func docLegacyFlattenedTableWarning() -> string =
+  "Legacy .doc source contains table cell markers (0x07) but LibreOffice produced no tables in the converted DOCX; table cells may have been flattened into plain text (known issue with macOS textutil and some third-party .doc writers)"
+
+pure func orchHasTable(blocks: [Block]) -> bool =
+  match blocks {
+    [] => false,
+    b :: rest =>
+      match b {
+        TableBlock(_) => true,
+        SectionBlock(s) => orchHasTable(s.blocks) || orchHasTable(rest),
+        _ => orchHasTable(rest)
+      }
+  }
+
 pure func docLegacyErrorCode(msg: string) -> string =
   if contains(msg, "soffice_unavailable") then "parse_refused"
   else "parse_failed"
 
-func orchDocLegacy(filepath: string, opts: ParseOptions) -> Result[ParseOutcome, AIError] ! {FS, Process} = {
+func orchDocLegacy(filepath: string, opts: ParseOptions) -> Result[ParseOutcome, AIError] ! {FS, Env, Clock, Process} = {
   let _ = mkdirAllResult(embeddedTempDir());
   let contentHash = match readFileBase64(filepath) {
     Ok(b64) => sha256Hex(b64),
     Err(_) => sha256Hex(filepath)
   };
   let tempDocx = "${embeddedTempStem(filepath, contentHash, 0)}.docx";
-  match convertDocToDocx(filepath, tempDocx, opts.projectRoot) {
+  match convertDocToDocx(filepath, tempDocx) {
     Err(msg) => {
       let _ = if fileExists(tempDocx) then removeFile(tempDocx) else ();
       Err(orchParseError(docLegacyErrorCode(msg), "${filepath}: DOC parse failed: ${msg}"))
     },
-    Ok(_) => {
+    Ok(conv) => {
       let parsed = orchWithDocProperties(tempDocx, "zip-office", orchOffice(tempDocx, "docx", opts));
       let _ = if fileExists(tempDocx) then removeFile(tempDocx) else ();
       match parsed {
@@ -992,7 +1006,11 @@ func orchDocLegacy(filepath: string, opts: ParseOptions) -> Result[ParseOutcome,
         Ok(o) => {
           let doc = o.document;
           let renamedDoc = { doc | filename: filepath, format: "doc" };
-          let warns = concat([docLegacyWarning()], o.warnings);
+          let flatWarn =
+            if conv.hasTableMarks && not orchHasTable(doc.blocks)
+            then [docLegacyFlattenedTableWarning()]
+            else [];
+          let warns = concat(concat([docLegacyWarning()], flatWarn), o.warnings);
           let notes = concat(["Converted legacy Word .doc via LibreOffice"], o.notes);
           Ok({ o | document: renamedDoc, warnings: warns, notes: notes })
         }

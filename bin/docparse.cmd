@@ -254,6 +254,7 @@ for %%m in (
     docparse\services\pptx_parser.ail
     docparse\services\xlsx_parser.ail
     docparse\services\xls_backend_external.ail
+    docparse\services\ole2_doc.ail
     docparse\services\doc_backend_external.ail
     docparse\services\direct_ai_parser.ail
     docparse\services\layout_ai.ail
