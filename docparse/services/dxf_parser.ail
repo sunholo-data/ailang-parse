@@ -19,7 +19,7 @@ import std/string (
   length, substring, trim, split, join, contains, startsWith, endsWith,
   toUpper, stringToInt, stringToFloat, compare
 )
-import std/list (map, filter, foldl, reverse, concat, length as listLength)
+import std/list (map, filter, foldl, reverse, concat, take, length as listLength)
 import std/math (round, floatToInt, absInt, absFloat)
 import std/option (Option, Some, None)
 import std/result (Result, Ok, Err)
@@ -78,6 +78,7 @@ type DxfInsert = {
   layer: string,
   x: float,
   y: float,
+  rotation: float,
   hasPos: bool,
   attrs: [DxfAttr]
 }
@@ -128,6 +129,7 @@ type DxfCurEnt = {
   measurement: string,
   x: float,
   y: float,
+  rotation: float,
   hasX: bool,
   hasY: bool,
   x2: float,
@@ -178,7 +180,7 @@ type DxfState = {
 pure func emptyCurEnt() -> DxfCurEnt = {
   kind: "", layer: "0", text: "", textChunks: [], tag: "", blockName: "",
   hasAttrs: false, measurement: "",
-  x: 0.0, y: 0.0, hasX: false, hasY: false,
+  x: 0.0, y: 0.0, rotation: 0.0, hasX: false, hasY: false,
   x2: 0.0, y2: 0.0, hasX2: false, hasY2: false
 }
 
@@ -351,7 +353,7 @@ pure func dxfFlushInsert(st: DxfState, e: DxfCurEnt) -> DxfState {
   let hasP1 = e.hasX && e.hasY;
   let ins = {
     blockName: e.blockName, layer: e.layer,
-    x: e.x, y: e.y, hasPos: hasP1, attrs: []
+    x: e.x, y: e.y, rotation: e.rotation, hasPos: hasP1, attrs: []
   };
   let stats2 = bumpLayerStat(st.layerStats, e.layer, 0, 1, 0, 0, hasP1, e.x, e.y, false, 0.0, 0.0);
   if e.hasAttrs then { st | pendingInsert: Some(ins), layerStats: stats2 }
@@ -398,6 +400,7 @@ pure func applyEntField(e: DxfCurEnt, code: int, val: string) -> DxfCurEnt =
   else if code == 20 then { e | y: parseFloatOr(val, 0.0), hasY: true }
   else if code == 11 || code == 13 then { e | x2: parseFloatOr(val, 0.0), hasX2: true }
   else if code == 21 || code == 23 then { e | y2: parseFloatOr(val, 0.0), hasY2: true }
+  else if code == 50 && e.kind == "INSERT" then { e | rotation: parseFloatOr(val, 0.0) }
   else e
 
 pure func stepHeader(st: DxfState, code: int, val: string) -> DxfState =
@@ -522,8 +525,18 @@ pure func stepLine(st: DxfState, rawLine: string) -> DxfState =
 -- Formatting & sorting helpers
 -- =====================================================================
 
--- Format a coordinate float to at most 2 decimal places without external deps.
-pure func fmtCoord(v: float) -> string {
+-- Format a coordinate or angle float to at most 2 decimal places without external deps.
+pure func fmtCoord(v: float) -> string
+  tests [
+    (0.0, "0"),
+    (-0.001, "0"),
+    (45.0, "45"),
+    (90.5, "90.5"),
+    (-180.0, "-180"),
+    (22.75, "22.75"),
+    (5.05, "5.05")
+  ]
+{
   if absFloat(v) > 1000000000.0 then show(v)
   else {
     let scaled = floatToInt(round(v * 100.0));
@@ -669,7 +682,9 @@ pure func buildInsertsSection(inserts: [DxfInsert], blockTexts: [DxfBlockText]) 
   let attributed = filter(\ins. listLength(ins.attrs) > 0, visibleInserts);
   let unattributed = filter(\ins. listLength(ins.attrs) == 0, visibleInserts);
   let unattrCounts = foldl(\acc ins. bumpUnattr(acc, ins.blockName, ins.layer), [], unattributed);
-  let inner = concat(dxfAttributedTable(attributed), concat(dxfUnattrTable(unattrCounts), dxfStaticTextTable(blockTexts)));
+  let inner = concat(dxfAttributedTable(attributed),
+    concat(dxfUnattrTable(unattrCounts),
+      concat(dxfUnattrInstancesTable(unattributed), dxfStaticTextTable(blockTexts))));
   match inner {
     [] => [],
     _ => [mkSection("drawing-inserts", mkHeading("Block References & Title Block Attributes", 2) :: inner)]
@@ -702,6 +717,38 @@ pure func dxfUnattrTable(unattrCounts: [UnattrCount]) -> [Block] =
         simpleCell(show(u.count))
       ], unattrCounts);
       [mkTableFull(rows, hdrs, "Block Reference Counts")]
+    }
+  }
+
+-- Cap per-instance unattributed INSERT rows so dense drawings do not explode
+-- output size; Block Reference Counts always retains complete totals.
+pure func dxfMaxUnattrInstances() -> int = 500
+
+pure func dxfUnattrInstanceRow(ins: DxfInsert) -> [TableCell] = [
+  simpleCell(ins.blockName),
+  simpleCell(ins.layer),
+  simpleCell(if ins.hasPos then fmtCoord(ins.x) else ""),
+  simpleCell(if ins.hasPos then fmtCoord(ins.y) else ""),
+  simpleCell(fmtCoord(ins.rotation))
+]
+
+pure func dxfUnattrInstancesTable(unattributed: [DxfInsert]) -> [Block] =
+  match unattributed {
+    [] => [],
+    _ => {
+      let cap = dxfMaxUnattrInstances();
+      let total = listLength(unattributed);
+      let shown = if total > cap then take(cap, unattributed) else unattributed;
+      let hdrs = [
+        simpleCell("Block"), simpleCell("Layer"),
+        simpleCell("X"), simpleCell("Y"), simpleCell("Rotation (deg)")
+      ];
+      let rows = map(dxfUnattrInstanceRow, shown);
+      let tbl = mkTableFull(rows, hdrs, "Unattributed Block References");
+      if total > cap then
+        [tbl, mkPara("Showing first ${show(cap)} of ${show(total)} unattributed block references; see Block Reference Counts for complete totals.")]
+      else
+        [tbl]
     }
   }
 

@@ -89,3 +89,105 @@ pure func testDxfPlainTextAndExtents() -> bool
                   "Drawing Extents|(0, 0) .. (40, 25) (from entity points; header extents not set)")
   }
 }
+
+-- Rows of the table with the given caption inside a list of blocks.
+pure func dxfTestTableByCaption(blocks: [Block], caption: string) -> [[string]] =
+  match blocks {
+    [] => [],
+    b :: rest => match b {
+      TableBlock(t) =>
+        if t.caption == caption
+        then map(\r. map(\c. c.text, r), t.rows)
+        else dxfTestTableByCaption(rest, caption),
+      _ => dxfTestTableByCaption(rest, caption)
+    }
+  }
+
+-- Headers of the table with the given caption inside a list of blocks.
+pure func dxfTestTableHeaders(blocks: [Block], caption: string) -> [string] =
+  match blocks {
+    [] => [],
+    b :: rest => match b {
+      TableBlock(t) =>
+        if t.caption == caption
+        then map(\c. c.text, t.headers)
+        else dxfTestTableHeaders(rest, caption),
+      _ => dxfTestTableHeaders(rest, caption)
+    }
+  }
+
+-- INSERT group code 50 (rotation in degrees) is extracted and emitted in a
+-- per-instance table for unattributed inserts, defaulting to 0 when omitted;
+-- attributed inserts and Block Reference Counts remain unchanged.
+pure func testDxfInsertRotationAndPerInstanceTable() -> bool
+  tests [((), true)]
+{
+  let sample = join("\n", [
+    "0", "SECTION", "2", "ENTITIES",
+    "0", "INSERT", "8", "A-TTLB", "2", "TITLEBLOCK", "66", "1", "10", "0.0", "20", "0.0", "50", "90.0",
+    "0", "ATTRIB", "8", "A-TTLB", "2", "SHEET", "1", "M-101",
+    "0", "SEQEND",
+    "0", "INSERT", "8", "M-VALVE", "2", "GATE_VALVE", "10", "10.0", "20", "20.5", "50", "45",
+    "0", "INSERT", "8", "M-VALVE", "2", "GATE_VALVE", "10", "30.0", "20", "40.0", "50", "90.5",
+    "0", "INSERT", "8", "M-VALVE", "2", "CHECK_VALVE", "10", "50.0", "20", "60.0", "50", "-180",
+    "0", "INSERT", "8", "M-PIPE", "2", "PUMP", "10", "70.0", "20", "80.0",
+    "0", "INSERT", "8", "M-PIPE", "2", "NO_POS_BLK", "50", "15.25",
+    "0", "INSERT", "8", "M-PIPE", "2", "*U1", "10", "1.0", "20", "2.0", "50", "30",
+    "0", "ENDSEC", "0", "EOF"
+  ]);
+  match parseDxf(sample) {
+    Err(_) => false,
+    Ok(res) => {
+      let sec = dxfTestSection(res.blocks, "drawing-inserts");
+      dxfTestTableHeaders(sec, "Attributed Block References")
+        == ["Block", "Layer", "Position (X, Y)", "Attributes"]
+      && dxfTestTableByCaption(sec, "Attributed Block References")
+        == [["TITLEBLOCK", "A-TTLB", "(0, 0)", "SHEET=M-101"]]
+      && dxfTestTableHeaders(sec, "Block Reference Counts")
+        == ["Block", "Layer", "Count"]
+      && dxfTestTableByCaption(sec, "Block Reference Counts")
+        == [
+          ["GATE_VALVE", "M-VALVE", "2"],
+          ["CHECK_VALVE", "M-VALVE", "1"],
+          ["PUMP", "M-PIPE", "1"],
+          ["NO_POS_BLK", "M-PIPE", "1"]
+        ]
+      && dxfTestTableHeaders(sec, "Unattributed Block References")
+        == ["Block", "Layer", "X", "Y", "Rotation (deg)"]
+      && dxfTestTableByCaption(sec, "Unattributed Block References")
+        == [
+          ["GATE_VALVE", "M-VALVE", "10", "20.5", "45"],
+          ["GATE_VALVE", "M-VALVE", "30", "40", "90.5"],
+          ["CHECK_VALVE", "M-VALVE", "50", "60", "-180"],
+          ["PUMP", "M-PIPE", "70", "80", "0"],
+          ["NO_POS_BLK", "M-PIPE", "", "", "15.25"]
+        ]
+    }
+  }
+}
+
+pure func mkRepeatInserts(n: int, acc: [string]) -> [string] =
+  if n <= 0 then acc
+  else mkRepeatInserts(n - 1,
+    "0" :: "INSERT" :: "8" :: "BOLTS" :: "2" :: "M10" :: "10" :: show(n) :: "20" :: "0" :: "50" :: "45" :: acc)
+
+-- Dense drawings cap Unattributed Block References at 500 rows with a note,
+-- while Block Reference Counts still reports the full total (505).
+pure func testDxfUnattrInstancesCap() -> bool
+  tests [((), true)]
+{
+  let body = concat(["0", "SECTION", "2", "ENTITIES"],
+    concat(mkRepeatInserts(505, []), ["0", "ENDSEC", "0", "EOF"]));
+  match parseDxf(join("\n", body)) {
+    Err(_) => false,
+    Ok(res) => {
+      let sec = dxfTestSection(res.blocks, "drawing-inserts");
+      let rows = dxfTestTableByCaption(sec, "Unattributed Block References");
+      let counts = dxfTestTableByCaption(sec, "Block Reference Counts");
+      let txt = join("\n", dxfTestLines(sec));
+      listLength(rows) == 500
+      && counts == [["M10", "BOLTS", "505"]]
+      && contains(txt, "Showing first 500 of 505 unattributed block references")
+    }
+  }
+}
