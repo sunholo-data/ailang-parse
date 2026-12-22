@@ -456,7 +456,8 @@ pure func walkOneBlock(
         kv("style", js(b.style)),
         kv("level", jnum(intToFloat(b.level)))
       ];
-      let fields = if listLength(b.runs) > 0 then concat(base, [kv("runs", ja(caRunsToJson(b.runs)))]) else base;
+      let withRuns = if listLength(b.runs) > 0 then concat(base, [kv("runs", ja(caRunsToJson(b.runs)))]) else base;
+      let fields = if listLength(b.bookmarks) > 0 then concat(withRuns, [kv("bookmarks", ja(caStringsToJson(b.bookmarks)))]) else withRuns;
       (st2, cnt1, ReadyJson(jo(fields)), ctx)
     },
     HeadingBlock(b) => {
@@ -476,7 +477,8 @@ pure func walkOneBlock(
         kv("text", js(b.text)),
         kv("level", jnum(intToFloat(b.level)))
       ];
-      let fields = if listLength(b.runs) > 0 then concat(base, [kv("runs", ja(caRunsToJson(b.runs)))]) else base;
+      let withRuns = if listLength(b.runs) > 0 then concat(base, [kv("runs", ja(caRunsToJson(b.runs)))]) else base;
+      let fields = if listLength(b.bookmarks) > 0 then concat(withRuns, [kv("bookmarks", ja(caStringsToJson(b.bookmarks)))]) else withRuns;
       (st2, cnt1, ReadyJson(jo(fields)), ctx)
     },
     TableBlock(b) => {
@@ -819,7 +821,8 @@ pure func caRunFields(r: InlineRun) -> [{key: string, value: Json}] {
   let w5 = if r.code then concat(w4, [kv("code", jb(true))]) else w4;
   let w6 = if length(r.vertAlign) > 0 then concat(w5, [kv("vertAlign", js(r.vertAlign))]) else w5;
   let w7 = if length(r.color) > 0 then concat(w6, [kv("color", js(r.color))]) else w6;
-  if length(r.href) > 0 then concat(w7, [kv("href", js(r.href))]) else w7
+  let w8 = if length(r.highlight) > 0 then concat(w7, [kv("highlight", js(r.highlight))]) else w7;
+  if length(r.href) > 0 then concat(w8, [kv("href", js(r.href))]) else w8
 }
 
 pure func caMediaTailOrdered(descKey: string, descText: string, data: string, mime: string) -> [{key: string, value: Json}] {
@@ -881,8 +884,8 @@ pure func testPlainTextAndOffsets(dummy: int) -> bool
   tests [(0, true)]
 {
   let blocks = [
-    HeadingBlock({text: "Title — café", level: 1, runs: []}),
-    TextBlock({text: "Hello naïve world.", level: 0, style: "normal", runs: []}),
+    HeadingBlock({text: "Title — café", level: 1, runs: [], bookmarks: []}),
+    TextBlock({text: "Hello naïve world.", level: 0, style: "normal", runs: [], bookmarks: []}),
     ListBlock({items: ["First", "Second"], ordered: false, itemRuns: [], itemLevels: []})
   ];
   let doc = {
@@ -905,8 +908,8 @@ pure func testCommentAnchorResolution(dummy: int) -> bool
   tests [(0, true)]
 {
   let blocks = [
-    SectionBlock({kind: "header", name: "", blocks: [TextBlock({text: "Header", style: "normal", level: 0, runs: []})]}),
-    TextBlock({text: "Clause alpha beta gamma.", style: "normal", level: 0, runs: []}),
+    SectionBlock({kind: "header", name: "", blocks: [TextBlock({text: "Header", style: "normal", level: 0, runs: [], bookmarks: []})]}),
+    TextBlock({text: "Clause alpha beta gamma.", style: "normal", level: 0, runs: [], bookmarks: []}),
     SectionBlock({kind: "comment", name: "", blocks: [
       CommentBlock({
         id: "7", author: "Alice", date: "2026-01-01", text: "Check beta",

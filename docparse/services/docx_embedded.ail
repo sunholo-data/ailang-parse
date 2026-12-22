@@ -7,7 +7,7 @@ import docparse/types/document (Block, SectionBlock, TextBlock, mkText, mkNamedS
 import docparse/services/zip_extract (readZipEntry)
 import docparse/services/embedded_doc (embeddedReadEntry, embeddedWithTempFile, embeddedReadProblem, embeddedExt, embeddedNote, EmbeddedRead, EmbeddedMissing, EmbeddedBytes)
 import docparse/services/pptx_extras (parsePptxChartXml, pptxPartRelsPath, pptxResolvePartTarget, pptxEmbeddedPackageTargets, pptxEmbeddedName)
-import docparse/services/docx_parser (parseDocxWithComments, docxParseRels, processBodyChildren)
+import docparse/services/docx_parser (parseDocxWithComments, parseDocxBodyWarned, docxParseRels, processBodyChildren)
 import std/xml (parseLenient, getChildren)
 import std/map (empty as emptyMap)
 import docparse/services/xlsx_parser (parseXlsxWithWarnings)
@@ -46,6 +46,13 @@ export pure func docxEmbeddedPerDocCap() -> int = 64
 -- parseDocxWithComments, with every embedded object resolved in place.
 export func parseDocxWithEmbedded(filepath: string) -> [Block] ! {FS} =
   docxEmbParse(filepath, 0)
+
+-- Same as parseDocxWithEmbedded, keeping the body parse's approximation warnings.
+export func parseDocxWithEmbeddedWarned(filepath: string) -> { blocks: [Block], warnings: [string] } ! {FS} {
+  let parsed = parseDocxBodyWarned(filepath);
+  { blocks: docxEmbFillList(filepath, 0, parsed.blocks, 0).blocks,
+    warnings: parsed.warnings }
+}
 
 func docxEmbParse(filepath: string, depth: int) -> [Block] ! {FS} =
   docxEmbFillList(filepath, depth, parseDocxWithComments(filepath), 0).blocks
