@@ -9,6 +9,21 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.77.0](https://github.com/sunholo-data/ailang-parse/compare/v0.76.0...v0.77.0) — 2026-12-22
+
+**Requires AILANG >= 1.3.0.** Hardened legacy Word `.doc` (Word 97–2003 OLE2) support with content-sniffing for disguised RTF/HTML/DOCX `.doc` files and an optional isolated LibreOffice adapter feeding the full `docx_parser` pipeline.
+
+### Added
+- **Content-sniffing disguised `.doc` files (`docparse/services/format_router.ail`):**
+  - `.doc` files that are actually RTF (`{\rtf`, e.g. macOS `textutil`), HTML (`<!DOCTYPE`/`<html`), or OOXML ZIP (`PK\x03\x04`) are sniffed and routed directly to native pure-AILANG parsers with zero LibreOffice dependency.
+- **Hardened legacy Word `.doc` external adapter (`assets/doc_backends/adapter.py`, `docparse/services/doc_backend_external.ail`):**
+  - Pure-Python OLE2 CFB + WordDocument FIB pre-flight validation rejects password-protected/encrypted (`password_protected`) and truncated/damaged (`corrupt_file`) `.doc` files cleanly before invoking LibreOffice.
+  - Runs headless `soffice` in a throwaway profile with macros (`MacroSecurityLevel=3`, `DisableMacrosExecution=true`) and external link updates (`UpdateLinks=0`) disabled, completely scrubbed environment (zero inherited secrets/credentials), process-group `SIGKILL` timeout (`DOCPARSE_DOC_TIMEOUT`, default 30s), and ZIP/`word/document.xml` output verification.
+  - Wired into `orchestrator.ail` (`parseDocument`, keeping `parseDocumentPure` pure `{FS}`), restoring `filename` and `format: "doc"`, preserving OOXML `word/*.xml` citation anchor paths in `citation_anchors.ail`, cleaning up temp `.docx` files on Ok/Err, and emitting a `"Converted from legacy Word .doc (97-2003) via LibreOffice"` warning.
+  - Verified against 6 real Apache-2.0 MS Word-authored `.doc` fixtures (`tests/test_doc_legacy.sh`, 14/14 PASS) covering tables, comments, tracked changes, footnotes/endnotes, headers/footers, password-protected files, damaged files, disguised RTF/HTML/DOCX, missing `soffice`, and scrubbed env isolation.
+
+---
+
 ## [v0.76.0](https://github.com/sunholo-data/ailang-parse/compare/v0.75.0...v0.76.0) — 2026-12-22
 
 **Requires AILANG >= 1.3.0.** DOCX run highlights, block bookmarks, footnote/endnote reference runs & exact approximation warnings, XLSX shared/array/typed-cache formula fidelity, multi-table single-sheet XLSX export (`## Sheet:`), and DXF `INSERT` rotation + unattributed per-instance tables (`#190`, `#240`, `#241`).
