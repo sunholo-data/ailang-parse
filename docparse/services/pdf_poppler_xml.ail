@@ -1,0 +1,1532 @@
+module docparse/services/pdf_poppler_xml
+
+-- Pure XML parsing, styling, and geometry helpers for the poppler PDF layout
+-- backend (port of assets/pdf_backends/adapter.py _pp_* helpers).
+--
+-- Keeps all pure XML/text/geometry logic separate from block assembly and
+-- subprocess orchestration in docparse/services/pdf_poppler_layout.
+
+import std/list (map, filter, foldl, reverse, sortBy, any, all, length as listLength, range, zip, nthOr, flatMap)
+import std/map (empty as mapEmpty, insert as mapInsert, lookup as mapLookup, toList as mapToList)
+import std/math (round, floatToInt, absFloat, intToFloat)
+import std/option (Option, Some, None, getOrElse)
+import std/string (
+  length, substring, find, contains, startsWith, endsWith,
+  trim, toLower, toUpper, split, join, words as strWords,
+  charAt, charCode, foldChars, compare, stringToInt, stringToFloat,
+  replaceMany
+)
+import std/xml (
+  XmlNode, parseLenient, findAll, findFirst,
+  getTag, getAttr, getText, getChildren, nodeKind, KindElement, KindText
+)
+import docparse/types/document (InlineRun, plainRun, TableCell, simpleCell, Block, mkTable)
+import docparse/services/pdf_furniture (pdfFurnitureKey)
+
+-- =====================================================================
+-- Constants (matching assets/pdf_backends/adapter.py)
+-- =====================================================================
+
+export pure func ppMargin() -> float = 0.09
+export pure func ppHeadingRatio() -> float = 1.15
+export pure func ppBoldHeadingRatio() -> float = 1.05
+export pure func ppColumnMinLines() -> int = 8
+export pure func ppImageMinPt() -> float = 24.0
+export pure func ppImageBudget() -> int = 6000000
+export pure func ppDiagramCoverage() -> float = 0.04
+export pure func ppDiagramShort() -> float = 0.6
+
+-- =====================================================================
+-- Core data types
+-- =====================================================================
+
+export type PpWord = {
+  x0: float,
+  y0: float,
+  x1: float,
+  y1: float,
+  text: string,
+  smallCaps: bool,
+  size: float,
+  bold: bool,
+  italic: bool,
+  href: string
+}
+
+export type PpLine = {
+  lid: int,
+  x0: float,
+  y0: float,
+  x1: float,
+  y1: float,
+  words: [PpWord]
+}
+
+export type PpPage = {
+  w: float,
+  h: float,
+  lines: [PpLine],
+  groups: [[PpLine]]
+}
+
+export type PpHtmlRun = {
+  x0: float,
+  y0: float,
+  x1: float,
+  y1: float,
+  size: float,
+  bold: bool,
+  italic: bool,
+  href: string
+}
+
+export type PpHtmlImage = {
+  x0: float,
+  y0: float,
+  x1: float,
+  y1: float,
+  src: string
+}
+
+export type PpHtmlPage = {
+  h: float,
+  runs: [PpHtmlRun],
+  images: [PpHtmlImage]
+}
+
+export type PpBodyImage = {
+  y0: float,
+  w: float,
+  h: float,
+  src: string
+}
+
+export type PpBullet = {
+  ordered: bool,
+  content: [PpLine]
+}
+
+export type PpTableRead
+  = PpReadTable(Block)
+  | PpReadColumns([string])
+
+export type PpFurniture = {
+  headers: Map[string, bool],
+  footers: Map[string, bool]
+}
+
+export type PpFontSpec = {
+  size: float,
+  bold: bool,
+  italic: bool
+}
+
+-- =====================================================================
+-- Small numeric / string helpers
+-- =====================================================================
+
+export pure func ppMinFloat(a: float, b: float) -> float = if a < b then a else b
+export pure func ppMaxFloat(a: float, b: float) -> float = if a > b then a else b
+export pure func ppMinInt(a: int, b: int) -> int = if a < b then a else b
+export pure func ppMaxInt(a: int, b: int) -> int = if a > b then a else b
+
+export pure func ppRound1(v: float) -> float =
+  round(v * 10.0) / 10.0
+
+export pure func ppRoundInt(v: float) -> int =
+  floatToInt(round(v))
+
+export pure func ppParseFloat(s: string) -> float =
+  match stringToFloat(trim(s)) {
+    Some(v) => v,
+    None => match stringToInt(trim(s)) {
+      Some(n) => intToFloat(n),
+      None => 0.0
+    }
+  }
+
+export pure func ppParseAttrFloat(node: XmlNode, name: string) -> float =
+  match getAttr(node, name) {
+    Some(s) => ppParseFloat(s),
+    None => 0.0
+  }
+
+export pure func ppParseAttrStr(node: XmlNode, name: string) -> string =
+  getOrElse(getAttr(node, name), "")
+
+export pure func ppIsDigit(c: string) -> bool =
+  let cp = charCode(c) in cp >= 48 && cp <= 57
+
+export pure func ppIsHexDigit(c: string) -> bool =
+  let cp = charCode(c) in
+  (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 70) || (cp >= 97 && cp <= 102)
+
+pure func ppHexVal(c: string) -> int =
+  let cp = charCode(c) in
+  if cp >= 48 && cp <= 57 then cp - 48
+  else if cp >= 65 && cp <= 70 then cp - 55
+  else cp - 87
+
+-- Letter test matching ASCII + Latin-1/Extended + Greek + Cyrillic letters
+-- (excludes digits, punctuation, math symbols, arrows, bullets).
+export pure func ppIsLetter(c: string) -> bool =
+  let cp = charCode(c) in
+  (cp >= 65 && cp <= 90) ||
+  (cp >= 97 && cp <= 122) ||
+  (cp >= 192 && cp <= 687 && cp != 215 && cp != 247) ||
+  (cp >= 880 && cp <= 1023) ||
+  (cp >= 1024 && cp <= 1279) ||
+  (cp >= 7680 && cp <= 7935)
+
+export pure func ppIsWordChar(c: string) -> bool =
+  ppIsLetter(c) || ppIsDigit(c) || c == "_"
+
+export pure func ppIsAllLetters(s: string) -> bool =
+  length(s) > 0 && foldChars(\ok c. ok && ppIsLetter(c), true, s)
+
+export pure func ppHasLetter(s: string) -> bool =
+  foldChars(\ok c. ok || ppIsLetter(c), false, s)
+
+-- Mirrors Python regex r"[^\W\d_]{3}": at least 3 consecutive letters.
+export pure func ppHasThreeLetters(s: string) -> bool
+  tests [
+    ("Overview", true),
+    ("1. A", false),
+    ("x 1 y 2", false),
+    ("III", true),
+    ("ab1cd", false),
+    ("", false)
+  ]
+{
+  let st = foldChars(\p c.
+    if p.found then p
+    else if ppIsLetter(c) then
+      let n = p.run + 1 in
+      {run: n, found: n >= 3}
+    else {run: 0, found: false},
+    {run: 0, found: false},
+    s
+  );
+  st.found
+}
+
+export pure func ppCountLetters(s: string) -> int =
+  foldChars(\n c. if ppIsLetter(c) then n + 1 else n, 0, s)
+
+export pure func ppIsSpace(c: string) -> bool =
+  c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\u{c}"
+
+-- =====================================================================
+-- Last-index substring search & XML cleaning
+-- =====================================================================
+
+export pure func ppLastFind(haystack: string, needle: string) -> int =
+  ppLastFindStep(haystack, needle, 0, -1)
+
+pure func ppLastFindStep(haystack: string, needle: string, pos: int, last: int) -> int =
+  let hlen = length(haystack) in
+  let nlen = length(needle) in
+  if nlen == 0 || pos + nlen > hlen then last
+  else
+    let rel = find(substring(haystack, pos, hlen), needle) in
+    if rel < 0 then last
+    else
+      let absPos = pos + rel in
+      ppLastFindStep(haystack, needle, absPos + 1, absPos)
+
+-- Strip XML 1.0 forbidden raw control characters (0x00-0x08, 0x0B, 0x0C,
+-- 0x0E-0x1F, 0xFFFE, 0xFFFF) and forbidden numeric character references
+-- (&#0;..&#31; except 9, 10, 13; plus hex equivalents).
+-- Uses compiled replaceMany for raw control chars and splits on "&#" so only
+-- numeric references are scanned (O(n) fast path on large multi-page XML).
+export pure func ppXmlClean(xmlText: string) -> string
+  tests [
+    ("a&#9;b&#10;c&#13;d&#32;e&#x41;f&#100;g&amp;h\ti", "a&#9;b&#10;c&#13;d&#32;e&#x41;f&#100;g&amp;h\ti"),
+    ("ok&#1;bad&#x1F;end&#031;!", "okbadend!"),
+    ("x\u{2}y\u{c}z", "xyz"),
+    ("", "")
+  ]
+{
+  if length(xmlText) == 0 then ""
+  else
+    let noCtrl = replaceMany(xmlText, [
+      ("\u{0}", ""), ("\u{1}", ""), ("\u{2}", ""), ("\u{3}", ""), ("\u{4}", ""),
+      ("\u{5}", ""), ("\u{6}", ""), ("\u{7}", ""), ("\u{8}", ""),
+      ("\u{b}", ""), ("\u{c}", ""),
+      ("\u{e}", ""), ("\u{f}", ""), ("\u{10}", ""), ("\u{11}", ""), ("\u{12}", ""),
+      ("\u{13}", ""), ("\u{14}", ""), ("\u{15}", ""), ("\u{16}", ""), ("\u{17}", ""),
+      ("\u{18}", ""), ("\u{19}", ""), ("\u{1a}", ""), ("\u{1b}", ""), ("\u{1c}", ""),
+      ("\u{1d}", ""), ("\u{1e}", ""), ("\u{1f}", ""),
+      ("\u{fffe}", ""), ("\u{ffff}", "")
+    ]) in
+    if not contains(noCtrl, "&#") then noCtrl
+    else
+      match split(noCtrl, "&#") {
+        [] => "",
+        first :: rest =>
+          join("", first :: map(ppCleanNumericRefChunk, rest))
+      }
+}
+
+pure func ppCleanNumericRefChunk(chunk: string) -> string = {
+  let n = length(chunk);
+  if n < 2 then "&#${chunk}"
+  else
+    let c0 = charAt(chunk, 0) in
+    let badEnd = if c0 == "x" || c0 == "X"
+                 then ppParseBadHexRef(chunk, n, 1, 0, 0)
+                 else ppParseBadDecRef(chunk, n, 0, 0, 0) in
+    if badEnd > 0 then substring(chunk, badEnd, n)
+    else "&#${chunk}"
+}
+
+pure func ppIsBadXmlCp(cp: int) -> bool =
+  (cp >= 0 && cp <= 8) || cp == 11 || cp == 12 ||
+  (cp >= 14 && cp <= 31) || cp == 65534 || cp == 65535
+
+pure func ppParseBadDecRef(xmlText: string, n: int, j: int, acc: int, digits: int) -> int =
+  if j >= n then -1
+  else
+    let c = charAt(xmlText, j) in
+    if c == ";" then
+      if digits > 0 && ppIsBadXmlCp(acc) then j + 1 else -1
+    else if ppIsDigit(c) then
+      let nextAcc = if acc > 1114112 then acc else acc * 10 + (charCode(c) - 48) in
+      ppParseBadDecRef(xmlText, n, j + 1, nextAcc, digits + 1)
+    else -1
+
+pure func ppParseBadHexRef(xmlText: string, n: int, j: int, acc: int, digits: int) -> int =
+  if j >= n then -1
+  else
+    let c = charAt(xmlText, j) in
+    if c == ";" then
+      if digits > 0 && ppIsBadXmlCp(acc) then j + 1 else -1
+    else if ppIsHexDigit(c) then
+      let nextAcc = if acc > 1114112 then acc else acc * 16 + ppHexVal(c) in
+      ppParseBadHexRef(xmlText, n, j + 1, nextAcc, digits + 1)
+    else -1
+
+-- Strip the first `\sxmlns="[^"]+"` attribute (matching adapter.py _pp_strip_ns).
+export pure func ppStripNs(xmlText: string) -> string
+  tests [
+    ("<doc xmlns=\"http://example.com\"><page/></doc>", "<doc><page/></doc>"),
+    ("<doc><page/></doc>", "<doc><page/></doc>")
+  ]
+{
+  let idx = find(xmlText, "xmlns=\"");
+  if idx <= 0 then xmlText
+  else if not ppIsSpace(charAt(xmlText, idx - 1)) then xmlText
+  else
+    let valStart = idx + 7 in
+    let rest = substring(xmlText, valStart, length(xmlText)) in
+    let q = find(rest, "\"") in
+    if q < 0 then xmlText
+    else
+      let prefix = substring(xmlText, 0, idx - 1) in
+      let suffix = substring(xmlText, valStart + q + 1, length(xmlText)) in
+      "${prefix}${suffix}"
+}
+
+-- =====================================================================
+-- Furniture key & heading key
+-- =====================================================================
+
+-- Reuse pdf_furniture's exact normalisation so both sides match 1:1.
+export pure func ppKey(text: string) -> string
+  tests [
+    ("Holosun ApS · CVR 44 324687 · ailang.sunholo.com", "holosun aps · cvr # · ailang.sunholo.com"),
+    ("Page 3 of 12", "page # of #")
+  ]
+{
+  pdfFurnitureKey(text)
+}
+
+-- Lower-case letters & digits only, with leading digits stripped.
+export pure func ppHeadingKey(text: string) -> string
+  tests [
+    ("1.2 Method!", "method"),
+    ("2 Scope", "scope"),
+    ("3.2 Causal Convolutions", "causalconvolutions"),
+    ("", "")
+  ]
+{
+  let alnum = join("", reverse(foldChars(\acc c.
+    if ppIsLetter(c) || ppIsDigit(c) then c :: acc else acc,
+    [],
+    toLower(text)
+  )));
+  let n = length(alnum);
+  let start = ppSkipLeadingDigits(alnum, n, 0);
+  substring(alnum, start, n)
+}
+
+pure func ppSkipLeadingDigits(s: string, n: int, i: int) -> int =
+  if i >= n then i
+  else if ppIsDigit(charAt(s, i)) then ppSkipLeadingDigits(s, n, i + 1)
+  else i
+
+-- =====================================================================
+-- PUA symbol-font translation
+-- =====================================================================
+
+export pure func ppTranslatePua(s: string) -> string =
+  replaceMany(s, [
+    ("\u{f0e0}", "→"),
+    ("\u{f0e8}", "→"),
+    ("\u{f0b7}", "•"),
+    ("\u{f0a7}", "▪"),
+    ("\u{f0d8}", "➢"),
+    ("\u{f0fc}", "✓")
+  ])
+
+-- =====================================================================
+-- Small-caps joining
+-- =====================================================================
+
+export pure func ppJoinSmallCaps(words: [PpWord]) -> [PpWord] =
+  reverse(ppJoinSmallCapsLoop(words, []))
+
+pure func ppJoinSmallCapsLoop(words: [PpWord], acc: [PpWord]) -> [PpWord] =
+  match words {
+    [] => acc,
+    w :: rest =>
+      match acc {
+        [] => ppJoinSmallCapsLoop(rest, [w]),
+        prev :: tail =>
+          if w.x0 - prev.x1 <= 1.0 &&
+             w.x0 >= prev.x1 - 1.0 &&
+             ppIsAllLetters(prev.text) &&
+             toUpper(prev.text) == prev.text &&
+             length(prev.text) <= 2 &&
+             not prev.smallCaps &&
+             length(w.text) > 0 &&
+             ppIsLetter(charAt(w.text, 0)) &&
+             toUpper(w.text) == w.text &&
+             (w.y1 - w.y0) < 0.93 * (prev.y1 - prev.y0)
+          then
+            let merged: PpWord = {
+              x0: prev.x0,
+              y0: ppMinFloat(prev.y0, w.y0),
+              x1: w.x1,
+              y1: ppMaxFloat(prev.y1, w.y1),
+              text: "${prev.text}${w.text}",
+              smallCaps: true,
+              size: prev.size,
+              bold: prev.bold,
+              italic: prev.italic,
+              href: prev.href
+            } in
+            ppJoinSmallCapsLoop(rest, merged :: tail)
+          else
+            ppJoinSmallCapsLoop(rest, w :: acc)
+      }
+  }
+
+-- =====================================================================
+-- XML text extraction helpers
+-- =====================================================================
+
+pure func ppNodeText(node: XmlNode) -> string =
+  match nodeKind(node) {
+    KindText => getText(node),
+    KindElement => join("", map(ppNodeText, getChildren(node))),
+    _ => ""
+  }
+
+pure func ppIterTagText(node: XmlNode, tag: string) -> string =
+  match nodeKind(node) {
+    KindElement =>
+      let children = getChildren(node) in
+      if getTag(node) == tag then ppNodeText(node)
+      else join("", map(\c. ppIterTagText(c, tag), children)),
+    _ => ""
+  }
+
+pure func ppFirstHref(node: XmlNode) -> string =
+  match nodeKind(node) {
+    KindElement =>
+      if getTag(node) == "a" then
+        let h = ppParseAttrStr(node, "href") in
+        if length(h) > 0 then h else ppFirstHrefList(getChildren(node))
+      else ppFirstHrefList(getChildren(node)),
+    _ => ""
+  }
+
+pure func ppFirstHrefList(nodes: [XmlNode]) -> string =
+  match nodes {
+    [] => "",
+    n :: rest =>
+      let h = ppFirstHref(n) in
+      if length(h) > 0 then h else ppFirstHrefList(rest)
+  }
+
+-- =====================================================================
+-- Bold font family matcher
+-- =====================================================================
+
+export pure func ppIsBoldFamily(family: string) -> bool
+  tests [
+    ("WMCLTX+CMBX10", true),
+    ("MBSETQ+NimbusRomNo9L-Medi", true),
+    ("Arial-BoldMT", true),
+    ("Helvetica-Bd", true),
+    ("Foo-CMSSBX10", true),
+    ("Bar_bdital", true),
+    ("DGPCYE+CMR10", false),
+    ("ULKTDC+NimbusRomNo9L-Regu", false),
+    ("Roboto-Medium", false),
+    ("CMMI9", false)
+  ]
+{
+  let f = toLower(family);
+  contains(f, "bold") || contains(f, "black") || contains(f, "heavy") ||
+  contains(f, "demi") || contains(f, "cmbx") || contains(f, "cmssbx") ||
+  endsWith(f, "-medi") || endsWith(f, "-mediital") ||
+  endsWith(f, "-bd") || endsWith(f, "_bd") ||
+  endsWith(f, "-bdital") || endsWith(f, "-bdit") ||
+  endsWith(f, "_bdital") || endsWith(f, "_bdit")
+}
+
+-- =====================================================================
+-- Parse pdftotext -bbox-layout XML
+-- =====================================================================
+
+export pure func ppParseBbox(xmlText: string) -> [PpPage] {
+  let start = find(xmlText, "<doc");
+  if start < 0 then []
+  else
+    let endIdx = ppLastFind(xmlText, "</doc>");
+    if endIdx < start then []
+    else
+      let body = substring(xmlText, start, endIdx + 6) in
+      let cleaned = ppXmlClean(ppStripNs(body)) in
+      match parseLenient(cleaned) {
+        Err(_) => [],
+        Ok(root) =>
+          let pageNodes = findAll(root, "page") in
+          let st = foldl(\acc pn. ppParseBboxPage(acc, pn), {nextId: 0, pages: []}, pageNodes) in
+          reverse(st.pages)
+      }
+}
+
+type PpBboxAcc = { nextId: int, pages: [PpPage] }
+type PpLineAcc = { nextId: int, lines: [PpLine] }
+
+pure func ppParseBboxPage(acc: PpBboxAcc, pageNode: XmlNode) -> PpBboxAcc = {
+  let pw = ppParseAttrFloat(pageNode, "width");
+  let ph = ppParseAttrFloat(pageNode, "height");
+  let lineNodes = findAll(pageNode, "line");
+  let lst = foldl(\la ln. ppParseBboxLine(la, ln), {nextId: acc.nextId, lines: []}, lineNodes);
+  let lines = reverse(lst.lines);
+  let page: PpPage = {w: pw, h: ph, lines: lines, groups: []};
+  {nextId: lst.nextId, pages: page :: acc.pages}
+}
+
+pure func ppParseBboxLine(acc: PpLineAcc, lineNode: XmlNode) -> PpLineAcc = {
+  let wordNodes = findAll(lineNode, "word");
+  let rawWords = reverse(foldl(\ws wn.
+    let txt = ppNodeText(wn) in
+    if length(trim(txt)) == 0 then ws
+    else {
+      x0: ppParseAttrFloat(wn, "xMin"),
+      y0: ppParseAttrFloat(wn, "yMin"),
+      x1: ppParseAttrFloat(wn, "xMax"),
+      y1: ppParseAttrFloat(wn, "yMax"),
+      text: txt,
+      smallCaps: false,
+      size: 0.0,
+      bold: false,
+      italic: false,
+      href: ""
+    } :: ws,
+    [],
+    wordNodes
+  ));
+  let joined = ppJoinSmallCaps(rawWords);
+  match joined {
+    [] => acc,
+    first :: rest =>
+      let bx0 = foldl(\m w. ppMinFloat(m, w.x0), first.x0, rest) in
+      let by0 = foldl(\m w. ppMinFloat(m, w.y0), first.y0, rest) in
+      let bx1 = foldl(\m w. ppMaxFloat(m, w.x1), first.x1, rest) in
+      let by1 = foldl(\m w. ppMaxFloat(m, w.y1), first.y1, rest) in
+      let line: PpLine = {lid: acc.nextId, x0: bx0, y0: by0, x1: bx1, y1: by1, words: joined} in
+      {nextId: acc.nextId + 1, lines: line :: acc.lines}
+  }
+}
+
+-- =====================================================================
+-- Parse pdftohtml -xml (styles, runs, images, outline)
+-- =====================================================================
+
+pure func ppSlicePdf2Xml(xmlText: string) -> string =
+  if length(xmlText) == 0 then ""
+  else
+    let start = find(xmlText, "<pdf2xml") in
+    if start < 0 then ""
+    else ppXmlClean(substring(xmlText, start, length(xmlText)))
+
+export pure func ppParseHtml(xmlText: string) -> [PpHtmlPage] {
+  let sliced = ppSlicePdf2Xml(xmlText);
+  if length(sliced) == 0 then []
+  else match parseLenient(sliced) {
+    Err(_) => [],
+    Ok(root) =>
+      let pageNodes = findAll(root, "page") in
+      let st = foldl(\acc pn. ppParseHtmlPage(acc, pn), {fonts: mapEmpty(), pages: []}, pageNodes) in
+      reverse(st.pages)
+  }
+}
+
+type PpHtmlAcc = { fonts: Map[string, PpFontSpec], pages: [PpHtmlPage] }
+
+pure func ppParseHtmlPage(acc: PpHtmlAcc, pageNode: XmlNode) -> PpHtmlAcc = {
+  let fonts1 = foldl(\fm spec.
+    let id = ppParseAttrStr(spec, "id") in
+    let fam = toLower(ppParseAttrStr(spec, "family")) in
+    let fspec: PpFontSpec = {
+      size: ppParseAttrFloat(spec, "size"),
+      bold: ppIsBoldFamily(fam),
+      italic: contains(fam, "italic") || contains(fam, "oblique")
+    } in
+    mapInsert(fm, id, fspec),
+    acc.fonts,
+    findAll(pageNode, "fontspec")
+  );
+  let runs = reverse(foldl(\rs tnode.
+    let fid = ppParseAttrStr(tnode, "font") in
+    let font = match mapLookup(fonts1, fid) {
+      Some(fs) => fs,
+      None => {size: 0.0, bold: false, italic: false}
+    } in
+    let full = trim(ppNodeText(tnode)) in
+    let boldTxt = trim(ppIterTagText(tnode, "b")) in
+    let italTxt = trim(ppIterTagText(tnode, "i")) in
+    let rawHref = ppFirstHref(tnode) in
+    let href = if startsWith(rawHref, "http://") || startsWith(rawHref, "https://") || startsWith(rawHref, "mailto:")
+               then rawHref else "" in
+    let x0 = ppParseAttrFloat(tnode, "left") in
+    let y0 = ppParseAttrFloat(tnode, "top") in
+    let run: PpHtmlRun = {
+      x0: x0,
+      y0: y0,
+      x1: x0 + ppParseAttrFloat(tnode, "width"),
+      y1: y0 + ppParseAttrFloat(tnode, "height"),
+      size: font.size,
+      bold: font.bold || (length(full) > 0 && boldTxt == full),
+      italic: font.italic || (length(full) > 0 && italTxt == full),
+      href: href
+    } in
+    run :: rs,
+    [],
+    findAll(pageNode, "text")
+  ));
+  let images = reverse(foldl(\ims imNode.
+    let x0 = ppParseAttrFloat(imNode, "left") in
+    let y0 = ppParseAttrFloat(imNode, "top") in
+    let im: PpHtmlImage = {
+      x0: x0,
+      y0: y0,
+      x1: x0 + ppParseAttrFloat(imNode, "width"),
+      y1: y0 + ppParseAttrFloat(imNode, "height"),
+      src: ppParseAttrStr(imNode, "src")
+    } in
+    im :: ims,
+    [],
+    findAll(pageNode, "image")
+  ));
+  let hp: PpHtmlPage = {h: ppParseAttrFloat(pageNode, "height"), runs: runs, images: images};
+  {fonts: fonts1, pages: hp :: acc.pages}
+}
+
+export pure func ppParseOutline(xmlText: string) -> Map[int, Map[string, int]] {
+  if length(xmlText) == 0 || not contains(xmlText, "<outline") then mapEmpty()
+  else
+    let sliced = ppSlicePdf2Xml(xmlText) in
+    if length(sliced) == 0 then mapEmpty()
+    else match parseLenient(sliced) {
+      Err(_) => mapEmpty(),
+      Ok(root) => match findFirst(root, "outline") {
+        None => mapEmpty(),
+        Some(top) => ppWalkOutline(top, 1, mapEmpty())
+      }
+    }
+}
+
+pure func ppWalkOutline(node: XmlNode, level: int, acc: Map[int, Map[string, int]]) -> Map[int, Map[string, int]] =
+  foldl(\m child.
+    match nodeKind(child) {
+      KindElement =>
+        let tag = getTag(child) in
+        if tag == "item" then
+          let key = ppHeadingKey(ppNodeText(child)) in
+          let pstr = trim(ppParseAttrStr(child, "page")) in
+          if length(key) >= 3 then
+            match stringToInt(pstr) {
+              Some(pno) =>
+                if pno >= 0 then
+                  let clamped = if level < 6 then level else 6 in
+                  let pm = match mapLookup(m, pno) { Some(existing) => existing, None => mapEmpty() } in
+                  match mapLookup(pm, key) {
+                    Some(_) => m,
+                    None => mapInsert(m, pno, mapInsert(pm, key, clamped))
+                  }
+                else m,
+              None => m
+            }
+          else m
+        else if tag == "outline" then
+          ppWalkOutline(child, level + 1, m)
+        else m,
+      _ => m
+    },
+    acc,
+    getChildren(node)
+  )
+
+-- =====================================================================
+-- Word styling from pdftohtml runs
+-- =====================================================================
+
+export pure func ppStylePage(page: PpPage, htmlOpt: Option[PpHtmlPage]) -> PpPage = {
+  let scaledRuns = match htmlOpt {
+    None => [],
+    Some(hp) =>
+      if hp.h <= 0.0 || page.h <= 0.0 then []
+      else
+        let scale = hp.h / page.h in
+        if scale <= 0.0 then []
+        else map(\r. {
+          x0: r.x0 / scale,
+          y0: r.y0 / scale,
+          x1: r.x1 / scale,
+          y1: r.y1 / scale,
+          size: r.size / scale,
+          bold: r.bold,
+          italic: r.italic,
+          href: r.href
+        }, hp.runs)
+  };
+  let styledLines = map(\line. {
+    line | words: map(\w. ppStyleWord(w, scaledRuns), line.words)
+  }, page.lines);
+  {page | lines: styledLines}
+}
+
+pure func ppStyleWord(w: PpWord, runs: [PpHtmlRun]) -> PpWord = {
+  let cx = (w.x0 + w.x1) / 2.0;
+  let cy = (w.y0 + w.y1) / 2.0;
+  match ppFindRun(runs, cx, cy) {
+    Some(hit) => {w | size: ppRound1(hit.size), bold: hit.bold, italic: hit.italic, href: hit.href},
+    None => {w | size: ppRound1((w.y1 - w.y0) * 0.85), bold: false, italic: false, href: ""}
+  }
+}
+
+pure func ppFindRun(runs: [PpHtmlRun], cx: float, cy: float) -> Option[PpHtmlRun] =
+  match runs {
+    [] => None,
+    r :: rest =>
+      if r.x0 - 1.0 <= cx && cx <= r.x1 + 1.0 && r.y0 - 1.0 <= cy && cy <= r.y1 + 1.0
+      then Some(r)
+      else ppFindRun(rest, cx, cy)
+  }
+
+-- =====================================================================
+-- Line text, size, boldness, and inline runs
+-- =====================================================================
+
+export pure func ppLineText(line: PpLine) -> string =
+  ppTranslatePua(join(" ", map(\w. w.text, line.words)))
+
+export pure func ppLineSize(line: PpLine) -> float = {
+  let weights = foldl(\m w.
+    let prev = match mapLookup(m, w.size) { Some(n) => n, None => 0 } in
+    mapInsert(m, w.size, prev + length(w.text)),
+    mapEmpty(),
+    line.words
+  );
+  match mapToList(weights) {
+    [] => 0.0,
+    first :: rest =>
+      let best = foldl(\b kv.
+        match (b, kv) {
+          ((bs, bw), (s, w)) => if w > bw || (w == bw && s > bs) then (s, w) else b
+        },
+        first,
+        rest
+      ) in
+      match best { (s, _) => s }
+  }
+}
+
+export pure func ppLineBold(line: PpLine) -> bool = {
+  let chars = foldl(\n w. n + length(w.text), 0, line.words);
+  let boldChars = foldl(\n w. if w.bold then n + length(w.text) else n, 0, line.words);
+  chars > 0 && intToFloat(boldChars) >= 0.8 * intToFloat(chars)
+}
+
+export pure func ppBodySize(pages: [PpPage]) -> float = {
+  let weights = foldl(\m p.
+    foldl(\m2 line.
+      let sz = ppLineSize(line) in
+      let chars = foldl(\n w. n + length(w.text), 0, line.words) in
+      let prev = match mapLookup(m2, sz) { Some(n) => n, None => 0 } in
+      mapInsert(m2, sz, prev + chars),
+      m,
+      p.lines
+    ),
+    mapEmpty(),
+    pages
+  );
+  match mapToList(weights) {
+    [] => 10.0,
+    first :: rest =>
+      let best = foldl(\b kv.
+        match (b, kv) {
+          ((bs, bw), (s, w)) => if w > bw || (w == bw && s < bs) then (s, w) else b
+        },
+        first,
+        rest
+      ) in
+      match best { (s, _) => s }
+  }
+}
+
+-- Inline runs for a paragraph, or [] when there is no formatting worth keeping
+-- (all plain, or all bold the way a heading is, and no href).
+export pure func ppBuildRuns(ws: [PpWord]) -> [InlineRun] = {
+  let built = reverse(ppBuildRunsLoop(ws, []));
+  match built {
+    [] => [],
+    [r] => if length(r.href) == 0 then [] else [r],
+    _ => built
+  }
+}
+
+pure func ppRunStyleEq(r: InlineRun, w: PpWord) -> bool =
+  r.bold == w.bold && r.italic == w.italic && r.href == w.href
+
+pure func ppMkRun(text: string, bold: bool, italic: bool, href: string) -> InlineRun =
+  {plainRun(text) | bold: bold, italic: italic, href: href}
+
+pure func ppBuildRunsLoop(ws: [PpWord], acc: [InlineRun]) -> [InlineRun] =
+  match ws {
+    [] => acc,
+    w :: rest =>
+      match acc {
+        [] => ppBuildRunsLoop(rest, [ppMkRun(w.text, w.bold, w.italic, w.href)]),
+        prev :: tail =>
+          if ppRunStyleEq(prev, w) then
+            ppBuildRunsLoop(rest, {prev | text: "${prev.text} ${w.text}"} :: tail)
+          else
+            let nextRun = ppMkRun(w.text, w.bold, w.italic, w.href) in
+            if not prev.bold && not prev.italic && length(prev.href) == 0 then
+              ppBuildRunsLoop(rest, nextRun :: {prev | text: "${prev.text} "} :: tail)
+            else
+              ppBuildRunsLoop(rest, nextRun :: plainRun(" ") :: acc)
+      }
+  }
+
+-- Hyphenation repair matching adapter.py: re.sub(r"(\w)- (\w)", r"\1\2", text)
+export pure func ppJoinHyphens(s: string) -> string
+  tests [
+    ("algo- rithm and re- port", "algorithm and report"),
+    ("well- known - item", "wellknown - item"),
+    ("no hyphens", "no hyphens")
+  ]
+{
+  let n = length(s);
+  if n < 4 then s
+  else join("", reverse(ppJoinHyphensLoop(s, n, 0, 0, [])))
+}
+
+pure func ppJoinHyphensLoop(s: string, n: int, segStart: int, i: int, acc: [string]) -> [string] =
+  if i + 2 >= n then
+    if segStart < n then substring(s, segStart, n) :: acc else acc
+  else if charAt(s, i) == "-" && charAt(s, i + 1) == " " && i > 0 &&
+          ppIsWordChar(charAt(s, i - 1)) && ppIsWordChar(charAt(s, i + 2))
+  then
+    let nextAcc = if segStart < i then substring(s, segStart, i) :: acc else acc in
+    ppJoinHyphensLoop(s, n, i + 2, i + 2, nextAcc)
+  else
+    ppJoinHyphensLoop(s, n, segStart, i + 1, acc)
+
+-- =====================================================================
+-- Row grouping and two-column segmentation
+-- =====================================================================
+
+pure func ppCmpLineYX(a: PpLine, b: PpLine) -> int =
+  if a.y0 < b.y0 then -1
+  else if a.y0 > b.y0 then 1
+  else if a.x0 < b.x0 then -1
+  else if a.x0 > b.x0 then 1
+  else 0
+
+pure func ppCmpLineX(a: PpLine, b: PpLine) -> int =
+  if a.x0 < b.x0 then -1
+  else if a.x0 > b.x0 then 1
+  else 0
+
+export pure func ppRows(lines: [PpLine]) -> [[PpLine]] = {
+  let sorted = sortBy(ppCmpLineYX, lines);
+  let grouped = reverse(foldl(ppRowStep, [], sorted));
+  map(\r. sortBy(ppCmpLineX, r), grouped)
+}
+
+pure func ppRowStep(rows: [[PpLine]], line: PpLine) -> [[PpLine]] =
+  match rows {
+    [] => [[line]],
+    last :: rest =>
+      let cy = (line.y0 + line.y1) / 2.0 in
+      let h = line.y1 - line.y0 in
+      match last {
+        [] => [line] :: rest,
+        first :: ltail =>
+          let ly0 = foldl(\m l. ppMinFloat(m, l.y0), first.y0, ltail) in
+          let ly1 = foldl(\m l. ppMaxFloat(m, l.y1), first.y1, ltail) in
+          if absFloat(cy - (ly0 + ly1) / 2.0) <= 0.5 * ppMinFloat(h, ly1 - ly0)
+          then (line :: last) :: rest
+          else [line] :: rows
+      }
+  }
+
+-- Find the best gutter x in [0.35 * pageW, 0.65 * pageW] step 2.0.
+pure func ppBestGutter(lines: [PpLine], pageW: float, x: float, endX: float,
+                       hasBest: bool, bestCross: int, bestDist: float, bestX: float) -> float =
+  if x > endX then bestX
+  else
+    let crossing = foldl(\n l. if l.x0 < x - 1.0 && l.x1 > x + 1.0 then n + 1 else n, 0, lines) in
+    let dist = absFloat(x - pageW / 2.0) in
+    let better = not hasBest || crossing < bestCross || (crossing == bestCross && dist < bestDist) in
+    if better
+    then ppBestGutter(lines, pageW, x + 2.0, endX, true, crossing, dist, x)
+    else ppBestGutter(lines, pageW, x + 2.0, endX, hasBest, bestCross, bestDist, bestX)
+
+pure func ppColIsProse(col: [PpLine], pageW: float) -> bool =
+  match col {
+    [] => false,
+    first :: rest =>
+      let minX = foldl(\m l. ppMinFloat(m, l.x0), first.x0, rest) in
+      let maxX = foldl(\m l. ppMaxFloat(m, l.x1), first.x1, rest) in
+      let colW = maxX - minX in
+      let full = foldl(\n l. if l.x1 - l.x0 >= 0.8 * colW then n + 1 else n, 0, col) in
+      colW >= 0.25 * pageW && full >= ppColumnMinLines()
+  }
+
+export pure func ppSegments(lines: [PpLine], pageW: float) -> [[PpLine]] = {
+  let minLines = ppColumnMinLines();
+  if listLength(lines) < 2 * minLines then [lines]
+  else
+    let gutter = ppBestGutter(lines, pageW, 0.35 * pageW, 0.65 * pageW, false, 0, 0.0, pageW / 2.0) in
+    let isSpan = \l. l.x0 < gutter - 1.0 && l.x1 > gutter + 1.0 in
+    let span = filter(isSpan, lines) in
+    let nonSpan = filter(\l. not isSpan(l), lines) in
+    let left = filter(\l. (l.x0 + l.x1) / 2.0 < gutter, nonSpan) in
+    let right = filter(\l. (l.x0 + l.x1) / 2.0 >= gutter, nonSpan) in
+    if listLength(left) < minLines ||
+       listLength(right) < minLines ||
+       intToFloat(listLength(span)) > 0.4 * intToFloat(listLength(lines)) ||
+       not ppColIsProse(left, pageW) ||
+       not ppColIsProse(right, pageW)
+    then [lines]
+    else
+      let sorted = sortBy(ppCmpLineYX, lines) in
+      ppSegmentWalk(sorted, gutter, [], [], [], [])
+}
+
+pure func ppFlushSegCols(leftAcc: [PpLine], rightAcc: [PpLine], groupsAcc: [[PpLine]]) -> [[PpLine]] = {
+  let g1 = match leftAcc { [] => groupsAcc, _ => reverse(leftAcc) :: groupsAcc } in
+  match rightAcc { [] => g1, _ => reverse(rightAcc) :: g1 }
+}
+
+pure func ppSegmentWalk(lines: [PpLine], gutter: float,
+                        runAcc: [PpLine], leftAcc: [PpLine], rightAcc: [PpLine],
+                        groupsAcc: [[PpLine]]) -> [[PpLine]] =
+  match lines {
+    [] =>
+      let g1 = match runAcc { [] => groupsAcc, _ => reverse(runAcc) :: groupsAcc } in
+      reverse(ppFlushSegCols(leftAcc, rightAcc, g1)),
+    l :: rest =>
+      let span = l.x0 < gutter - 1.0 && l.x1 > gutter + 1.0 in
+      if span then
+        let g1 = if listLength(leftAcc) > 0 || listLength(rightAcc) > 0
+                 then ppFlushSegCols(leftAcc, rightAcc, groupsAcc)
+                 else groupsAcc in
+        ppSegmentWalk(rest, gutter, l :: runAcc, [], [], g1)
+      else
+        let g1 = match runAcc { [] => groupsAcc, _ => reverse(runAcc) :: groupsAcc } in
+        if (l.x0 + l.x1) / 2.0 < gutter
+        then ppSegmentWalk(rest, gutter, [], l :: leftAcc, rightAcc, g1)
+        else ppSegmentWalk(rest, gutter, [], leftAcc, l :: rightAcc, g1)
+  }
+
+-- =====================================================================
+-- Line gap estimation
+-- =====================================================================
+
+pure func ppCmpFloat(a: float, b: float) -> int =
+  if a < b then -1 else if a > b then 1 else 0
+
+export pure func ppLineGap(pages: [PpPage]) -> float = {
+  let gaps = foldl(\acc p.
+    let grps = match p.groups { [] => [p.lines], _ => p.groups } in
+    foldl(\acc2 g.
+      ppLineGapRows(ppRows(g), acc2),
+      acc,
+      grps
+    ),
+    [],
+    pages
+  );
+  match gaps {
+    [] => 3.0,
+    _ =>
+      let sorted = sortBy(ppCmpFloat, gaps) in
+      nthOr(sorted, listLength(sorted) / 5, 3.0)
+  }
+}
+
+pure func ppLineGapRows(rows: [[PpLine]], acc: [float]) -> [float] =
+  match rows {
+    a :: b :: rest =>
+      let nextAcc = match (a, b) {
+        ([la], [lb]) =>
+          if absFloat(ppLineSize(la) - ppLineSize(lb)) <= 0.6 then
+            let gap = lb.y0 - la.y1 in
+            if gap >= -2.0 && gap <= 1.5 * (la.y1 - la.y0)
+            then gap :: acc else acc
+          else acc,
+        _ => acc
+      } in
+      ppLineGapRows(b :: rest, nextAcc),
+    _ => acc
+  }
+
+-- =====================================================================
+-- Heading levels, section numbers, bullets
+-- =====================================================================
+
+export pure func ppRankLevels(sizes: [float], maxLevels: int, step: float) -> Map[float, int] = {
+  let desc = sortBy(\a b. if a > b then -1 else if a < b then 1 else 0, sizes);
+  let st = foldl(\acc sz.
+    if acc.prevSeen && sz == acc.prevSize then acc
+    else
+      let newTier = (not acc.hasTop) || sz < acc.top * step in
+      let nextLevel = if newTier then ppMinInt(acc.level + 1, maxLevels) else acc.level in
+      let nextTop = if newTier then sz else acc.top in
+      {hasTop: true, top: nextTop, level: nextLevel, prevSeen: true, prevSize: sz,
+       out: mapInsert(acc.out, sz, nextLevel)},
+    {hasTop: false, top: 0.0, level: 0, prevSeen: false, prevSize: 0.0, out: mapEmpty()},
+    desc
+  );
+  st.out
+}
+
+-- Matches r"^(\d{1,2}(?:\.\d{1,2}){0,3})\.?$" -> returns depth (1..4) or 0.
+export pure func ppSectionNumberDepth(s: string) -> int
+  tests [
+    ("1", 1),
+    ("1.", 1),
+    ("3.2", 2),
+    ("3.2.1.", 3),
+    ("1.2.3.4", 4),
+    ("1.2.3.4.5", 0),
+    ("123", 0),
+    ("A.", 0),
+    ("", 0)
+  ]
+{
+  let trimmed = if endsWith(s, ".") then substring(s, 0, length(s) - 1) else s;
+  if length(trimmed) == 0 then 0
+  else
+    let parts = split(trimmed, ".") in
+    let n = listLength(parts) in
+    if n < 1 || n > 4 then 0
+    else if all(ppIsOneTwoDigits, parts) then n
+    else 0
+}
+
+pure func ppIsOneTwoDigits(p: string) -> bool =
+  let plen = length(p) in
+  plen >= 1 && plen <= 2 && foldChars(\ok c. ok && ppIsDigit(c), true, p)
+
+export pure func ppIsBulletGlyph(s: string) -> bool =
+  s == "•" || s == "▪" || s == "◦" || s == "‣" || s == "∙" ||
+  s == "·" || s == "●" || s == "○" || s == "■" || s == "□" ||
+  s == "–" || s == "-" || s == "*"
+
+pure func ppIsRomanChar(c: string) -> bool =
+  c == "i" || c == "v" || c == "x" || c == "I" || c == "V" || c == "X"
+
+-- Matches r"^\(?(\d{1,3}|[a-zA-Z]|[ivxIVX]{1,4})[.)]$".
+export pure func ppIsNumberedMarker(s: string) -> bool
+  tests [
+    ("1.", true),
+    ("(2)", true),
+    ("12)", true),
+    ("a)", true),
+    ("iv.", true),
+    ("1234.", false),
+    ("hello.", false),
+    ("1", false)
+  ]
+{
+  let n = length(s);
+  if n < 2 then false
+  else
+    let last = charAt(s, n - 1) in
+    if last != "." && last != ")" then false
+    else
+      let bodyStart = if charAt(s, 0) == "(" then 1 else 0 in
+      let body = substring(s, bodyStart, n - 1) in
+      let blen = length(body) in
+      if blen >= 1 && blen <= 3 && foldChars(\ok c. ok && ppIsDigit(c), true, body) then true
+      else if blen == 1 && ppIsLetter(body) then true
+      else if blen >= 1 && blen <= 4 && foldChars(\ok c. ok && ppIsRomanChar(c), true, body) then true
+      else false
+}
+
+export pure func ppRowBullet(row: [PpLine]) -> Option[PpBullet] =
+  match row {
+    [] => None,
+    first :: rest =>
+      let marker = ppLineText(first) in
+      if listLength(rest) >= 1 && (ppIsBulletGlyph(marker) || ppIsNumberedMarker(marker)) then
+        Some({ordered: ppIsNumberedMarker(marker), content: rest})
+      else
+        match first.words {
+          w0 :: w1 :: wtail =>
+            if ppIsBulletGlyph(w0.text) || ppIsNumberedMarker(w0.text) then
+              let restLine: PpLine = {first | words: w1 :: wtail, x0: w1.x0} in
+              Some({ordered: ppIsNumberedMarker(w0.text), content: restLine :: rest})
+            else None,
+          _ => None
+        }
+  }
+
+export pure func ppRowHeadingSize(row: [PpLine], bodySize: float) -> Option[float] = {
+  let text = join(" ", map(ppLineText, row));
+  if length(text) > 150 || not ppHasLetter(text) then None
+  else if not ppHasThreeLetters(text) || contains(text, "@") then None
+  else if any(\l. length(ppLineText(l)) > 3 && (l.y1 - l.y0) > 2.0 * (l.x1 - l.x0), row) then None
+  else
+    let sizes = map(ppLineSize, row) in
+    match sizes {
+      [] => None,
+      s0 :: stail =>
+        let smallest = foldl(ppMinFloat, s0, stail) in
+        let largest = foldl(ppMaxFloat, s0, stail) in
+        if smallest >= bodySize * ppHeadingRatio() then Some(largest)
+        else if smallest >= bodySize * ppBoldHeadingRatio() && all(ppLineBold, row) then Some(largest)
+        else None
+    }
+}
+
+export pure func ppNumberedHeading(row: [PpLine], standsApart: bool) -> int = {
+  let ws = flatMap(\l. l.words, row);
+  let rlen = listLength(row);
+  if rlen > 2 || listLength(ws) < 2 then 0
+  else
+    match ws {
+      [] => 0,
+      w0 :: wrest =>
+        let depth = ppSectionNumberDepth(w0.text) in
+        if depth == 0 then 0
+        else if rlen == 2 && (match row { r0 :: _ => listLength(r0.words) != 1, [] => true }) then 0
+        else
+          let title = join(" ", map(\w. w.text, wrest)) in
+          let tlen = length(title) in
+          let letters = ppCountLetters(title) in
+          let nonSpaceLen = length(join("", strWords(title))) in
+          let lastCh = if tlen > 0 then charAt(title, tlen - 1) else "" in
+          let firstUpper = tlen > 0 && ppIsLetter(charAt(title, 0)) && toUpper(charAt(title, 0)) == charAt(title, 0) in
+          if tlen > 90 || letters < 3 || intToFloat(letters) < 0.6 * intToFloat(nonSpaceLen) ||
+             not firstUpper ||
+             lastCh == "." || lastCh == "," || lastCh == ";" || lastCh == ":"
+          then 0
+          else
+            let allBold = all(\w. w.bold, wrest) in
+            let allCaps = toUpper(title) == title in
+            if allBold || allCaps || (depth >= 2 && standsApart)
+            then ppMinInt(depth + 1, 6)
+            else 0
+    }
+}
+
+-- =====================================================================
+-- Furniture keys and margin check
+-- =====================================================================
+
+export pure func ppFurnitureKeys(pages: [PpPage]) -> PpFurniture = {
+  let hCounts = ppRegionCounts(pages, 0, "header");
+  let fCounts = ppRegionCounts(pages, 0, "footer");
+  {
+    headers: ppKeysWithTwoPages(hCounts),
+    footers: ppKeysWithTwoPages(fCounts)
+  }
+}
+
+pure func ppRegionCounts(pages: [PpPage], pi: int, target: string) -> Map[string, int] =
+  match pages {
+    [] => mapEmpty(),
+    _ =>
+      let st = foldl(\acc p.
+        let pkeys = foldl(\km line.
+          let reg = if line.y1 <= p.h * ppMargin() then "header"
+                    else if line.y0 >= p.h * (1.0 - ppMargin()) then "footer"
+                    else "" in
+          if reg == target then mapInsert(km, ppKey(ppLineText(line)), true) else km,
+          mapEmpty(),
+          p.lines
+        ) in
+        let nextCounts = foldl(\cm kv.
+          match kv {
+            (k, _) =>
+              let prev = match mapLookup(cm, k) { Some(n) => n, None => 0 } in
+              mapInsert(cm, k, prev + 1)
+          },
+          acc.counts,
+          mapToList(pkeys)
+        ) in
+        {counts: nextCounts, idx: acc.idx + 1},
+        {counts: mapEmpty(), idx: pi},
+        pages
+      ) in
+      st.counts
+  }
+
+pure func ppKeysWithTwoPages(counts: Map[string, int]) -> Map[string, bool] =
+  foldl(\m kv.
+    match kv { (k, c) => if c >= 2 then mapInsert(m, k, true) else m },
+    mapEmpty(),
+    mapToList(counts)
+  )
+
+pure func ppInSet(m: Map[string, bool], key: string) -> bool =
+  match mapLookup(m, key) { Some(true) => true, _ => false }
+
+export pure func ppIsMarginFurniture(row: [PpLine], page: PpPage, furn: PpFurniture) -> string =
+  match row {
+    [] => "",
+    first :: rest =>
+      let top = foldl(\m l. ppMinFloat(m, l.y0), first.y0, rest) in
+      let bottom = foldl(\m l. ppMaxFloat(m, l.y1), first.y1, rest) in
+      let keys = map(\l. ppKey(ppLineText(l)), row) in
+      if bottom <= page.h * ppMargin() && all(\k. ppInSet(furn.headers, k), keys) then "header"
+      else if top >= page.h * (1.0 - ppMargin()) && all(\k. ppInSet(furn.footers, k), keys) then "footer"
+      else ""
+  }
+
+export pure func ppRowRegion(row: [PpLine], page: PpPage, furn: PpFurniture, text: string) -> string =
+  match row {
+    [] => "",
+    first :: rest =>
+      let top = foldl(\m l. ppMinFloat(m, l.y0), first.y0, rest) in
+      let bottom = foldl(\m l. ppMaxFloat(m, l.y1), first.y1, rest) in
+      let key = ppKey(text) in
+      if bottom <= page.h * ppMargin() && ppInSet(furn.headers, key) then "header"
+      else if top >= page.h * (1.0 - ppMargin()) && ppInSet(furn.footers, key) then "footer"
+      else if listLength(row) > 1 then ppIsMarginFurniture(row, page, furn)
+      else ""
+  }
+
+-- =====================================================================
+-- Body images (filtering from pdftohtml)
+-- =====================================================================
+
+export pure func ppBodyImages(page: PpPage, htmlOpt: Option[PpHtmlPage]) -> [PpBodyImage] =
+  match htmlOpt {
+    None => [],
+    Some(hp) =>
+      if page.h <= 0.0 || hp.h <= 0.0 then []
+      else
+        let scale = hp.h / page.h in
+        if scale <= 0.0 then []
+        else
+          let kept = reverse(foldl(\acc im.
+            let x0 = im.x0 / scale in
+            let y0 = im.y0 / scale in
+            let x1 = im.x1 / scale in
+            let y1 = im.y1 / scale in
+            let w = x1 - x0 in
+            let h = y1 - y0 in
+            let cy = (y0 + y1) / 2.0 in
+            let inBand = (cy <= page.h * (ppMargin() + 0.03) || cy >= page.h * (1.0 - ppMargin() - 0.03))
+                         && h <= page.h * 0.15 in
+            let minPt = ppImageMinPt() in
+            if inBand || w < minPt || h < minPt || w * h > 0.8 * page.w * page.h
+            then acc
+            else {y0: y0, w: w, h: h, src: im.src} :: acc,
+            [],
+            hp.images
+          )) in
+          sortBy(\a b. ppCmpFloat(a.y0, b.y0), kept)
+  }
+
+-- =====================================================================
+-- Tables: detection, cell folding, continuation
+-- =====================================================================
+
+pure func ppSortUniqueInts(xs: [int]) -> [int] = {
+  let sorted = sortBy(\a b. if a < b then -1 else if a > b then 1 else 0, xs);
+  reverse(foldl(\acc x.
+    match acc {
+      h :: _ => if h == x then acc else x :: acc,
+      [] => [x]
+    },
+    [],
+    sorted
+  ))
+}
+
+pure func ppFirstEdgeGe(edges: [int], x: float) -> Option[int] =
+  match edges {
+    [] => None,
+    e :: rest => if absFloat(intToFloat(e) - x) <= 3.0 then Some(e) else ppFirstEdgeGe(rest, x)
+  }
+
+pure func ppFirstEdgeGt(edges: [int], col: int) -> Option[int] =
+  match edges {
+    [] => None,
+    e :: rest => if e > col + 3 then Some(e) else ppFirstEdgeGt(rest, col)
+  }
+
+-- Fold a wrapped cell line into the last row of a table run (stored reversed).
+-- Returns Some(updatedRevRun) when folded, None otherwise.
+export pure func ppFoldIntoCellRev(revRun: [[PpLine]], line: PpLine) -> Option[[[PpLine]]] =
+  match revRun {
+    [] => None,
+    last :: older =>
+      let edges = ppSortUniqueInts(flatMap(\r. map(\l. ppRoundInt(l.x0), r), revRun)) in
+      match edges {
+        [] => None,
+        e0 :: _ =>
+          if line.x0 < intToFloat(e0) - 1.0 then None
+          else match ppFirstEdgeGe(edges, line.x0) {
+            None => None,
+            Some(col) =>
+              let fits = match ppFirstEdgeGt(edges, col) {
+                None => true,
+                Some(nxt) => line.x1 <= intToFloat(nxt) + 2.0
+              } in
+              if not fits then None
+              else
+                let updatedLast = ppMergeLineIntoRow(last, line) in
+                Some(updatedLast :: older)
+          }
+      }
+  }
+
+pure func ppMergeLineIntoRow(row: [PpLine], line: PpLine) -> [PpLine] =
+  match ppMergeIntoExisting(row, line, []) {
+    Some(merged) => merged,
+    None => sortBy(ppCmpLineX, line :: row)
+  }
+
+pure func ppMergeIntoExisting(row: [PpLine], line: PpLine, acc: [PpLine]) -> Option[[PpLine]] =
+  match row {
+    [] => None,
+    seg :: rest =>
+      if absFloat(seg.x0 - line.x0) <= 3.0 then
+        let merged: PpLine = {
+          seg |
+          words: seg.words ++ line.words,
+          x1: ppMaxFloat(seg.x1, line.x1),
+          y1: ppMaxFloat(seg.y1, line.y1)
+        } in
+        Some(reverse(acc) ++ (merged :: rest))
+      else
+        ppMergeIntoExisting(rest, line, seg :: acc)
+  }
+
+pure func ppRowMaxY1(row: [PpLine]) -> float =
+  match row {
+    [] => 0.0,
+    first :: rest => foldl(\m l. ppMaxFloat(m, l.y1), first.y1, rest)
+  }
+
+pure func ppRowMinY0(row: [PpLine]) -> float =
+  match row {
+    [] => 0.0,
+    first :: rest => foldl(\m l. ppMinFloat(m, l.y0), first.y0, rest)
+  }
+
+pure func ppPrevRowGaps(rows: [[PpLine]], acc: [float]) -> [float] =
+  match rows {
+    a :: b :: rest =>
+      let g = ppRowMinY0(b) - ppRowMaxY1(a) in
+      ppPrevRowGaps(b :: rest, g :: acc),
+    _ => acc
+  }
+
+export pure func ppContinuesTable(run: [[PpLine]], row: [PpLine], gap: float, height: float) -> bool =
+  if gap > 3.0 * height then false
+  else
+    let prevGaps = ppPrevRowGaps(run, []) in
+    let rhythmOk = match prevGaps {
+      [] => true,
+      g0 :: grest => gap <= 1.6 * foldl(ppMaxFloat, g0, grest) + 2.0
+    } in
+    if not rhythmOk then false
+    else match run {
+      [] => true,
+      r0 :: _ =>
+        if listLength(row) != listLength(r0) then
+          let lefts = flatMap(\r. map(\l. l.x0, r), run) in
+          all(\seg. any(\x. absFloat(seg.x0 - x) <= 6.0, lefts), row)
+        else true
+    }
+
+pure func ppBuildColBounds(full: [[PpLine]], k: int, j: int, acc: [(float, float)]) -> [(float, float)] =
+  if j >= k then reverse(acc)
+  else
+    let segs = flatMap(\r. match ppNthLine(r, j) { Some(l) => [l], None => [] }, full) in
+    match segs {
+      [] => ppBuildColBounds(full, k, j + 1, (0.0, 0.0) :: acc),
+      s0 :: srest =>
+        let c0 = foldl(\m l. ppMinFloat(m, l.x0), s0.x0, srest) in
+        let c1 = foldl(\m l. ppMaxFloat(m, l.x1), s0.x1, srest) in
+        ppBuildColBounds(full, k, j + 1, (c0, c1) :: acc)
+    }
+
+pure func ppNthLine(xs: [PpLine], idx: int) -> Option[PpLine] =
+  match xs {
+    [] => None,
+    x :: rest => if idx == 0 then Some(x) else ppNthLine(rest, idx - 1)
+  }
+
+pure func ppColsOverlap(cols: [(float, float)]) -> bool =
+  match cols {
+    (_, c1a) :: (c0b, c1b) :: rest =>
+      if c1a > c0b + 2.0 then true else ppColsOverlap((c0b, c1b) :: rest),
+    _ => false
+  }
+
+pure func ppBestCol(cols: [(float, float)], mid: float, idx: int,
+                    bestIdx: int, bestDist: float) -> int =
+  match cols {
+    [] => bestIdx,
+    (c0, c1) :: rest =>
+      let dist = if c0 - 2.0 <= mid && mid <= c1 + 2.0 then 0.0
+                 else ppMinFloat(absFloat(mid - c0), absFloat(mid - c1)) in
+      if idx == 0 || dist < bestDist
+      then ppBestCol(rest, mid, idx + 1, idx, dist)
+      else ppBestCol(rest, mid, idx + 1, bestIdx, bestDist)
+  }
+
+pure func ppAssignRowCells(segs: [PpLine], cols: [(float, float)], k: int,
+                           filled: Map[int, string]) -> Option[[string]] =
+  match segs {
+    [] =>
+      Some(map(\j. match mapLookup(filled, j) { Some(t) => t, None => "" }, range(0, k))),
+    seg :: rest =>
+      let mid = (seg.x0 + seg.x1) / 2.0 in
+      let j = ppBestCol(cols, mid, 0, 0, 0.0) in
+      match mapLookup(filled, j) {
+        Some(existing) => if length(existing) > 0 then None else ppAssignRowCells(rest, cols, k, mapInsert(filled, j, ppLineText(seg))),
+        None => ppAssignRowCells(rest, cols, k, mapInsert(filled, j, ppLineText(seg)))
+      }
+  }
+
+pure func ppBuildGrid(rows: [[PpLine]], cols: [(float, float)], k: int, acc: [[string]]) -> Option[[[string]]] =
+  match rows {
+    [] => Some(reverse(acc)),
+    r :: rest =>
+      match ppAssignRowCells(r, cols, k, mapEmpty()) {
+        None => None,
+        Some(cells) => ppBuildGrid(rest, cols, k, cells :: acc)
+      }
+  }
+
+pure func ppNthStr(xs: [string], idx: int) -> string =
+  nthOr(xs, idx, "")
+
+export pure func ppTable(rows: [[PpLine]], pageW: float) -> Option[PpTableRead] = {
+  let k = foldl(\m r. ppMaxInt(m, listLength(r)), 0, rows);
+  if k < 2 || listLength(rows) < 2 then None
+  else
+    let full = filter(\r. listLength(r) == k, rows) in
+    let cols = ppBuildColBounds(full, k, 0, []) in
+    if ppColsOverlap(cols) then None
+    else match ppBuildGrid(rows, cols, k, []) {
+      None => None,
+      Some(grid) =>
+        let nonEmptyLens = flatMap(\r. flatMap(\c. if length(c) > 0 then [length(c)] else [], r), grid) in
+        let avgLen = match nonEmptyLens {
+          [] => 0.0,
+          _ => intToFloat(foldl(\a b. a + b, 0, nonEmptyLens)) / intToFloat(listLength(nonEmptyLens))
+        } in
+        let allWide = all(\b. match b { (c0, c1) => c1 - c0 > 0.28 * pageW }, cols) in
+        if listLength(nonEmptyLens) > 0 && avgLen > 30.0 && allWide then
+          let colTexts = map(\j.
+            let parts = flatMap(\r. let c = ppNthStr(r, j) in if length(c) > 0 then [c] else [], grid) in
+            join(" ", parts),
+            range(0, k)
+          ) in
+          Some(PpReadColumns(colTexts))
+        else if listLength(nonEmptyLens) > 0 && avgLen > 60.0 then None
+        else match grid {
+          [] => None,
+          hdr :: body =>
+            let hdrCells = map(simpleCell, hdr) in
+            let bodyCells = map(\r. map(simpleCell, r), body) in
+            Some(PpReadTable(mkTable(bodyCells, hdrCells)))
+        }
+    }
+}
+
+-- =====================================================================
+-- Inline tests (ported from tests/test_pdf_adapter.py)
+-- =====================================================================
+
+pure func mkTestWord(x0: float, y0: float, x1: float, y1: float, text: string) -> PpWord =
+  {x0: x0, y0: y0, x1: x1, y1: y1, text: text, smallCaps: false, size: 10.0, bold: false, italic: false, href: ""}
+
+pure func mkStyledWord(text: string, bold: bool, italic: bool, href: string) -> PpWord =
+  {x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0, text: text, smallCaps: false, size: 10.0, bold: bold, italic: italic, href: href}
+
+pure func ppTestSmallCaps(mode: int) -> string
+  tests [(0, "INTRODUCTION|A|WORD")]
+{
+  let _ = mode;
+  let ws = [
+    mkTestWord(10.0, 0.0, 14.0, 10.0, "I"),
+    mkTestWord(14.5, 2.0, 80.0, 10.0, "NTRODUCTION"),
+    mkTestWord(84.0, 0.0, 88.0, 10.0, "A"),
+    mkTestWord(92.0, 0.0, 120.0, 10.0, "WORD")
+  ];
+  join("|", map(\w. w.text, ppJoinSmallCaps(ws)))
+}
+
+pure func ppTestRunsSpace(mode: int) -> string
+  tests [(0, "plain :false|bold:true| :false|after:false")]
+{
+  let _ = mode;
+  let ws = [
+    mkStyledWord("plain", false, false, ""),
+    mkStyledWord("bold", true, false, ""),
+    mkStyledWord("after", false, false, "")
+  ];
+  join("|", map(\r. "${r.text}:${show(r.bold)}", ppBuildRuns(ws)))
+}
+
+pure func ppTestRankLevels(mode: int) -> string
+  tests [
+    (0, "1,2,2,2,2,3"),
+    (1, "1,2,3,3")
+  ]
+{
+  if mode == 0 then
+    let m = ppRankLevels([27.0, 18.0, 17.8, 14.0, 13.7, 7.5], 3, 0.75) in
+    join(",", map(\s. show(getOrElse(mapLookup(m, s), 0)), [27.0, 18.0, 17.8, 14.0, 13.7, 7.5]))
+  else
+    let m = ppRankLevels([40.0, 20.0, 10.0, 5.0], 3, 0.75) in
+    join(",", map(\s. show(getOrElse(mapLookup(m, s), 0)), [40.0, 20.0, 10.0, 5.0]))
+}
+
+pure func ppTestPua(mode: int) -> string
+  tests [(0, "Provider → LLMs")]
+{
+  let _ = mode;
+  ppTranslatePua("Provider \u{f0e0} LLMs")
+}
