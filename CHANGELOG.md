@@ -9,6 +9,20 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.78.0](https://github.com/sunholo-data/ailang-parse/compare/v0.77.0...v0.78.0) — 2026-12-23
+
+**Requires AILANG >= 1.3.0.** A specific warning when a legacy Word `.doc` table is flattened by LibreOffice's conversion instead of the previous silence.
+
+### Added
+- **Flattened-table warning for legacy `.doc` parses (`assets/doc_backends/adapter.py`, `docparse/services/doc_backend_external.ail`, `docparse/services/orchestrator.ail`):**
+  - `.doc` files written by macOS `textutil -convert doc` are genuine OLE2 files whose tables LibreOffice's Word 97 import flattens into plain text: the parse used to return only text blocks (e.g. `Price42 EUR`) with the table structure silently gone — the text reads fine and the only warning was the generic conversion one.
+  - The adapter's OLE2 pre-flight now counts the document text region's Word cell marks (`0x07`, the cell/row terminator read from the legacy FIB `fcMin`–`fcMac` bounds) and reports `cell_marks` in its success JSON — ground truth for "this .doc contains a table", writer-independent. `-1` (unusable text bounds) keeps callers silent.
+  - New additive export `convertDocToDocxDetailed` (`Result[DocConvertResult{sofficeVersion, cellMarks}, string]`); `convertDocToDocx` keeps its exact previous signature as a wrapper.
+  - When the parse of the converted document yields **no table block anywhere** but the `.doc` carried ≥ 2 cell marks, `orchestrator.ail`'s `doc-legacy` recipe now emits a specific warning naming the mark count, `textutil` as the known trigger, and the re-save-as-`.docx` fix, instead of silence.
+  - New adapter unit assertions in `tests/test_doc_legacy.sh` (table fixture ≥ 2 marks, encrypted fixture −1) plus a pin that the warning stays silent when a table survives the conversion.
+
+---
+
 ## [v0.77.0](https://github.com/sunholo-data/ailang-parse/compare/v0.76.0...v0.77.0) — 2026-12-22
 
 **Requires AILANG >= 1.3.0.** Hardened legacy Word `.doc` (Word 97–2003 OLE2) support with content-sniffing for disguised RTF/HTML/DOCX `.doc` files and an optional isolated LibreOffice adapter feeding the full `docx_parser` pipeline.

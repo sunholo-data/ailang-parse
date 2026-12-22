@@ -67,6 +67,14 @@ assert adapter.preflight_check_doc(fix_dir / "PasswordProtected.doc")[0] == "pas
 assert adapter.preflight_check_doc(fix_dir / "password_password_cryptoapi.doc")[0] == "password_protected"
 assert adapter.preflight_check_doc(fix_dir / "simple-table.doc") == (None, None)
 
+# Cell-mark counting: the ground truth behind the flattened-table warning.
+# The real Word table fixture carries >= 2 cell marks (cell mark + row-end
+# mark); an encrypted file reports -1 (unknown) and a table-less count is
+# asserted nowhere — footnote/headerfooter fixtures may legitimately hold 0.
+marks = adapter.preflight_doc_info(fix_dir / "simple-table.doc")
+assert marks[0] is None and marks[2] >= 2, f"expected >= 2 cell marks in table fixture: {marks}"
+assert adapter.preflight_doc_info(fix_dir / "PasswordProtected.doc")[2] == -1
+
 with tempfile.NamedTemporaryFile(suffix=".doc", delete=False) as tf:
     tf.write(adapter.OLE2_MAGIC + b"\x00" * 50)
     trunc = pathlib.Path(tf.name)
@@ -150,6 +158,9 @@ kinds = {b.get("kind") for b in all_blocks if b.get("type") == "section"}
 
 if check == "table":
     assert "table" in types, f"expected table block, got types={types}"
+    # The flattened-table warning must stay silent when the table survived.
+    assert not any("table cell marks" in w for w in warnings), \
+        f"flatten warning must not fire when the table survived: {warnings}"
 elif check == "footnote":
     assert "footnote" in kinds, f"expected footnote section, got kinds={kinds}"
     assert "word/footnotes.xml" in parts, f"expected word/footnotes.xml, got {parts}"

@@ -56,7 +56,7 @@ import std/io (println)
 import std/result (Ok, Err)
 import std/ai (AIError)
 
-import docparse/types/document (mkText, mkHeading, mkTable, simpleCell, Block, TextBlock, SectionBlock, ParsedDocument, DocMetadata, DocProperty, emptyMetadata, countBlocks, filterImages, mkSection, mkNamedSection, ImageBlock, mkImage, mkImageFull)
+import docparse/types/document (mkText, mkHeading, mkTable, simpleCell, Block, TextBlock, TableBlock, SectionBlock, ParsedDocument, DocMetadata, DocProperty, emptyMetadata, countBlocks, filterImages, mkSection, mkNamedSection, ImageBlock, mkImage, mkImageFull)
 import docparse/services/format_router (detectFormat, getExtension, officeType, resolveFormat)
 
 -- Deterministic parsers (all ! {FS} or pure)
@@ -94,7 +94,7 @@ import docparse/services/xml_spec_parser (parseXmlSpec, parseSec)
 import docparse/services/ics_parser (parseIcs)
 import docparse/services/ies_parser (parseIes)
 import docparse/services/xls_backend_external (parseXlsViaBackend)
-import docparse/services/doc_backend_external (convertDocToDocx)
+import docparse/services/doc_backend_external (convertDocToDocxDetailed, DocConvertResult)
 
 -- Full-ladder only
 import docparse/services/tex_parser (parseLatex, parseLatexMetadata)
@@ -968,6 +968,66 @@ func orchXls(filepath: string, opts: ParseOptions) -> Result[ParseOutcome, AIErr
 pure func docLegacyWarning() -> string =
   "Converted from legacy Word .doc (97-2003) via LibreOffice; minor layout or metadata differences from the original binary format may occur"
 
+-- True when a TableBlock exists anywhere in the tree, sections included (the
+-- same walk the doc-legacy warning check needs; a table inside a section such
+-- as an XFA form or a page break must count).
+pure func docLegacyHasTableBlock(blocks: [Block]) -> bool
+  tests [
+    ([], false),
+    ([mkTable([[simpleCell("Price"), simpleCell("42 EUR")]], [simpleCell("Item")])], true),
+    ([mkText("Price42 EUR", "normal", 0)], false),
+    ([mkSection("page-break", [mkTable([[simpleCell("a")]], [simpleCell("h")])])], true),
+    ([mkNamedSection("attachment", "x.doc", [mkText("no table", "normal", 0)])], false)
+  ]
+{
+  match blocks {
+    [] => false,
+    TableBlock(_) :: _ => true,
+    SectionBlock(s) :: rest => docLegacyHasTableBlock(s.blocks) || docLegacyHasTableBlock(rest),
+    _ :: rest => docLegacyHasTableBlock(rest)
+  }
+}
+
+-- The specific flattened-table warning for the legacy .doc path.
+--
+-- The cell-mark count comes from the adapter's OLE2 pre-flight (ground truth:
+-- the .doc's own text region carries the 0x07 cell/row terminators), so it
+-- knows a table was there even when LibreOffice's Word 97 import flattened it
+-- — a known macOS textutil issue, and until now a silent one: the text blocks
+-- read fine and only the generic conversion warning appeared. Fires when the
+-- .doc had at least two cell marks (a 1x1 table carries cell mark + row-end
+-- mark) and the parse produced no table block anywhere. cellMarks < 0 means
+-- the FIB text bounds were unusable (unknown) and must stay silent.
+pure func docLegacyTableFlattenWarning(cellMarks: int, hasTable: bool) -> [string] {
+  if cellMarks >= 2 && not hasTable
+  then ["Legacy .doc has ${show(cellMarks)} table cell marks, but the LibreOffice conversion produced no table block: the table was flattened into plain text (seen with .doc files written by macOS textutil). The cell text is preserved in the text blocks; re-save the document as .docx (Word or LibreOffice) to keep the table structure."]
+  else []
+}
+
+-- Pins the warning firing exactly when a table existed but none survived:
+-- names the mark count, textutil as the known trigger, and the re-save fix.
+pure func docLegacyTableFlattenWarningFires() -> bool
+  tests [((), true)]
+{
+  match docLegacyTableFlattenWarning(6, false) {
+    [w] => contains(w, "6 table cell marks") && contains(w, "textutil")
+           && contains(w, "no table block") && contains(w, "re-save"),
+    _ => false
+  }
+}
+
+-- Pins every silent arm: a table survived the conversion, fewer than two cell
+-- marks (no table can exist), no marks at all, and the unknown (-1) sentinel.
+pure func docLegacyTableFlattenWarningSilent() -> bool
+  tests [((), true)]
+{
+  match docLegacyTableFlattenWarning(6, true) { [] => true, _ => false } &&
+  match docLegacyTableFlattenWarning(2, true) { [] => true, _ => false } &&
+  match docLegacyTableFlattenWarning(1, false) { [] => true, _ => false } &&
+  match docLegacyTableFlattenWarning(0, false) { [] => true, _ => false } &&
+  match docLegacyTableFlattenWarning(-1, false) { [] => true, _ => false }
+}
+
 pure func docLegacyErrorCode(msg: string) -> string =
   if contains(msg, "soffice_unavailable") then "parse_refused"
   else "parse_failed"
@@ -979,12 +1039,12 @@ func orchDocLegacy(filepath: string, opts: ParseOptions) -> Result[ParseOutcome,
     Err(_) => sha256Hex(filepath)
   };
   let tempDocx = "${embeddedTempStem(filepath, contentHash, 0)}.docx";
-  match convertDocToDocx(filepath, tempDocx, opts.projectRoot) {
+  match convertDocToDocxDetailed(filepath, tempDocx, opts.projectRoot) {
     Err(msg) => {
       let _ = if fileExists(tempDocx) then removeFile(tempDocx) else ();
       Err(orchParseError(docLegacyErrorCode(msg), "${filepath}: DOC parse failed: ${msg}"))
     },
-    Ok(_) => {
+    Ok(conv) => {
       let parsed = orchWithDocProperties(tempDocx, "zip-office", orchOffice(tempDocx, "docx", opts));
       let _ = if fileExists(tempDocx) then removeFile(tempDocx) else ();
       match parsed {
@@ -992,7 +1052,13 @@ func orchDocLegacy(filepath: string, opts: ParseOptions) -> Result[ParseOutcome,
         Ok(o) => {
           let doc = o.document;
           let renamedDoc = { doc | filename: filepath, format: "doc" };
-          let warns = concat([docLegacyWarning()], o.warnings);
+          -- A table the .doc provably contains (its own cell marks) but whose
+          -- blocks show no table anywhere: LibreOffice flattened it. Until the
+          -- specific warning below, this loss was silent — the text blocks read
+          -- fine and only the generic conversion warning appeared (a macOS
+          -- textutil .doc with a table was the reported trigger).
+          let tableWarns = docLegacyTableFlattenWarning(conv.cellMarks, docLegacyHasTableBlock(doc.blocks));
+          let warns = concat(concat([docLegacyWarning()], tableWarns), o.warnings);
           let notes = concat(["Converted legacy Word .doc via LibreOffice"], o.notes);
           Ok({ o | document: renamedDoc, warnings: warns, notes: notes })
         }

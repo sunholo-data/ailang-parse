@@ -7,7 +7,7 @@ module docparse/services/doc_backend_external
 -- The adapter performs pure-Python OLE2/encryption pre-flight checks and runs
 -- headless LibreOffice (soffice) in an isolated temp dir with a scrubbed env.
 
-import std/json (getString, getBool)
+import std/json (getString, getBool, getInt)
 import std/option (getOrElse)
 import std/result (Result, Ok, Err)
 import std/string (length as strLength)
@@ -58,16 +58,41 @@ export func docBackendAvailable(projectRoot: string) -> bool ! {FS, Process} = {
   }
 }
 
--- Convert a binary .doc file to OOXML .docx at outDocxPath via the hardened
--- LibreOffice adapter. Returns Ok(sofficeVersion) or Err("ERR: <code>: ...").
-export func convertDocToDocx(filepath: string, outDocxPath: string, projectRoot: string)
-    -> Result[string, string] ! {FS, Process} = {
+-- Conversion result: the soffice version, plus the table cell marks (0x07)
+-- the adapter's OLE2 pre-flight counted in the .doc document text region.
+-- That count is the ground truth for "this .doc contains a table" and drives
+-- the flattened-table warning in the orchestrator: LibreOffice's Word 97
+-- import can flatten a table (a known macOS textutil .doc issue), and the
+-- loss is silent — the text reads fine. cellMarks is -1 when the legacy FIB
+-- text bounds were unusable, in which case callers must stay silent rather
+-- than guess.
+export type DocConvertResult = {
+  sofficeVersion: string,
+  cellMarks: int
+}
+
+export func convertDocToDocxDetailed(filepath: string, outDocxPath: string, projectRoot: string)
+  -> Result[DocConvertResult, string] ! {FS, Process} = {
   let adapter = resolveDocAdapter(projectRoot);
   match runJson("python3", [adapter, filepath, outDocxPath]) {
     Err(e) => Err(formatError(e)),
     Ok(doc) =>
       if getOrElse(getBool(doc, "ok"), false)
-      then Ok(getOrElse(getString(doc, "soffice_version"), "unknown"))
+      then Ok({
+        sofficeVersion: getOrElse(getString(doc, "soffice_version"), "unknown"),
+        cellMarks: getOrElse(getInt(doc, "cell_marks"), -1)
+      })
       else Err("conversion_failed: legacy .doc adapter did not confirm conversion of ${filepath}")
   }
 }
+
+-- Convert a binary .doc file to OOXML .docx at outDocxPath via the hardened
+-- LibreOffice adapter. Returns Ok(sofficeVersion) or Err("ERR: <code>: ...").
+-- Kept on its original signature for existing callers; convertDocToDocxDetailed
+-- also carries the .doc's table cell-mark count.
+export func convertDocToDocx(filepath: string, outDocxPath: string, projectRoot: string)
+    -> Result[string, string] ! {FS, Process} =
+  match convertDocToDocxDetailed(filepath, outDocxPath, projectRoot) {
+    Ok(r) => Ok(r.sofficeVersion),
+    Err(e) => Err(e)
+  }
