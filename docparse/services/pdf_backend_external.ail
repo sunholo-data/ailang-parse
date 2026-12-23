@@ -37,12 +37,17 @@ import std/json (decode, getArray, getString, getInt, getBool, getNumber, getObj
 import std/option (Some, None, getOrElse)
 import std/list (map, any, length as listLength)
 import std/result (Result, Ok, Err)
-import std/string (length as strLength, join, contains, startsWith)
+import std/string (length as strLength, join, contains, startsWith, trim)
 import std/fs (fileExists)
 import std/package (assetPath)
 import pkg/sunholo/external_backend/runner (runJson, formatError, BackendError)
-import docparse/types/document (mkHeading, mkHeadingRuns, mkText, mkTextRuns, mkListNested, mkImageFull, mkSection, mkNamedSection, plainRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, DocMetadata, InlineRun, simpleCell)
+import docparse/types/document (mkHeading, mkHeadingRuns, mkText, mkTextRuns, mkListNested, mkImageFull, mkSection, mkNamedSection, plainRun, emptyMetadata, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, TableCell, DocMetadata, InlineRun, simpleCell)
 import docparse/services/pdf_annotations (PdfWord)
+import docparse/services/pdf_poppler_text (
+  PopplerTextLayer, PopplerDocResult,
+  runPdftotext, runPdfWords, auditTextLayer, pdfInfoPageCount
+)
+import docparse/services/pdf_poppler_layout (PopplerLayoutRaw, runPopplerRaw)
 
 -- Output bundle from an external backend run.
 export type ExternalDocResult = {
@@ -546,20 +551,15 @@ export func parsePdfWithFallback(backend: string, filepath: string, projectRoot:
     Err(f) => Err(f.message)
   }
 
--- Fetch word positions for a PDF via the adapter's "words" backend
--- (poppler `pdftotext -bbox`), used to resolve what a highlight covers.
+-- Fetch word positions for a PDF via pure-AILANG poppler `pdftotext -bbox`,
+-- used to resolve what a highlight covers.
 --
 -- Returns [] on any failure. Missing word positions must degrade to unanchored
 -- annotations, never block the parse: the comment text itself is still worth
 -- returning, and an annotation that says "page 3" is honest where a guessed
 -- span would not be.
-export func fetchPdfWords(filepath: string, projectRoot: string) -> [PdfWord] ! {FS, Process} = {
-  let layout = backendLayout(projectRoot, "words");
-  match runJson("uv", layout.uvArgs ++ ["python", layout.adapter, "words", filepath]) {
-    Err(_) => [],
-    Ok(doc) => decodeWords(getOrElse(getArray(doc, "words"), []))
-  }
-}
+export func fetchPdfWords(filepath: string, _projectRoot: string) -> [PdfWord] ! {FS, Process} =
+  runPdfWords(filepath)
 
 pure func decodeWords(items: [Json]) -> [PdfWord] =
   map(decodeWord, items)
@@ -606,23 +606,81 @@ export func parsePdfChecked(backend: string, filepath: string, projectRoot: stri
       else Ok(res)
   }
 
-func pdfRunBackend(backend: string, filepath: string, projectRoot: string) -> Result[ExternalDocResult, string] ! {FS, Process} = {
-  -- Resolve the adapter and the uv project WITHOUT depending on the caller's
-  -- working directory (see backendLayout): the installed shim deliberately
-  -- leaves you in your own cwd, where neither the historical relative adapter
-  -- path nor "." as the uv project resolves to anything useful.
-  let layout = backendLayout(projectRoot, backend);
-  -- Run the adapter through `uv run` so backend deps (docling, liteparse)
-  -- resolve from the project's managed env, not an arbitrary system python3.
-  -- uv emits sync/resolution logs to stderr only, so adapter stdout stays the
-  -- pure JSON the bridge parses.
-  match runJson("uv", layout.uvArgs ++ ["python", layout.adapter, backend, filepath]) {
-    Err(e) => Err(formatError(e)),
-    -- pdftotext keeps its parse output exactly as before v0.55.0: no page
-    -- markers. Every other backend marks its pages.
-    Ok(doc) => Ok(decodeAdapterDocPages(doc, backend != "pdftotext"))
-  }
+pure func pdfPopplerToTextLayer(tl: PopplerTextLayer) -> PdfTextLayer = {
+  known: tl.known,
+  pages: pdfBackendNonNeg(tl.pages),
+  textlessPages: tl.textlessPages,
+  distinctWords: tl.distinctWords,
+  popplerPageWords: tl.popplerPageWords,
+  pdftotextPageWords: tl.pdftotextPageWords
 }
+
+pure func pdfPopplerBlockHasSubstance(b: Block) -> bool =
+  match b {
+    TableBlock(_) => true,
+    ListBlock(_) => true,
+    ImageBlock(_) => true,
+    SectionBlock(s) => any(pdfPopplerBlockHasSubstance, s.blocks),
+    HeadingBlock(h) => strLength(trim(h.text)) > 0,
+    TextBlock(t) => strLength(trim(t.text)) > 0,
+    _ => false
+  }
+
+pure func pdfPopplerHasSubstance(blocks: [Block]) -> bool =
+  any(pdfPopplerBlockHasSubstance, blocks)
+
+func pdfRunPdftotextNative(filepath: string, paged: bool) -> Result[ExternalDocResult, string] ! {Process} =
+  match runPdftotext(filepath, paged) {
+    Err(e) => Err(e),
+    Ok(res) => Ok({
+      metadata: res.metadata,
+      blocks: res.blocks,
+      textLayer: pdfPopplerToTextLayer(res.textLayer)
+    })
+  }
+
+func pdfRunPopplerNative(filepath: string, slides: bool) -> Result[ExternalDocResult, string] ! {FS, Process} =
+  match runPopplerRaw(filepath, slides) {
+    Err(e) => Err(e),
+    Ok(raw) => {
+      let pageCount = if raw.pageCount > 0 then raw.pageCount else pdfInfoPageCount(filepath);
+      let tl0 = auditTextLayer(raw.pageTexts, filepath);
+      let tl: PdfTextLayer = {
+        known: tl0.known,
+        pages: pdfBackendNonNeg(tl0.pages),
+        textlessPages: tl0.textlessPages,
+        distinctWords: tl0.distinctWords,
+        popplerPageWords: raw.popplerPageWords,
+        pdftotextPageWords: raw.pdftotextPageWords
+      };
+      let allTextless = tl.pages > 0 && listLength(tl.textlessPages) >= tl.pages;
+      if not pdfPopplerHasSubstance(raw.blocks) && not allTextless then {
+        let name = if slides then "poppler-slides" else "poppler";
+        Err("backend '${name}' extracted no content (0 blocks) from ${filepath} (no text layer?).")
+      } else {
+        let baseMeta = emptyMetadata();
+        let meta: DocMetadata = { baseMeta | pageCount: pageCount };
+        Ok({ metadata: meta, blocks: raw.blocks, textLayer: tl })
+      }
+    }
+  }
+
+func pdfRunBackend(backend: string, filepath: string, projectRoot: string) -> Result[ExternalDocResult, string] ! {FS, Process} =
+  -- Poppler-only backends run 100% in pure AILANG (zero Python / zero uv):
+  -- pdftotext, pdftotext-paged, poppler, poppler-slides (and words above).
+  if backend == "pdftotext" then pdfRunPdftotextNative(filepath, false)
+  else if backend == "pdftotext-paged" then pdfRunPdftotextNative(filepath, true)
+  else if backend == "poppler" then pdfRunPopplerNative(filepath, false)
+  else if backend == "poppler-slides" then pdfRunPopplerNative(filepath, true)
+  else {
+    -- Python-library backends (docling, rapidocr-image, liteparse, enterprise
+    -- OCR plugins) run through `uv run` so deps resolve from the managed env.
+    let layout = backendLayout(projectRoot, backend);
+    match runJson("uv", layout.uvArgs ++ ["python", layout.adapter, backend, filepath]) {
+      Err(e) => Err(formatError(e)),
+      Ok(doc) => Ok(decodeAdapterDocPages(doc, true))
+    }
+  }
 
 -- Run a page-scoped local backend (e.g. "docling-pages") on an explicit list of
 -- 1-based page numbers, returning paged blocks ready for orchSplicePdfPages.

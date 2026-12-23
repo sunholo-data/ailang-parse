@@ -9,6 +9,24 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.79.0](https://github.com/sunholo-data/ailang-parse/compare/v0.78.0...v0.79.0) — 2026-12-22
+
+**Requires AILANG >= 1.3.0.** Pure-AILANG poppler PDF backends (`pdftotext`, `pdftotext-paged`, `words`, `poppler`, `poppler-slides`) — zero Python and zero `uv` required for all deterministic PDF parsing, scanned-PDF detection, highlight anchoring, and PDF-to-slides conversion.
+
+### Added
+- **Pure-AILANG poppler text, words & text-layer audit (`docparse/services/pdf_poppler_text.ail`):**
+  - Direct `! {Process}` port of `pdftotext -layout`, `pdftotext -bbox` (bottom-left user-space coordinate flip + XML entity unescaping for highlight anchoring), `pdfinfo` page counts, and the lazy `pdfimages -list` + `pdfinfo` scanned-PDF text-layer audit (`66` inline & property tests).
+- **Pure-AILANG poppler layout & slide engine (`docparse/services/pdf_poppler_xml.ail`, `docparse/services/pdf_poppler_layout.ail`):**
+  - Direct `! {FS, Process}` port of `pdftotext -bbox-layout`, `pdftohtml -xml`, and `pdftoppm` (`poppler` and `poppler-slides`): XML-1.0 control-char sanitization, small-caps joining, PDF bookmark outlines, 2-column gutter segmentation, heading size ranking & numbered headings, bullets/lists, column-aligned tables with wrapped-cell folding, inline bold/italic/link runs, margin furniture detection, embedded body images (6 MB budget), pure-AILANG binary P6 PPM diagram coverage, and guaranteed recursive temp-dir cleanup (`65` inline tests).
+- **Zero-Python regression gate (`tests/test_pdf_pure_ailang.sh`):**
+  - Verifies `pdftotext`, `poppler`, `auto-free`, `poppler-slides`, and `words` highlight anchoring end-to-end with a scrubbed `PATH` containing no `python3` or `uv` and zero temp leftovers.
+
+### Changed
+- **Direct pure-AILANG dispatch in `docparse/services/pdf_backend_external.ail`:**
+  - Routes `pdftotext`, `pdftotext-paged`, `poppler`, `poppler-slides`, and `fetchPdfWords` directly to the new pure-AILANG modules while keeping identical `! {FS, Process}` signatures; `uv` + `assets/pdf_backends/adapter.py` is now invoked only for Python-library OCR/ML backends (`docling`, `rapidocr-image`, `liteparse`, Enterprise plugins).
+
+---
+
 ## [v0.78.0](https://github.com/sunholo-data/ailang-parse/compare/v0.77.0...v0.78.0) — 2026-12-22
 
 **Requires AILANG >= 1.3.0.** Zero-Python pure-AILANG legacy Word `.doc` backend (`std/bytes` + `std/fs` + `std/zip` + `std/process.execWith`) and silent flattened-table detection (`0x07` row markers).

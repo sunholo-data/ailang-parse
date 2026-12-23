@@ -256,6 +256,10 @@ for %%m in (
     docparse\services\xls_backend_external.ail
     docparse\services\ole2_doc.ail
     docparse\services\doc_backend_external.ail
+    docparse\services\pdf_poppler_text.ail
+    docparse\services\pdf_poppler_xml.ail
+    docparse\services\pdf_poppler_layout.ail
+    docparse\services\pdf_backend_external.ail
     docparse\services\direct_ai_parser.ail
     docparse\services\layout_ai.ail
     docparse\services\output_formatter.ail
