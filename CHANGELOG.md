@@ -8,6 +8,10 @@ Format: version headers link to git compare views. SDK versions are tracked
 separately — see `sdks/` for per-SDK changelogs.
 
 ---
+## [Unreleased]
+
+- HTML to Markdown preserves the language of fenced code blocks and avoids extra inline backticks inside `<pre><code>` (#250).
+
 
 ## [v0.82.1](https://github.com/sunholo-data/ailang-parse/compare/v0.82.0...v0.82.1) — 2026-12-29
 
