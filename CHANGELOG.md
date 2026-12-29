@@ -9,6 +9,19 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## Unreleased
+
+**Requires AILANG >= 1.7.0** (was 1.3.0), because `sunholo/a2ui` 0.4.0 does.
+
+### Changed
+- **`sunholo/a2ui` 0.2.0 -> 0.4.0.** The `components` module used by `a2ui_formatter.ail` is unchanged, so `a2ui` and `a2ui+editable` output is the same. 0.4.0 also adds A2UI 1.0 modules (`protocol_v1`, `view`), which AILANG Parse does not use yet.
+- **Browser runtime and Docker image move to AILANG v1.7.0** to match the new minimum; the Docker build stage moves to Go 1.26.12, which v1.7.0 needs.
+
+### Fixed
+- **`docparse --check`, `--test` and `--prove` skipped the three `pdf_poppler_*` modules** added in v0.79.0 (`assets/bin/docparse`).
+
+---
+
 ## [v0.79.0](https://github.com/sunholo-data/ailang-parse/compare/v0.78.0...v0.79.0) — 2026-12-22
 
 **Requires AILANG >= 1.3.0.** Pure-AILANG poppler PDF backends (`pdftotext`, `pdftotext-paged`, `words`, `poppler`, `poppler-slides`) — zero Python and zero `uv` required for all deterministic PDF parsing, scanned-PDF detection, highlight anchoring, and PDF-to-slides conversion.
