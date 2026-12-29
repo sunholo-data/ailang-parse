@@ -9,14 +9,13 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
-## [v0.80.0](https://github.com/sunholo-data/ailang-parse/compare/v0.79.0...v0.80.0) — 2026-12-29
+## [v0.81.0](https://github.com/sunholo-data/ailang-parse/compare/v0.80.0...v0.81.0) — 2026-12-29
 
-**Requires AILANG >= 1.3.0.** `aiCallsUsed` is now the number of PDF pages sent to the model, and a page range is a per-request option.
+**Requires AILANG >= 1.7.0** (unchanged from v0.80.0). `aiCallsUsed` is now the number of PDF pages sent to the model, and a page range is a per-request option.
 
 ### Fixed
 - **`aiCallsUsed` said 1 for every whole-document AI read** (`ai` backend, and `hybrid` on a full scan), however many pages were sent. It is now the page count. Retries and the metadata probe are still not counted.
 - **The page count of an AI-read PDF came from the model's own answer.** When the model did not give one it was 0, and a requested page range was then ignored: the whole document was read. The count now comes from the file (`pdf_pages`, then `pdfinfo`), and `metadata.pageCount` with it.
-- `bin/docparse --check` and `--prove` now cover the three `pdf_poppler_*` modules added in v0.79.0; CI had been failing on their absence.
 - **The title/author lookup reads one page, not the whole PDF.** Every AI parse opened with a metadata request carrying the full file, so reading 2 pages of a 300-page scan still sent all 300. It now sends the first selected page.
 - **A page range that selects nothing is refused** (`invalid_page_range`) on every PDF backend. `--pages 9` on a 6-page PDF used to return the whole document.
 
@@ -25,6 +24,19 @@ separately — see `sdks/` for per-SDK changelogs.
 - `orchestrator.planPdfAiPages`: how many pages a parse would send to the model, without calling it, so a server can check an allowance first. On `hybrid` that is only the pages with no text layer.
 - `pdf_ai_pages.pdfDocPageCount`: a PDF's page count with no AI call.
 - `tests/test_ai_page_count.sh`: page counts and ranges on digital, scanned and mixed PDFs, offline.
+
+---
+
+## [v0.80.0](https://github.com/sunholo-data/ailang-parse/compare/v0.79.0...v0.80.0) — 2026-12-29
+
+**Requires AILANG >= 1.7.0** (was 1.3.0), because `sunholo/a2ui` 0.4.0 does.
+
+### Changed
+- **`sunholo/a2ui` 0.2.0 -> 0.4.0.** The `components` module used by `a2ui_formatter.ail` is unchanged, so `a2ui` and `a2ui+editable` output is the same. 0.4.0 also adds A2UI 1.0 modules (`protocol_v1`, `view`), which AILANG Parse does not use yet.
+- **Browser runtime and Docker image move to AILANG v1.7.0** to match the new minimum; the Docker build stage moves to Go 1.26.12, which v1.7.0 needs.
+
+### Fixed
+- **`docparse --check`, `--test` and `--prove` skipped the three `pdf_poppler_*` modules** added in v0.79.0 (`assets/bin/docparse`).
 
 ---
 
