@@ -9,6 +9,26 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.82.0](https://github.com/sunholo-data/ailang-parse/compare/v0.81.1...v0.82.0) — 2026-12-29
+
+**Requires AILANG >= 1.7.0** (unchanged). Large PDFs parse, and whatever still has to be left out is reported.
+
+**Breaking for code that calls the PDF modules directly:** `ExternalDocResult` and `PopplerLayoutRaw` have a new field `warnings: [string]`; `runPdfWords` and `fetchPdfWords` return a `Result`; `runPdftotext` and `runPdfWords` need `FS` as well as `Process`. The CLI, the hosted API and the SDKs are unaffected.
+
+### Fixed
+- **Large PDFs failed with "0 blocks (no text layer?)"** on `poppler`, `auto-local`, `auto-free` and `hybrid`. The runtime keeps 10 MB of a command's output, and word positions pass that at around 100 dense pages (40 CFR 122: 128 pages, 11 MB). The cut-off output read as an empty document. It is now read in full through a temp file.
+- **The default `pdftotext` backend cut very long documents short without an error.** Past 10 MB of text the rest was dropped and the exit code was 0. Same fix.
+- **PDFs with thousands of pictures stopped at "FS budget exhausted: limit=5000".** The limit is now 1,000,000, a guard against runaway loops; the console output limit is raised with it.
+- **PDFs drawn from hundreds of thousands of tiny pictures** (UFC 3-240-13FN: 393,944) ran out of file operations while the temporary files were deleted one by one. The folder is now removed in one step.
+- **A failed PDF read names its cause** (output limit, timeout, missing program) instead of "no text layer".
+
+### Added
+- **Warnings, on the console and in the JSON `warnings`, for losses that were silent:** pictures left out, fonts/links/pictures unreadable because `pdftohtml` failed, words that could not be re-read with `pdftotext`, comments listed without the text they mark.
+- `DOCPARSE_PROCESS_MAX_OUTPUT` (bytes, default 256 MB) for `bin/docparse`. The installed `docparse` and `docparse-pdf` commands use the same default, and `docparse` now has the 20-minute process timeout `docparse-pdf` had.
+- `tests/test_large_pdf.sh`, in CI.
+
+---
+
 ## [v0.81.1](https://github.com/sunholo-data/ailang-parse/compare/v0.81.0...v0.81.1) — 2026-12-29
 
 **Requires AILANG >= 1.7.0** (unchanged).

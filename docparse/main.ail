@@ -91,11 +91,13 @@ import docparse/services/samples (samples, sampleResolvePath)
 --   ailang test docparse/services/docx_parser.ail
 --
 -- CAPABILITY BUDGETS:
---   IO @limit=1000  - Console output for results (increased for page-by-page PDF parsing)
---   FS @limit=100   - File reads (ZIP entries) + output write (increased from 20 for complex DOCX with headers/footers)
+--   IO @limit=1000000  - Console output, one line per block
+--   FS @limit=1000000  - A guard against runaway loops, not a size limit. Reads and removes one temp
+--                        file per picture in a PDF, and one run can parse many files: 5000 was not
+--                        enough for a PDF with ~2,000 pictures.
 --   AI @limit=200  - PDF page-by-page parsing + image descriptions + layout inference (2 per page × up to ~100 pages)
 
-export func main() -> () ! {IO @limit=50000, FS @limit=5000, AI @limit=200, Env, Clock, Net, Process} {
+export func main() -> () ! {IO @limit=1000000, FS @limit=1000000, AI @limit=200, Env, Clock, Net, Process} {
   -- Get filepath and flags from CLI args
   let args = getArgs();
   let stdoutFmt = getStdoutFormat(args);

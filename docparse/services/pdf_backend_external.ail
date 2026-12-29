@@ -49,11 +49,13 @@ import docparse/services/pdf_poppler_text (
 )
 import docparse/services/pdf_poppler_layout (PopplerLayoutRaw, runPopplerRaw)
 
--- Output bundle from an external backend run.
+-- Output bundle from an external backend run. `warnings` says what a parse that
+-- succeeded had to leave out (pictures, fonts); callers must pass them on.
 export type ExternalDocResult = {
   metadata: DocMetadata,
   blocks: [Block],
-  textLayer: PdfTextLayer
+  textLayer: PdfTextLayer,
+  warnings: [string]
 }
 
 -- What a text-layer backend (pdftotext, poppler, liteparse) found on each
@@ -479,7 +481,7 @@ export pure func decodeAdapterDocPages(doc: Json, keepPages: bool) -> ExternalDo
   let blocks = if keepPages then decodeBlocksPaged(blocksArr, 0) else decodeBlocks(blocksArr);
   let metaJson = getOr(doc, "metadata", doc);
   let meta = decodeMetadata(metaJson);
-  {metadata: meta, blocks: blocks, textLayer: decodeTextLayer(doc)}
+  {metadata: meta, blocks: blocks, textLayer: decodeTextLayer(doc), warnings: []}
 }
 
 -- =====================================================================
@@ -525,7 +527,7 @@ export func parsePdfLadder(filepath: string, projectRoot: string)
           -- escalation above is automatic, so a scanned PDF hits it on the
           -- DEFAULT backend, not only when someone asks for docling by name.
           else Err({code: "pdf_backend_failed", textLayer: pdfTextLayerUnknown(),
-                    message: "no text layer (pdftotext: ${first.message}) and OCR found nothing (docling: ${ocr.message}) — if docling is not installed, run: docparse --install-backends"})
+                    message: "text extraction failed (pdftotext: ${first.message}) and so did OCR (docling: ${ocr.message}) — if docling is not installed, run: docparse --install-backends"})
     }
   }
 
@@ -554,11 +556,11 @@ export func parsePdfWithFallback(backend: string, filepath: string, projectRoot:
 -- Fetch word positions for a PDF via pure-AILANG poppler `pdftotext -bbox`,
 -- used to resolve what a highlight covers.
 --
--- Returns [] on any failure. Missing word positions must degrade to unanchored
--- annotations, never block the parse: the comment text itself is still worth
--- returning, and an annotation that says "page 3" is honest where a guessed
--- span would not be.
-export func fetchPdfWords(filepath: string, _projectRoot: string) -> [PdfWord] ! {FS, Process} =
+-- Missing word positions must degrade to unanchored annotations, never block the
+-- parse: the comment text itself is still worth returning, and an annotation
+-- that says "page 3" is honest where a guessed span would not be. The caller
+-- turns Err into a warning (orchPdfAnnotations).
+export func fetchPdfWords(filepath: string, _projectRoot: string) -> Result[[PdfWord], string] ! {FS, Process} =
   runPdfWords(filepath)
 
 pure func decodeWords(items: [Json]) -> [PdfWord] =
@@ -629,13 +631,14 @@ pure func pdfPopplerBlockHasSubstance(b: Block) -> bool =
 pure func pdfPopplerHasSubstance(blocks: [Block]) -> bool =
   any(pdfPopplerBlockHasSubstance, blocks)
 
-func pdfRunPdftotextNative(filepath: string, paged: bool) -> Result[ExternalDocResult, string] ! {Process} =
+func pdfRunPdftotextNative(filepath: string, paged: bool) -> Result[ExternalDocResult, string] ! {FS, Process} =
   match runPdftotext(filepath, paged) {
     Err(e) => Err(e),
     Ok(res) => Ok({
       metadata: res.metadata,
       blocks: res.blocks,
-      textLayer: pdfPopplerToTextLayer(res.textLayer)
+      textLayer: pdfPopplerToTextLayer(res.textLayer),
+      warnings: []
     })
   }
 
@@ -656,11 +659,11 @@ func pdfRunPopplerNative(filepath: string, slides: bool) -> Result[ExternalDocRe
       let allTextless = tl.pages > 0 && listLength(tl.textlessPages) >= tl.pages;
       if not pdfPopplerHasSubstance(raw.blocks) && not allTextless then {
         let name = if slides then "poppler-slides" else "poppler";
-        Err("backend '${name}' extracted no content (0 blocks) from ${filepath} (no text layer?).")
+        Err("backend '${name}' extracted no content (0 blocks) from ${filepath}.")
       } else {
         let baseMeta = emptyMetadata();
         let meta: DocMetadata = { baseMeta | pageCount: pageCount };
-        Ok({ metadata: meta, blocks: raw.blocks, textLayer: tl })
+        Ok({ metadata: meta, blocks: raw.blocks, textLayer: tl, warnings: raw.warnings })
       }
     }
   }
