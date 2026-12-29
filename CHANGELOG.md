@@ -9,6 +9,15 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.81.1](https://github.com/sunholo-data/ailang-parse/compare/v0.81.0...v0.81.1) — 2026-12-29
+
+**Requires AILANG >= 1.7.0** (unchanged).
+
+### Fixed
+- **A page range on an encrypted scan sent the whole file to the model.** These files (they open without a password but cannot be cut in memory) relied on Gemini's `page_options`, and Vertex AI (eu) was seen to read other pages anyway. Poppler now cuts the selected pages first, so only they are sent, for the title/author lookup too. `page_options` is left for files neither can cut.
+
+---
+
 ## [v0.81.0](https://github.com/sunholo-data/ailang-parse/compare/v0.80.0...v0.81.0) — 2026-12-29
 
 **Requires AILANG >= 1.7.0** (unchanged from v0.80.0). `aiCallsUsed` is now the number of PDF pages sent to the model, and a page range is a per-request option.

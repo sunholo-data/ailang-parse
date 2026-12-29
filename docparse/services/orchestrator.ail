@@ -107,7 +107,7 @@ import docparse/services/pdf_furniture (pdfFurnitureApply)
 import docparse/services/pdf_pages (pdfXfaPackets, pdfPagesCount)
 import docparse/services/pdf_xfa (xfaParse, XfaForm)
 import docparse/services/pdf_annotations (scanAnnotations, scanAnnotationsDetailed, annotationsAsBlocks, annotationsAsBlocksAnchored)
-import docparse/services/pdf_ai_pages (parsePdfPagedResult, pdfDocPageCount)
+import docparse/services/pdf_ai_pages (parsePdfPagedResult, pdfDocPageCount, parsePdfSelectedPagedResult, parsePdfMetadataPaged)
 import docparse/services/direct_ai_parser (
   parsePdfResult, parsePdfMetadataPage, parsePdfSelectedPagesResult, PageBlocks, parseDocumentImage, parseAudio, parseVideo
 )
@@ -1492,13 +1492,13 @@ pure func orchProbePage(pageSpec: string, counted: int) -> int
 func orchPdfAiPages(filepath: string, opts: ParseOptions, pageSpec: string, how: string)
   -> Result[ParseOutcome, AIError] ! {IO, FS, AI, Env, Net, Process, Clock} = {
   let counted = pdfDocPageCount(filepath);
-  let probe = parsePdfMetadataPage(filepath, orchProbePage(pageSpec, counted));
+  let probe = parsePdfMetadataPaged(filepath, orchProbePage(pageSpec, counted));
   let total = if counted > 0 then counted else probe.pageCount;
   let meta = {probe | pageCount: total};
   let selected = pdfParsePageSpec(pageSpec, total);
   let aiResult = match selected {
     [] => parsePdfPagedResult(filepath),
-    _ => match parsePdfSelectedPagesResult(filepath, selected) {
+    _ => match parsePdfSelectedPagedResult(filepath, selected) {
       Err(e) => Err(e),
       Ok(pageBlocks) => Ok(orchEmitOcrPages(pageBlocks))
     }
@@ -1757,7 +1757,7 @@ func orchPdfHybrid(filepath: string, opts: ParseOptions, pageSpec: string)
             concat(["Parsed PDF (hybrid/poppler, 0 AI pages): ${show(countBlocks(blocks))} blocks"], ann.notes),
             ann.warnings, 0))
         },
-        _ => match parsePdfSelectedPagesResult(filepath, aiPages) {
+        _ => match parsePdfSelectedPagedResult(filepath, aiPages) {
           Err(e) => Err(e),
           Ok(ocrPages) => {
             let merged = orchSplicePdfPages(baseBlocks, ocrPages);
