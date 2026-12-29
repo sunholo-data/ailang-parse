@@ -596,7 +596,13 @@ export func parsePdfViaBackend(backend: string, filepath: string, projectRoot: s
 -- that broke. Backends that do not audit (docling) are never judged by it.
 export func parsePdfChecked(backend: string, filepath: string, projectRoot: string)
     -> Result[ExternalDocResult, PdfFailure] ! {FS, Process} =
-  match pdfRunBackend(backend, filepath, projectRoot) {
+  parsePdfCheckedLimited(backend, filepath, projectRoot, 0)
+
+-- The same with the bytes of pictures the poppler backends keep per document:
+-- 0 is the default, below 0 no limit.
+export func parsePdfCheckedLimited(backend: string, filepath: string, projectRoot: string, pictureLimit: int)
+    -> Result[ExternalDocResult, PdfFailure] ! {FS, Process} =
+  match pdfRunBackend(backend, filepath, projectRoot, pictureLimit) {
     Err(e) => Err({code: "pdf_backend_failed", message: e, textLayer: pdfTextLayerUnknown()}),
     Ok(res) =>
       if pdfTextLayerSparse(res.textLayer)
@@ -642,8 +648,8 @@ func pdfRunPdftotextNative(filepath: string, paged: bool) -> Result[ExternalDocR
     })
   }
 
-func pdfRunPopplerNative(filepath: string, slides: bool) -> Result[ExternalDocResult, string] ! {FS, Process} =
-  match runPopplerRaw(filepath, slides) {
+func pdfRunPopplerNative(filepath: string, slides: bool, pictureLimit: int) -> Result[ExternalDocResult, string] ! {FS, Process} =
+  match runPopplerRaw(filepath, slides, pictureLimit) {
     Err(e) => Err(e),
     Ok(raw) => {
       let pageCount = if raw.pageCount > 0 then raw.pageCount else pdfInfoPageCount(filepath);
@@ -668,19 +674,30 @@ func pdfRunPopplerNative(filepath: string, slides: bool) -> Result[ExternalDocRe
     }
   }
 
-func pdfRunBackend(backend: string, filepath: string, projectRoot: string) -> Result[ExternalDocResult, string] ! {FS, Process} =
+-- An adapter's JSON cut off at the process output limit fails to decode, and
+-- the runner cannot tell that from bad JSON: name the limit as a cause.
+pure func pdfBackendErrorText(msg: string) -> string
+  tests [("exec failed: x", "exec failed: x"),
+         ("JSON decode failed: eof", "JSON decode failed: eof. If the result was larger than the process output limit, raise it with DOCPARSE_PROCESS_MAX_OUTPUT (bytes).")]
+{
+  if startsWith(msg, "JSON decode failed")
+  then "${msg}. If the result was larger than the process output limit, raise it with DOCPARSE_PROCESS_MAX_OUTPUT (bytes)."
+  else msg
+}
+
+func pdfRunBackend(backend: string, filepath: string, projectRoot: string, pictureLimit: int) -> Result[ExternalDocResult, string] ! {FS, Process} =
   -- Poppler-only backends run 100% in pure AILANG (zero Python / zero uv):
   -- pdftotext, pdftotext-paged, poppler, poppler-slides (and words above).
   if backend == "pdftotext" then pdfRunPdftotextNative(filepath, false)
   else if backend == "pdftotext-paged" then pdfRunPdftotextNative(filepath, true)
-  else if backend == "poppler" then pdfRunPopplerNative(filepath, false)
-  else if backend == "poppler-slides" then pdfRunPopplerNative(filepath, true)
+  else if backend == "poppler" then pdfRunPopplerNative(filepath, false, pictureLimit)
+  else if backend == "poppler-slides" then pdfRunPopplerNative(filepath, true, pictureLimit)
   else {
     -- Python-library backends (docling, rapidocr-image, liteparse, enterprise
     -- OCR plugins) run through `uv run` so deps resolve from the managed env.
     let layout = backendLayout(projectRoot, backend);
     match runJson("uv", layout.uvArgs ++ ["python", layout.adapter, backend, filepath]) {
-      Err(e) => Err(formatError(e)),
+      Err(e) => Err(pdfBackendErrorText(formatError(e))),
       Ok(doc) => Ok(decodeAdapterDocPages(doc, true))
     }
   }
@@ -695,7 +712,7 @@ export func parsePdfPagesViaBackend(backend: string, filepath: string, pages: [i
       let layout = backendLayout(projectRoot, backend);
       let pagesCsv = join(",", map(\p. show(p), pages));
       match runJson("uv", layout.uvArgs ++ ["python", layout.adapter, backend, filepath, pagesCsv]) {
-        Err(e) => Err(formatError(e)),
+        Err(e) => Err(pdfBackendErrorText(formatError(e))),
         Ok(doc) => Ok(decodeAdapterDocPages(doc, true))
       }
     }

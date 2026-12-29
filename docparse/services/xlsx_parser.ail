@@ -41,9 +41,50 @@ export func parseXlsx(filepath: string) -> [Block] ! {FS} =
 -- and pattern fills, theme colours with no theme to resolve them against).
 -- A file whose colour is silently dropped reads exactly like a file with no
 -- colour — that is the defect these exist to prevent.
-export func parseXlsxWithWarnings(filepath: string) -> XlsxParsed ! {FS} {
-  -- Load shared strings table via streaming fold (O(1) memory per element, capped at 100K)
-  let sharedStrings = loadSharedStrings(filepath);
+export func parseXlsxWithWarnings(filepath: string) -> XlsxParsed ! {FS} =
+  parseXlsxLimited(filepath, 0)
+
+-- Rows read per sheet unless the caller says otherwise. Rows left out are
+-- always reported in `warnings` (xlsxRowLimitWarning).
+export pure func xlsxDefaultRowLimit() -> int = 5000
+
+-- A caller's limit: 0 is the default, below 0 is no limit.
+export pure func xlsxRowCap(limit: int) -> int
+  ensures { result > 0 }
+  tests [(0, 5000), (20000, 20000), (-1, 1000000000)]
+{
+  if limit < 0 then 1000000000 else if limit == 0 then xlsxDefaultRowLimit() else limit
+}
+
+-- Unique texts and merged ranges grow with the rows, so their caps follow the
+-- row limit up from 50,000 and 500 (never below): raising only the rows would
+-- return them with empty cells.
+pure func xlsxStringCap(limit: int) -> int
+  tests [(0, 50000), (100, 50000), (20000, 200000), (-1, 1000000000)]
+{
+  if limit < 0 then 1000000000 else if limit * 10 > 50000 then limit * 10 else 50000
+}
+
+pure func xlsxMergeCap(limit: int) -> int
+  tests [(0, 500), (20000, 2000), (-1, 1000000000)]
+{
+  if limit < 0 then 1000000000 else if limit / 10 > 500 then limit / 10 else 500
+}
+
+pure func xlsxLimitHint() -> string =
+  "To read more, parse the workbook itself with --xlsx-row-limit N, or none for no limit (DOCPARSE_XLSX_ROW_LIMIT; API option xlsxRowLimit)."
+
+pure func xlsxRowLimitWarning(sheet: string, cap: int) -> string =
+  "Sheet ${sheet}: only the first ${intToStr(cap)} rows were read; the rows after them are missing. ${xlsxLimitHint()}"
+
+pure func xlsxMergeLimitWarning(sheet: string, cap: int) -> string =
+  "Sheet ${sheet}: only the first ${intToStr(cap)} merged ranges were read; cells in the others appear unmerged. ${xlsxLimitHint()}"
+
+-- parseXlsxWithWarnings with a row limit per sheet (see xlsxRowCap).
+export func parseXlsxLimited(filepath: string, rowLimit: int) -> XlsxParsed ! {FS} {
+  -- Load shared strings table via streaming fold (O(1) memory per element)
+  let stringCap = xlsxStringCap(rowLimit);
+  let sharedStrings = loadSharedStrings(filepath, stringCap);
   let stringCount = mapSize(sharedStrings);
   -- Direct cell colours, resolved once per workbook and keyed by xf index
   let styles = loadXlsxStyles(filepath);
@@ -57,15 +98,15 @@ export func parseXlsxWithWarnings(filepath: string) -> XlsxParsed ! {FS} {
     _ => xlsxReadPersons(filepath)
   };
   let sheetsParsed = parseSheetsWithNames(filepath, parts, sharedStrings, styles,
-                                          map(xlsxPairKey, sheets), plan, persons);
+                                          map(xlsxPairKey, sheets), plan, persons, rowLimit);
   let orphans = xlsxOrphanComments(filepath, plan, persons);
   let parsed = { blocks: concat(sheetsParsed.blocks, orphans.blocks),
                  warnings: concat(sheetsParsed.warnings, orphans.warnings) };
   -- Warn if shared strings were truncated
-  let blocks = if stringCount >= 50000
+  let blocks = if stringCount >= stringCap
   then {
     let warning = mkText(
-      "Warning: spreadsheet has more than 50,000 unique text values. Some cell text may be missing. For large datasets, consider CSV format.",
+      "Warning: spreadsheet has more than ${intToStr(stringCap)} unique text values. Some cell text may be missing. ${xlsxLimitHint()}",
       "warning", 0
     );
     warning :: parsed.blocks
@@ -367,22 +408,22 @@ export func parseXlsxMetadata(filepath: string) -> DocMetadata ! {FS} {
 -- Load the shared strings table from xl/sharedStrings.xml
 -- Uses scanFold for zero-copy streaming: reads ZIP entry directly into XML
 -- decoder without materializing the decompressed XML string.
--- Cap at 100K strings to bound memory and time. Cells referencing strings
--- beyond the cap get empty text. Covers 99%+ of business spreadsheets.
-func loadSharedStrings(filepath: string) -> Map[int, string] ! {FS} {
-  match scanFold(filepath, "xl/sharedStrings.xml", "si", { pairs: [], idx: 0 }, xlsxFoldSi) {
+-- Capped (xlsxStringCap) to bound memory and time. Cells referencing strings
+-- beyond the cap get empty text, and parseXlsxLimited says so.
+func loadSharedStrings(filepath: string, cap: int) -> Map[int, string] ! {FS} {
+  match scanFold(filepath, "xl/sharedStrings.xml", "si", { pairs: [], idx: 0, cap: cap }, xlsxFoldSi) {
     Ok(acc) => mapFromList(acc.pairs),
     Err(_) => emptyMap()
   }
 }
 
 -- Fold function for scanFold: extract text from <si> and prepend (idx, text) pair
--- Stops accumulating after 100K strings (scanFold still scans but fold is O(1) skip)
-pure func xlsxFoldSi(acc: { pairs: [(int, string)], idx: int }, si: XmlNode) -> { pairs: [(int, string)], idx: int } {
-  if acc.idx >= 50000 then acc
+-- Stops accumulating at the cap (scanFold still scans but fold is O(1) skip)
+pure func xlsxFoldSi(acc: { pairs: [(int, string)], idx: int, cap: int }, si: XmlNode) -> { pairs: [(int, string)], idx: int, cap: int } {
+  if acc.idx >= acc.cap then acc
   else {
     let text = extractSiText(si);
-    { pairs: (acc.idx, text) :: acc.pairs, idx: acc.idx + 1 }
+    { pairs: (acc.idx, text) :: acc.pairs, idx: acc.idx + 1, cap: acc.cap }
   }
 }
 
@@ -686,10 +727,10 @@ type XlsxParsed = { blocks: [Block], warnings: [string] }
 
 func parseSheetsWithNames(filepath: string, entries: [string], sharedStrings: Map[int, string],
                           styles: Map[int, XlsxXfColour], names: [string],
-                          plan: XlsxCommentPlan, persons: [(string, string)]) -> XlsxParsed ! {FS} =
+                          plan: XlsxCommentPlan, persons: [(string, string)], rowLimit: int) -> XlsxParsed ! {FS} =
   foldlE(func(acc: XlsxParsed, item: (string, int)) -> XlsxParsed ! {FS} {
     let one = xlsxParseOneSheet(filepath, xlsxEntryName(item), sharedStrings, styles, names, xlsxEntryIdx(item),
-                                xlsxSheetCommentsFor(plan, xlsxEntryName(item)), persons);
+                                xlsxSheetCommentsFor(plan, xlsxEntryName(item)), persons, rowLimit);
     { blocks: concat(acc.blocks, one.blocks), warnings: concat(acc.warnings, one.warnings) }
   }, { blocks: [], warnings: [] }, xlsxIndexed(entries, 0))
 
@@ -708,14 +749,14 @@ pure func xlsxIndexed(entries: [string], idx: int) -> [(string, int)] =
 -- Everything large here is local to this frame, so it is freeable on return.
 func xlsxParseOneSheet(filepath: string, entry: string, sharedStrings: Map[int, string],
                        styles: Map[int, XlsxXfColour], names: [string], idx: int,
-                       commentParts: XlsxSheetComments, persons: [(string, string)]) -> XlsxParsed ! {FS} {
+                       commentParts: XlsxSheetComments, persons: [(string, string)], rowLimit: int) -> XlsxParsed ! {FS} {
   let sheetName = xlsxGetSheetName(names, idx, entry);
   -- Cell comments follow their sheet, each anchored to the cell (and the
   -- cell's value) it annotates. Read the comment records before streaming so
   -- the row fold can collect the anchor cells' text as it goes.
   let comments = xlsxSheetCommentRecords(filepath, commentParts, persons);
   let refs = filter(\r. length(r) > 0, dedup(map(\c. c.ref, comments)));
-  let streamed = xlsxStreamSheet(filepath, entry, sharedStrings, styles, refs);
+  let streamed = xlsxStreamSheet(filepath, entry, sharedStrings, styles, refs, rowLimit);
   let links = xlsxLoadLinks(filepath, entry);
   let linked = xlsxApplyLinks(streamed.rows, streamed.positions, links, sheetName);
   let blocks = xlsxSheetBlocks(linked.rows, sheetName);
@@ -723,11 +764,15 @@ func xlsxParseOneSheet(filepath: string, entry: string, sharedStrings: Map[int, 
   let condFmt = xlsxConditionalFormats(filepath, entry);
   let cleanName = xlsxCleanSheetName(sheetName);
   { blocks: concat(blocks, wrapped),
-    warnings: concat(linked.warnings, concat(concat(xlsxCondFmtWarning(cleanName, condFmt),
+    warnings: concat(xlsxCutWarnings(cleanName, rowLimit, streamed.rowsCut, streamed.mergesCut), concat(linked.warnings, concat(concat(xlsxCondFmtWarning(cleanName, condFmt),
                             concat(xlsxFlagWarnings(cleanName, streamed.flags),
                                    map(\g. xlsxGapWarning(cleanName, g), streamed.gaps))),
-                     xlsxUncachedWarning(cleanName, streamed.uncached))) }
+                     xlsxUncachedWarning(cleanName, streamed.uncached)))) }
 }
+
+pure func xlsxCutWarnings(sheet: string, rowLimit: int, rowsCut: bool, mergesCut: bool) -> [string] =
+  concat(if rowsCut then [xlsxRowLimitWarning(sheet, xlsxRowCap(rowLimit))] else [],
+         if mergesCut then [xlsxMergeLimitWarning(sheet, xlsxMergeCap(rowLimit))] else [])
 
 -- Fold-accumulator record for streaming one worksheet out of the ZIP.
 type XlsxStreamFold = {
@@ -752,44 +797,52 @@ type XlsxStreamFold = {
   -- Shared-formula masters seen so far, by si (see xlsxRowFormulas), and the
   -- number of formula cells saved without a cached value.
   shared: Map[int, XlsxSharedF],
-  uncached: int
+  uncached: int,
+  -- Most rows to keep, and whether a row with cells came after them.
+  cap: int,
+  cut: bool
 }
 
 -- Stream one worksheet straight out of the ZIP archive: one streaming pass
 -- over <mergeCell> (capped at 500, matching parseElements) and one over
 -- <row>. Returns rows in document order plus the displayed text of any cell
 -- referenced by a comment. The sheet XML string is never materialised.
-func xlsxStreamSheet(filepath: string, entry: string, ss: Map[int, string], styles: Map[int, XlsxXfColour], refs: [string])
-    -> { rows: [[TableCell]], positions: [int], texts: [(string, string)], flags: [string], gaps: [(int, int)], uncached: int } ! {FS} {
-  let merges = match scanFoldStep(filepath, entry, "mergeCell", { merges: [], count: 0 }, xlsxFoldMerge) {
-    Ok(acc) => reverse(acc.merges),
-    Err(_) => []
+func xlsxStreamSheet(filepath: string, entry: string, ss: Map[int, string], styles: Map[int, XlsxXfColour], refs: [string], rowLimit: int)
+    -> { rows: [[TableCell]], positions: [int], texts: [(string, string)], flags: [string], gaps: [(int, int)], uncached: int, rowsCut: bool, mergesCut: bool } ! {FS} {
+  let (merges, mergesCut) = match scanFoldStep(filepath, entry, "mergeCell",
+                                               { merges: [], count: 0, cap: xlsxMergeCap(rowLimit), cut: false }, xlsxFoldMerge) {
+    Ok(acc) => (reverse(acc.merges), acc.cut),
+    Err(_) => ([], false)
   };
   match scanFoldStep(filepath, entry, "row",
     { rows: [], positions: [], count: 0, ss: ss, styles: styles, flagged: xlsxAnyFlagged(styles), flags: [],
-      merges: merges, refs: refs, texts: [], lastRow: 0, gaps: [], shared: emptyMap(), uncached: 0 },
+      merges: merges, refs: refs, texts: [], lastRow: 0, gaps: [], shared: emptyMap(), uncached: 0, cap: xlsxRowCap(rowLimit), cut: false },
     xlsxFoldRowStep) {
-    Ok(acc) => { rows: reverse(acc.rows), positions: reverse(acc.positions), texts: acc.texts, flags: acc.flags, gaps: reverse(acc.gaps), uncached: acc.uncached },
-    Err(_) => { rows: [], positions: [], texts: [], flags: [], gaps: [], uncached: 0 }
+    Ok(acc) => { rows: reverse(acc.rows), positions: reverse(acc.positions), texts: acc.texts, flags: acc.flags, gaps: reverse(acc.gaps), uncached: acc.uncached, rowsCut: acc.cut, mergesCut: mergesCut },
+    Err(_) => { rows: [], positions: [], texts: [], flags: [], gaps: [], uncached: 0, rowsCut: false, mergesCut: mergesCut }
   }
 }
 
--- Streaming fold over <mergeCell>: accumulate regions, cap at 500.
-pure func xlsxFoldMerge(acc: { merges: [XlsxMerge], count: int }, node: XmlNode)
-    -> FoldStep[{ merges: [XlsxMerge], count: int }] {
-  if acc.count >= 500 then Stop(acc)
-  else Continue({ merges: xlsxParseMergeRef(getOrElse(getAttr(node, "ref"), "")) :: acc.merges,
+-- Streaming fold over <mergeCell>: accumulate regions up to the cap.
+pure func xlsxFoldMerge(acc: { merges: [XlsxMerge], count: int, cap: int, cut: bool }, node: XmlNode)
+    -> FoldStep[{ merges: [XlsxMerge], count: int, cap: int, cut: bool }] {
+  if acc.count >= acc.cap then Stop({ acc | cut: true })
+  else Continue({ acc | merges: xlsxParseMergeRef(getOrElse(getAttr(node, "ref"), "")) :: acc.merges,
                   count: acc.count + 1 })
 }
 
--- Streaming fold over <row>: parse rows (merge-aware, capped at 5000) and
+-- Streaming fold over <row>: parse rows (merge-aware, capped at acc.cap) and
 -- collect the displayed text of any comment-anchor cell on the way past.
--- Stops early once the row cap is reached AND every anchor has been found;
+-- Stops at the first row with cells past the cap (which marks the sheet as cut)
+-- once every anchor has been found;
 -- otherwise keeps scanning (O(1) per skipped row) so anchors beyond the cap
 -- still resolve, as the previous whole-XML pass did.
 pure func xlsxFoldRowStep(acc: XlsxStreamFold, rowNode: XmlNode) -> FoldStep[XlsxStreamFold] {
-  if acc.count >= 5000 then
-    (if xlsxRefsAllFound(acc.refs, acc.texts) then Stop(acc) else Continue(acc))
+  if acc.count >= acc.cap then {
+    let seen = if acc.cut || not xlsxRowHasCells(rowNode) then acc else { acc | cut: true };
+    let found = { seen | texts: xlsxCollectRefTexts(findAll(rowNode, "c"), acc.ss, acc.refs, acc.texts) };
+    if found.cut && xlsxRefsAllFound(found.refs, found.texts) then Stop(found) else Continue(found)
+  }
   else {
     let rowNum = xlsxRowNumber(rowNode);
     let built = xlsxBuildRowAt(rowNode, rowNum, acc.ss, acc.styles, acc.merges);
@@ -812,9 +865,7 @@ pure func xlsxFoldRowStep(acc: XlsxStreamFold, rowNode: XmlNode) -> FoldStep[Xls
       else acc.flags;
     let acc2 = { acc | texts: texts, flags: flags, shared: fx.shared, uncached: fx.uncached };
     let acc3 = if xlsxRowHasCells(rowNode) then xlsxPlaceRow(acc2, cells, rowNum) else acc2;
-    if acc3.count >= 5000 && xlsxRefsAllFound(acc3.refs, acc3.texts)
-    then Stop(acc3)
-    else Continue(acc3)
+    Continue(acc3)
   }
 }
 
@@ -827,7 +878,7 @@ pure func xlsxFoldRowStep(acc: XlsxStreamFold, rowNode: XmlNode) -> FoldStep[Xls
 -- below it) collapses to a single blank separator row, recorded in gaps so
 -- the caller can warn. A gap never produces thousands of blank rows.
 --
--- Filled rows count toward the 5000-row cap like any other. Leading empty
+-- Filled rows count toward the row cap like any other. Leading empty
 -- rows are not filled (the first row stays the header), and trailing ones
 -- never appear: filling happens only when a later row with cells arrives,
 -- and never when that row would not fit under the cap. A row with no r=, or
@@ -846,10 +897,10 @@ pure func xlsxPlaceRowGap(acc: XlsxStreamFold, cells: [TableCell], rowNum: int) 
   let gap = if acc.count == 0 then 0 else r - acc.lastRow - 1;
   let fill = xlsxGapFill(gap, xlsxMaxRowGap());
   let gaps = if gap > xlsxMaxRowGap() then (acc.lastRow + 1, r - 1) :: acc.gaps else acc.gaps;
-  if acc.count + fill >= 5000
+  if acc.count + fill >= acc.cap
   -- No room for this row after its gap: the cap is reached here, and the
   -- blank rows would only have been trailing ones.
-  then { acc | count: 5000, lastRow: r, gaps: gaps }
+  then { acc | count: acc.cap, lastRow: r, gaps: gaps, cut: true }
   else {
     let filled = if fill == 0 then acc.rows else xlsxBlankRows(acc.merges, acc.lastRow + 1, fill, acc.rows);
     -- Zero identifies a collapsed separator, never a real source row.
@@ -964,18 +1015,19 @@ export pure func parseSheetXmlWithRels(xml: string, sharedStrings: Map[int, stri
     };
     let folded = match parseFoldStep(sanitizeXml(xml), "row",
       { rows: [], positions: [], count: 0, ss: sharedStrings, styles: emptyMap(), flagged: false, flags: [],
-        merges: merges, refs: [], texts: [], lastRow: 0, gaps: [], shared: emptyMap(), uncached: 0 }, xlsxFoldRowStep) {
+        merges: merges, refs: [], texts: [], lastRow: 0, gaps: [], shared: emptyMap(), uncached: 0, cap: xlsxDefaultRowLimit(), cut: false }, xlsxFoldRowStep) {
       Ok(acc) => acc,
       Err(_) => { rows: [], positions: [], count: 0, ss: sharedStrings, styles: emptyMap(), flagged: false, flags: [],
-        merges: merges, refs: [], texts: [], lastRow: 0, gaps: [], shared: emptyMap(), uncached: 0 }
+        merges: merges, refs: [], texts: [], lastRow: 0, gaps: [], shared: emptyMap(), uncached: 0, cap: xlsxDefaultRowLimit(), cut: false }
     };
     let links = match parseFoldStep(sanitizeXml(xml), "hyperlink", xlsxEmptyLinks(xlsxHyperlinkRels(relsXml)), xlsxFoldLink) {
       Ok(acc) => acc, Err(_) => xlsxEmptyLinks(emptyMap())
     };
     let linked = xlsxApplyLinks(reverse(folded.rows), reverse(folded.positions), links, sheetName);
     { blocks: xlsxSheetBlocks(linked.rows, sheetName),
-      warnings: concat(linked.warnings, concat(map(\g. xlsxGapWarning(sheetName, g), reverse(folded.gaps)),
-        xlsxUncachedWarning(sheetName, folded.uncached))) }
+      warnings: concat(xlsxCutWarnings(sheetName, 0, folded.cut, false),
+        concat(linked.warnings, concat(map(\g. xlsxGapWarning(sheetName, g), reverse(folded.gaps)),
+          xlsxUncachedWarning(sheetName, folded.uncached)))) }
   }
 }
 
@@ -1018,9 +1070,6 @@ pure func xlsxFormatSheetName(name: string) -> string {
   }
   else name
 }
-
--- Row cap per sheet: 5000 (inlined in parseSheetXml to work around Go codegen bug
--- where module-level let bindings used as function args kill codegen)
 
 -- Parse all rows (direct recursion to avoid closure allocation)
 pure func parseXlsxRows(rows: [XmlNode], sharedStrings: Map[int, string]) -> [[TableCell]] =

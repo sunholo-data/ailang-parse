@@ -11,21 +11,23 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ## [v0.82.0](https://github.com/sunholo-data/ailang-parse/compare/v0.81.1...v0.82.0) — 2026-12-29
 
-**Requires AILANG >= 1.7.0** (unchanged). Large PDFs parse, and whatever still has to be left out is reported.
+**Requires AILANG >= 1.7.0** (unchanged). Large PDFs parse, limits can be raised, and whatever a limit leaves out is reported.
 
-**Breaking for code that calls the PDF modules directly:** `ExternalDocResult` and `PopplerLayoutRaw` have a new field `warnings: [string]`; `runPdfWords` and `fetchPdfWords` return a `Result`; `runPdftotext` and `runPdfWords` need `FS` as well as `Process`. The CLI, the hosted API and the SDKs are unaffected.
+**Breaking for code that calls the PDF modules directly:** `ExternalDocResult` and `PopplerLayoutRaw` have a new field `warnings: [string]`; `runPdfWords` and `fetchPdfWords` return a `Result`; `runPdftotext` and `runPdfWords` need `FS` as well as `Process`; `runPopplerRaw` takes a picture limit. Code that builds `ParseOptions` by hand must add `pdfPictureLimit: 0, xlsxRowLimit: 0`. The CLI, the hosted API and the SDKs are unaffected.
 
 ### Fixed
+- **Excel sheets over 5,000 rows lost the rest without a word.** The limit stays the default, but is now reported and can be raised. The same goes for merged ranges past 500.
 - **Large PDFs failed with "0 blocks (no text layer?)"** on `poppler`, `auto-local`, `auto-free` and `hybrid`. The runtime keeps 10 MB of a command's output, and word positions pass that at around 100 dense pages (40 CFR 122: 128 pages, 11 MB). The cut-off output read as an empty document. It is now read in full through a temp file.
 - **The default `pdftotext` backend cut very long documents short without an error.** Past 10 MB of text the rest was dropped and the exit code was 0. Same fix.
-- **PDFs with thousands of pictures stopped at "FS budget exhausted: limit=5000".** The limit is now 1,000,000, a guard against runaway loops; the console output limit is raised with it.
+- **PDFs with thousands of pictures stopped at "FS budget exhausted: limit=5000".** The file and console operation budgets are gone: the installed command had no way to raise them.
 - **PDFs drawn from hundreds of thousands of tiny pictures** (UFC 3-240-13FN: 393,944) ran out of file operations while the temporary files were deleted one by one. The folder is now removed in one step.
 - **A failed PDF read names its cause** (output limit, timeout, missing program) instead of "no text layer".
 
 ### Added
-- **Warnings, on the console and in the JSON `warnings`, for losses that were silent:** pictures left out, fonts/links/pictures unreadable because `pdftohtml` failed, words that could not be re-read with `pdftotext`, comments listed without the text they mark.
-- `DOCPARSE_PROCESS_MAX_OUTPUT` (bytes, default 256 MB) for `bin/docparse`. The installed `docparse` and `docparse-pdf` commands use the same default, and `docparse` now has the 20-minute process timeout `docparse-pdf` had.
-- `tests/test_large_pdf.sh`, in CI.
+- **Warnings, on the console and in the JSON `warnings`, for losses that were silent:** pictures left out, fonts/links/pictures unreadable because `pdftohtml` failed, words that could not be re-read with `pdftotext`, comments listed without the text they mark, and archive files past the first 200 listed or 50 parsed.
+- **Settings that raise the limits**, listed under "Limits" in `--help` and named in each warning: `--xlsx-row-limit N|none` and `--pdf-picture-limit SIZE|none` (also `DOCPARSE_XLSX_ROW_LIMIT`, `DOCPARSE_PDF_PICTURE_LIMIT`, and `ParseOptions.xlsxRowLimit` / `pdfPictureLimit`). A value that is not a limit stops the run.
+- `--process-timeout` and `--process-max-output` (`DOCPARSE_PROCESS_MAX_OUTPUT`, bytes, default 256 MB) for `bin/docparse`. The installed `docparse` and `docparse-pdf` commands use the same default, and `docparse` now has the 20-minute process timeout `docparse-pdf` had.
+- `tests/test_large_pdf.sh` and `tests/test_limits.sh`, in CI.
 
 ---
 

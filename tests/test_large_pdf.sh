@@ -47,9 +47,9 @@ pdf(sys.argv[1] + "/heavy.pdf", 1, 4, 0, 900)  # 4 pictures, 2.1 MB each as extr
 PY
 
 pids=()
-run() { # name file backend cap
+run() { # name file backend cap [picture-limit]
   ( mkdir -p "$W/$1"
-    DOCPARSE_PROCESS_MAX_OUTPUT="$4" ./bin/docparse "$W/$2" --pdf-backend "$3" --output-dir "$W/$1" >"$W/$1.log" 2>&1 \
+    DOCPARSE_PROCESS_MAX_OUTPUT="$4" ./bin/docparse "$W/$2" --pdf-backend "$3" --output-dir "$W/$1" ${5:+--pdf-picture-limit "$5"} >"$W/$1.log" 2>&1 \
       || { echo "FAIL $1"; tail -5 "$W/$1.log"; exit 1; } ) & pids+=($!)
 }
 # -layout output of text.pdf is ~14 KB, -bbox-layout ~200 KB: 5000 cuts both.
@@ -60,6 +60,7 @@ done
 run pictures pictures.pdf auto-local 268435456
 run tiles tiles.pdf auto-local 268435456
 run heavy heavy.pdf auto-local 268435456
+run heavynone heavy.pdf auto-local 268435456 none
 # A pdftohtml that fails: the parse goes on without fonts and pictures.
 mkdir "$W/bin"; printf '#!/bin/sh\nexit 3\n' > "$W/bin/pdftohtml"; chmod +x "$W/bin/pdftohtml"
 PATH="$W/bin:$PATH" run nohtml text.pdf auto-local 268435456
@@ -74,13 +75,13 @@ for b in poppler auto-local pdftotext; do
 done
 grep -q "Page 13 line 19" "$W/pictures/pictures.pdf.md" || { echo "FAIL pictures: last page missing"; exit 1; }
 warns() { # name file text: in the console output and in the JSON
-  grep -q "$3" "$W/$1.log" && python3 -c 'import json,sys; sys.exit(not any(sys.argv[2] in w for w in json.load(open(sys.argv[1]))["warnings"]))' \
+  grep -q "$3" "$W/$1.log" && python3 -c 'import json,re,sys; sys.exit(not any(re.search(sys.argv[2], w) for w in json.load(open(sys.argv[1]))["warnings"]))' \
     "$W/$1/$2.json" "$3" || { echo "FAIL $1: no warning '$3'"; exit 1; }
 }
-warns heavy heavy.pdf "2 of 4 PDF pictures were left out"
+warns heavy heavy.pdf "2 of 4 PDF pictures were left out.*--pdf-picture-limit"
 grep -q "Page 1 line 19" "$W/tiles/tiles.pdf.md" || { echo "FAIL tiles: text missing"; exit 1; }
 warns nohtml text.pdf "pdftohtml exited 3"
-for ok in poppler-full pictures tiles; do
+for ok in poppler-full pictures tiles heavynone; do
   if grep -qi "left out\|could not be read" "$W/$ok.log"; then echo "FAIL $ok: warns although nothing is missing"; exit 1; fi
 done
 echo "large PDFs: all checks passed"

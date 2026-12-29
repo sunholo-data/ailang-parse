@@ -309,7 +309,20 @@ docparse scan.pdf --ai granite-docling           # Local Ollama (free)
 docparse scan.pdf --ai claude-haiku-4-5          # Anthropic
 ```
 
-AI usage is bounded by capability budgets (`AI @limit=200` on `main`), so costs are predictable.
+AI usage is bounded by capability budgets (`AI @limit=200` on `main`), so costs are predictable. `bin/docparse --no-budgets` lifts that cap.
+
+### Limits
+
+Anything a limit leaves out is reported as a warning, on the console and in the JSON `warnings`, naming the setting that raises it.
+
+| Limit | Default | Raise it with |
+|---|---|---|
+| Excel rows per sheet | 5,000 | `--xlsx-row-limit N` or `none`; `DOCPARSE_XLSX_ROW_LIMIT` |
+| Pictures kept per PDF (poppler backends) | 6 MB | `--pdf-picture-limit 50MB` or `none`; `DOCPARSE_PDF_PICTURE_LIMIT` |
+| Run time of an external program | 20 min | `--process-timeout 1h` (`bin/docparse`); `DOCPARSE_PROCESS_TIMEOUT` |
+| Output kept from an external program | 256 MB | `--process-max-output BYTES` (`bin/docparse`); `DOCPARSE_PROCESS_MAX_OUTPUT` |
+
+The first two also work with the installed `docparse` command.
 
 ## Dev Commands
 

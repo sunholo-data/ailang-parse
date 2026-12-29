@@ -2,9 +2,9 @@ module docparse/main
 
 import std/fs (readFile, writeFile, writeFileBytes, fileExists, removeFile, mkdirAll)
 import std/json (encode)
-import std/string (length, intToStr, floatToStr, toLower, split, contains, stringToInt, startsWith, endsWith, substring, join, find)
+import std/string (length, intToStr, floatToStr, toLower, split, contains, stringToInt, startsWith, endsWith, substring, join, find, trim)
 import std/list (last, concat, any, map, flatMap as listFlatMap, filter, length as listLength, take, foldl)
-import std/option (Some, None, isSome)
+import std/option (Option, Some, None, isSome)
 import std/bytes (fromBase64)
 import std/result (Result, Ok, Err)
 import docparse/types/document (Block, TextBlock, TableCell, SectionBlock, ParsedDocument, ExtractionResult, DocMetadata, emptyMetadata, simpleCell, mergedCell, spanCell, cellText, countBlocks, filterHeadings, filterTables, filterImages, filterSections)
@@ -91,13 +91,12 @@ import docparse/services/samples (samples, sampleResolvePath)
 --   ailang test docparse/services/docx_parser.ail
 --
 -- CAPABILITY BUDGETS:
---   IO @limit=1000000  - Console output, one line per block
---   FS @limit=1000000  - A guard against runaway loops, not a size limit. Reads and removes one temp
---                        file per picture in a PDF, and one run can parse many files: 5000 was not
---                        enough for a PDF with ~2,000 pictures.
---   AI @limit=200  - PDF page-by-page parsing + image descriptions + layout inference (2 per page × up to ~100 pages)
+--   AI @limit=200 - Paid model calls per run. bin/docparse --no-budgets lifts it.
+--   IO and FS have no budget: they grow with the documents (a PDF can hold
+--   thousands of pictures, a run hundreds of files), and FS @limit=5000 stopped
+--   real parses that a user of the installed command had no way to allow.
 
-export func main() -> () ! {IO @limit=1000000, FS @limit=1000000, AI @limit=200, Env, Clock, Net, Process} {
+export func main() -> () ! {IO, FS, AI @limit=200, Env, Clock, Net, Process} {
   -- Get filepath and flags from CLI args
   let args = getArgs();
   let stdoutFmt = getStdoutFormat(args);
@@ -279,6 +278,8 @@ export func main() -> () ! {IO @limit=1000000, FS @limit=1000000, AI @limit=200,
       projectRoot: getEnvOr("DOCPARSE_PROJECT_ROOT", ""),
       noAttachmentData: hasFlag(args, "--no-attachment-data") || getEnvOr("DOCPARSE_NO_ATTACHMENT_DATA", "") == "1",
       pdfPages: getEnvOr("DOCPARSE_PAGES", ""),
+      pdfPictureLimit: limitOption(args, "--pdf-picture-limit", "DOCPARSE_PDF_PICTURE_LIMIT"),
+      xlsxRowLimit: limitOption(args, "--xlsx-row-limit", "DOCPARSE_XLSX_ROW_LIMIT"),
       dxfEntities: hasFlag(args, "--dxf-entities") || getEnvOr("DOCPARSE_DXF_ENTITIES", "") == "1"
     };
     -- Inputs from more than one folder keep their folders below outDir, so
@@ -622,6 +623,47 @@ pure func getOutputDir(args: [string]) -> string =
     _ :: rest => getOutputDir(rest)
   }
 
+-- A limit the user may raise: a number, optionally with KB/MB/GB, or "none".
+-- "" is the default (0); "none" is no limit (-1). None: not a limit.
+pure func parseLimit(raw: string) -> Option[int]
+  tests [("", Some(0)), ("none", Some(-1)), ("20000", Some(20000)), ("50MB", Some(50000000)),
+         ("1gb", Some(1000000000)), ("0", None), ("-5", None), ("many", None), ("MB", None)]
+{
+  let v = toLower(trim(raw));
+  let n = length(v);
+  let unit = if endsWith(v, "kb") then 1000 else if endsWith(v, "mb") then 1000000
+             else if endsWith(v, "gb") then 1000000000 else 1;
+  if n == 0 then Some(0)
+  else if v == "none" then Some(0 - 1)
+  else match stringToInt(if unit == 1 then v else substring(v, 0, n - 2)) {
+    Some(k) => if k > 0 then Some(k * unit) else None,
+    None => None
+  }
+}
+
+-- The flag wins over the environment variable. A value that is not a limit
+-- stops the run: falling back to the default would leave content out.
+func limitOption(args: [string], flag: string, env: string) -> int ! {IO, Env} {
+  let given = flagValue(args, flag);
+  let raw = if hasFlag(args, flag) then (if length(given) > 0 then given else "missing") else getEnvOr(env, "");
+  match parseLimit(raw) {
+    Some(n) => n,
+    None => {
+      eprintln("Error: ${flag} (${env}) takes a number above 0, with KB, MB or GB if you like, or none for no limit (got: ${raw})");
+      exit(2);
+      0
+    }
+  }
+}
+
+pure func flagValue(args: [string], flag: string) -> string =
+  match args {
+    [] => "",
+    a :: rest =>
+      if a == flag then match rest { [] => "", v :: _ => v }
+      else flagValue(rest, flag)
+  }
+
 -- Extract --stdout md|json: emit pure Markdown or JSON to stdout with no
 -- banner/summary and no sidecar files written.
 pure func getStdoutFormat(args: [string]) -> string =
@@ -639,7 +681,8 @@ pure func isValueFlag(flag: string) -> bool =
   any(\f. f == flag, ["--output-dir", "--stdout", "--convert", "--generate", "--prompt",
                       "--reference-doc", "--reference-section", "--slide-size",
                       "--table-style", "--pdf-backend", "--pages", "--ai-resolution", "--ai",
-                      "--max-table-rows", "--header-sub", "--heading-map", "--image-backend", "--ocr-min-conf"])
+                      "--max-table-rows", "--header-sub", "--heading-map", "--image-backend", "--ocr-min-conf",
+                      "--pdf-picture-limit", "--xlsx-row-limit"])
 
 -- Positional inputs: everything that is neither a flag nor a flag's value.
 -- "describe"/"summarize" are bare-word flags that predate --flags, and the
