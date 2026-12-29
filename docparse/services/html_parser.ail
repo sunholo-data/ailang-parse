@@ -277,7 +277,7 @@ pure func htmlProcessElement(node: XmlNode) -> [Block] {
 
   -- Pre/code blocks → TextBlock with code style. If the <pre> wraps a
   -- single <code class="language-X"> child, the language tag is
-  -- captured as `code-X` in the style field; otherwise the style is
+  -- captured as `code:X` in the style field; otherwise the style is
   -- just `code`.
   else if tag == "pre" then htmlPreBlocks(node)
 
@@ -348,7 +348,7 @@ pure func htmlSummaryBlocks(node: XmlNode) -> [Block] {
 }
 
 pure func htmlPreBlocks(node: XmlNode) -> [Block] {
-  let text = htmlDeepText(node);
+  let text = getText(node);
   if length(text) > 0 then [mkText(text, htmlPreCodeStyle(node), 0)]
   else []
 }
@@ -638,7 +638,7 @@ pure func htmlInlineAbbr(node: XmlNode, text: string) -> string {
 }
 
 -- Style string for a <pre> block. If the <pre> wraps exactly one
--- <code class="language-X"> child, capture the language as `code-X`;
+-- <code class="language-X"> child, capture the language as `code:X`;
 -- otherwise return `code`.
 pure func htmlPreCodeStyle(pre: XmlNode) -> string {
   let children = getChildren(pre);
@@ -664,15 +664,15 @@ pure func htmlCodeLanguageStyle(code: XmlNode) -> string {
   }
 }
 
--- Scan from `start` forward, returning "code-<lang>" once we hit a
+-- Scan from `start` forward, returning "code:<lang>" once we hit a
 -- space, end of string, or non-language character. Lang chars are
 -- alphanumeric and `-` (e.g. "objective-c", "csharp", "html5").
 pure func htmlCodeLangAt(cls: string, start: int, i: int) -> string {
-  if i >= length(cls) then "code-${trim(htmlCodeLangSubstring(cls, start, i))}"
+  if i >= length(cls) then "code:${trim(htmlCodeLangSubstring(cls, start, i))}"
   else {
     let c = charAt(cls, i);
     if c == " " || c == "\t" || c == "\n"
-    then "code-${trim(htmlCodeLangSubstring(cls, start, i))}"
+    then "code:${trim(htmlCodeLangSubstring(cls, start, i))}"
     else htmlCodeLangAt(cls, start, i + 1)
   }
 }
@@ -846,3 +846,10 @@ pure func htmlParseDlChild(node: XmlNode) -> [Block] {
     then [mkTextRuns(text, "dd", 0, htmlRunsFor(node))]
   else []
 }
+
+pure func verifyPreCode(html: string) -> [Block]
+  tests [
+    ("<pre><code class=\"language-go\">x := 1\ny := 2</code></pre>", [mkText("x := 1\ny := 2", "code:go", 0)]),
+    ("<pre><code>x</code></pre>", [mkText("x", "code", 0)])
+  ]
+{ parseHtml(html) }
