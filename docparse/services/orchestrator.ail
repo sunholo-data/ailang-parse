@@ -109,7 +109,7 @@ import docparse/services/pdf_xfa (xfaParse, XfaForm)
 import docparse/services/pdf_annotations (scanAnnotations, scanAnnotationsDetailed, annotationsAsBlocks, annotationsAsBlocksAnchored)
 import docparse/services/pdf_ai_pages (parsePdfPagedResult, pdfDocPageCount)
 import docparse/services/direct_ai_parser (
-  parsePdfResult, parsePdfMetadata, parsePdfSelectedPagesResult, PageBlocks, parseDocumentImage, parseAudio, parseVideo
+  parsePdfResult, parsePdfMetadataPage, parsePdfSelectedPagesResult, PageBlocks, parseDocumentImage, parseAudio, parseVideo
 )
 import docparse/services/layout_ai (describeImages, enhanceBlocks, dirOf)
 
@@ -1478,13 +1478,21 @@ export pure func orchAiPagesSent(selected: int, total: int) -> int
   if selected > 0 then selected else if total > 0 then total else 1
 }
 
+-- The page the title/author lookup reads: the first selected one (page 1 when
+-- all are), so it never sends a page the caller left out. 0 = whole file, only
+-- when the page count is unknown.
+pure func orchProbePage(pageSpec: string, counted: int) -> int
+  ensures { counted > 0 || result == 0 }
+= if counted <= 0 then 0
+  else match pdfParsePageSpec(pageSpec, counted) { p :: _ => p, [] => 1 }
+
 -- Every selected page (all when pageSpec is "") read by the model: the `ai`
 -- backend, and where `hybrid` ends up on a full scan. The page count is the
 -- file's own, not the model's answer in the metadata probe.
 func orchPdfAiPages(filepath: string, opts: ParseOptions, pageSpec: string, how: string)
   -> Result[ParseOutcome, AIError] ! {IO, FS, AI, Env, Net, Process, Clock} = {
-  let probe = parsePdfMetadata(filepath);
   let counted = pdfDocPageCount(filepath);
+  let probe = parsePdfMetadataPage(filepath, orchProbePage(pageSpec, counted));
   let total = if counted > 0 then counted else probe.pageCount;
   let meta = {probe | pageCount: total};
   let selected = pdfParsePageSpec(pageSpec, total);
@@ -2177,7 +2185,7 @@ export func parseDocumentAI(filepath: string, opts: ParseOptions)
       let scan = scanAnnotationsDetailed(filepath);
       let annBlocks = annotationsAsBlocks(scan.annotations);
       let warns = orchPdfAnnotationWarning(scan.mayBeIncomplete, scan.incompleteReason);
-      let probe = parsePdfMetadata(filepath);
+      let probe = parsePdfMetadataPage(filepath, orchProbePage(opts.pdfPages, counted));
       let meta = if counted > 0 then {probe | pageCount: counted} else probe;
       let blocks = orchPdfFurniture("ai", rawBlocks, meta.pageCount);
       Ok(mkOutcome("pdf", filepath, meta,

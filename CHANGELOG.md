@@ -17,6 +17,7 @@ separately — see `sdks/` for per-SDK changelogs.
 - **`aiCallsUsed` said 1 for every whole-document AI read** (`ai` backend, and `hybrid` on a full scan), however many pages were sent. It is now the page count. Retries and the metadata probe are still not counted.
 - **The page count of an AI-read PDF came from the model's own answer.** When the model did not give one it was 0, and a requested page range was then ignored: the whole document was read. The count now comes from the file (`pdf_pages`, then `pdfinfo`), and `metadata.pageCount` with it.
 - `bin/docparse --check` and `--prove` now cover the three `pdf_poppler_*` modules added in v0.79.0; CI had been failing on their absence.
+- **The title/author lookup reads one page, not the whole PDF.** Every AI parse opened with a metadata request carrying the full file, so reading 2 pages of a 300-page scan still sent all 300. It now sends the first selected page.
 - **A page range that selects nothing is refused** (`invalid_page_range`) on every PDF backend. `--pages 9` on a 6-page PDF used to return the whole document.
 
 ### Added
