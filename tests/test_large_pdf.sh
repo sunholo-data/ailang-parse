@@ -43,6 +43,7 @@ def pdf(path, pages, pics, tiles=0, side=1):
 pdf(sys.argv[1] + "/text.pdf", 12, 0)
 pdf(sys.argv[1] + "/pictures.pdf", 13, 200)
 pdf(sys.argv[1] + "/tiles.pdf", 1, 1, 20100)
+pdf(sys.argv[1] + "/flood.pdf", 1, 1, 60000)  # ~240 MB of disk blocks as extracted; stopped at 100 MB
 pdf(sys.argv[1] + "/heavy.pdf", 1, 4, 0, 900)  # 4 pictures, 2.1 MB each as extracted; the budget is 6 MB
 PY
 
@@ -60,6 +61,8 @@ done
 run pictures pictures.pdf auto-local 268435456
 run tiles tiles.pdf auto-local 268435456
 run heavy heavy.pdf auto-local 268435456
+run flood flood.pdf auto-local 268435456
+run floodnone flood.pdf auto-local 268435456 none
 run heavynone heavy.pdf auto-local 268435456 none
 # A pdftohtml that fails: the parse goes on without fonts and pictures.
 mkdir "$W/bin"; printf '#!/bin/sh\nexit 3\n' > "$W/bin/pdftohtml"; chmod +x "$W/bin/pdftohtml"
@@ -80,8 +83,10 @@ warns() { # name file text: in the console output and in the JSON
 }
 warns heavy heavy.pdf "2 of 4 PDF pictures were left out.*--pdf-picture-limit"
 grep -q "Page 1 line 19" "$W/tiles/tiles.pdf.md" || { echo "FAIL tiles: text missing"; exit 1; }
+warns flood flood.pdf "All pictures in this PDF were left out.*--pdf-picture-limit"
+grep -q "Page 1 line 19" "$W/flood/flood.pdf.md" || { echo "FAIL flood: text missing"; exit 1; }
 warns nohtml text.pdf "pdftohtml exited 3"
-for ok in poppler-full pictures tiles heavynone; do
+for ok in poppler-full pictures tiles heavynone floodnone; do
   if grep -qi "left out\|could not be read" "$W/$ok.log"; then echo "FAIL $ok: warns although nothing is missing"; exit 1; fi
 done
 echo "large PDFs: all checks passed"
