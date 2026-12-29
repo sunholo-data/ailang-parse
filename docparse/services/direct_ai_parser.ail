@@ -562,14 +562,26 @@ export func parseVideo(filepath: string, mime: string) -> [Block] ! {FS, AI} {
   }
 }
 
--- Extract metadata from a PDF using AI
-export func parsePdfMetadata(filepath: string) -> DocMetadata ! {FS, AI} {
+-- Extract metadata from a PDF using AI. Sends the whole file: only for a PDF
+-- whose pages nothing local can count.
+export func parsePdfMetadata(filepath: string) -> DocMetadata ! {FS, AI} =
+  parsePdfMetadataPage(filepath, 0)
+
+-- The same, reading one page (1-based; 0 = the whole file). Metering counts
+-- pages, so this must not carry the rest of a long scan to the model: the page
+-- is cut out locally, or named in page_options when the file cannot be cut.
+export func parsePdfMetadataPage(filepath: string, page: int) -> DocMetadata ! {FS, AI} {
   match readFileBase64(filepath) {
     Err(_) => emptyMetadata(),
     Ok(base64Data) =>
       if length(base64Data) == 0 then emptyMetadata()
       else {
-        let media = [pdfMediaPart(base64Data, "", 1, true, "low")];
+        let cut = if page <= 0 then None
+                  else match pdfPagesSplit(base64Data) { Ok(ps) => nth(ps, page - 1), Err(_) => None };
+        let media = [match cut {
+          Some(one) => pdfMediaPart(one, "", 1, true, "low"),
+          None => pdfMediaPart(base64Data, "", page, page <= 0, "low")
+        }];
         let prompt = "Extract metadata from this PDF. Return JSON: {\"title\":\"...\",\"author\":\"...\",\"pageCount\":N}. Use empty string if unavailable. Return ONLY the JSON.";
         match callMediaResult(prompt, media, "") {
           Ok(res) => parseMetadataFromJson(aiStripJsonFence(res.text)),

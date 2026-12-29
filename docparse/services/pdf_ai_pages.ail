@@ -13,6 +13,7 @@ import std/option (Some, None)
 import std/result (Result, Ok, Err)
 import docparse/types/document (Block)
 import docparse/services/direct_ai_parser (parsePdfResult, parsePdfSinglePageResult, parsePdfSplitResult, aiPdfLongPages)
+import docparse/services/pdf_pages (pdfPagesCount)
 import docparse/services/pdf_annotations (extractAnnotations, annotationsAsBlocks)
 
 -- AI extraction of a long PDF, one page per request.
@@ -68,6 +69,17 @@ func pdfAiPagesCount(filepath: string) -> int ! {Process} =
     Err(_) => 0,
     Ok(p) => if p.exitCode != 0 then 0 else pdfAiPagesCountFromInfo(bytesToString(p.stdout))
   }
+
+-- The file's page count without asking a model: pdf_pages, then pdfinfo; 0 when
+-- neither can read it. Metering bills on this, and page selection is checked
+-- against it.
+export func pdfDocPageCount(filepath: string) -> int ! {FS, Process} = {
+  let native = match readFileBase64(filepath) {
+    Err(_) => 0,
+    Ok(data) => pdfPagesCount(data)
+  };
+  if native > 0 then native else pdfAiPagesCount(filepath)
+}
 
 export pure func pdfAiPagesPath(dir: string, page: int) -> string = "${dir}/page-${intToStr(page)}.pdf"
 
