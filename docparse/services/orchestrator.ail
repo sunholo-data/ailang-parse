@@ -107,7 +107,7 @@ import docparse/services/pdf_furniture (pdfFurnitureApply)
 import docparse/services/pdf_pages (pdfXfaPackets, pdfPagesCount)
 import docparse/services/pdf_xfa (xfaParse, XfaForm)
 import docparse/services/pdf_annotations (scanAnnotations, scanAnnotationsDetailed, annotationsAsBlocks, annotationsAsBlocksAnchored)
-import docparse/services/pdf_ai_pages (parsePdfPagedResult)
+import docparse/services/pdf_ai_pages (parsePdfPagedResult, pdfDocPageCount)
 import docparse/services/direct_ai_parser (
   parsePdfResult, parsePdfMetadata, parsePdfSelectedPagesResult, PageBlocks, parseDocumentImage, parseAudio, parseVideo
 )
@@ -129,6 +129,9 @@ export type ParseOptions = {
   noAttachmentData: bool, -- EML: omit attachment-data/attachment-ext base64
                           -- blocks from output; attachment-meta is kept. No-op
                           -- when `deep` already resolved (and dropped) them.
+  pdfPages: string,     -- PDF: physical pages to read, 1-based ("1-5,9", "3-");
+                        -- "" = all. Applied BEFORE extraction, so on ai/hybrid
+                        -- only these pages reach the model.
   dxfEntities: bool       -- DXF: append the per-entity geometry section
                           -- (docparse/services/dxf_entities). Applied by the
                           -- CLI (docparse/main.ail): dxf_entities is not a
@@ -143,6 +146,7 @@ export pure func defaultParseOptions() -> ParseOptions = {
   threaded: false,
   projectRoot: "",
   noAttachmentData: false,
+  pdfPages: "",
   dxfEntities: false
 }
 
@@ -160,7 +164,8 @@ export type ParseOutcome = {
   document: ParsedDocument,
   warnings: [string],
   notes: [string],
-  aiCallsUsed: int
+  aiCallsUsed: int      -- PDF: pages sent to the model (what metering bills);
+                        -- retries and the metadata probe are not counted
 }
 
 pure func mkOutcome(format: string, filepath: string, meta: DocMetadata,
@@ -1440,6 +1445,69 @@ pure func orchXfaOutcome(filepath: string, form: XfaForm, pages: int, pageBlocks
     concat([lead], concat(scriptNote, form.warnings)), 0)
 }
 
+-- Why a page range cannot be honoured, or "". An empty selection means "every
+-- page" further down, so a range that selects nothing must stop here: passing
+-- it on would read (and, on ai/hybrid, bill) the whole document. `total` is 0
+-- when the page count is unknown; only the paid backends refuse that.
+export pure func orchPageSpecRefusal(spec: string, total: int, paid: bool) -> string
+  tests [
+    (("", 0, true), ""),
+    (("1-3", 6, true), ""),
+    (("5-", 6, false), ""),
+    (("9", 6, true), "page range '9' selects none of this PDF's 6 page(s)"),
+    (("abc", 6, false), "page range 'abc' selects none of this PDF's 6 page(s)"),
+    (("2", 0, false), ""),
+    (("2", 0, true), "cannot apply page range '2': the PDF's page count could not be read")
+  ]
+{
+  if length(trim(spec)) == 0 then ""
+  else if total <= 0 then
+    (if paid then "cannot apply page range '${spec}': the PDF's page count could not be read" else "")
+  else match pdfParsePageSpec(spec, total) {
+    [] => "page range '${spec}' selects none of this PDF's ${show(total)} page(s)",
+    _ => ""
+  }
+}
+
+-- Pages a whole-document or selected AI read sends to the model. At least 1:
+-- the read happened even when nothing could count the pages.
+export pure func orchAiPagesSent(selected: int, total: int) -> int
+  ensures { result >= 1 && (selected <= 0 || result == selected) && (selected > 0 || total < 1 || result == total) }
+  tests [((0, 6), 6), ((2, 6), 2), ((0, 0), 1)]
+{
+  if selected > 0 then selected else if total > 0 then total else 1
+}
+
+-- Every selected page (all when pageSpec is "") read by the model: the `ai`
+-- backend, and where `hybrid` ends up on a full scan. The page count is the
+-- file's own, not the model's answer in the metadata probe.
+func orchPdfAiPages(filepath: string, opts: ParseOptions, pageSpec: string, how: string)
+  -> Result[ParseOutcome, AIError] ! {IO, FS, AI, Env, Net, Process, Clock} = {
+  let probe = parsePdfMetadata(filepath);
+  let counted = pdfDocPageCount(filepath);
+  let total = if counted > 0 then counted else probe.pageCount;
+  let meta = {probe | pageCount: total};
+  let selected = pdfParsePageSpec(pageSpec, total);
+  let aiResult = match selected {
+    [] => parsePdfPagedResult(filepath),
+    _ => match parsePdfSelectedPagesResult(filepath, selected) {
+      Err(e) => Err(e),
+      Ok(pageBlocks) => Ok(orchEmitOcrPages(pageBlocks))
+    }
+  };
+  match aiResult {
+    Err(e) => Err(e),
+    Ok(rawBlocks) => {
+      let ann = orchPdfAnnotations(filepath, opts.projectRoot);
+      let blocks = orchPdfFurniture("ai", rawBlocks, meta.pageCount);
+      Ok(mkOutcome("pdf", filepath, meta,
+        concat(blocks, ann.blocks),
+        concat(["Parsed PDF (${how}): ${show(countBlocks(blocks))} blocks"], ann.notes),
+        ann.warnings, orchAiPagesSent(listLength(selected), total)))
+    }
+  }
+}
+
 -- PDF: backend ladder, then annotations merged on EVERY path.
 --
 -- Annotations live in the /Annots object layer, which no text-extraction
@@ -1455,30 +1523,11 @@ func orchPdfBackends(filepath: string, opts: ParseOptions)
   -- with a scanned PDF to retry with the paid AI backend.
   let explicit = length(opts.pdfBackend) > 0;
   let backend = if explicit then opts.pdfBackend else "pdftotext";
-  let pageSpec = getEnvOr("DOCPARSE_PAGES", "");
-  if backend == "ai" then {
-    let meta = parsePdfMetadata(filepath);
-    let selected = pdfParsePageSpec(pageSpec, meta.pageCount);
-    let aiResult = match selected {
-      [] => parsePdfPagedResult(filepath),
-      _ => match parsePdfSelectedPagesResult(filepath, selected) {
-        Err(e) => Err(e),
-        Ok(pageBlocks) => Ok(orchEmitOcrPages(pageBlocks))
-      }
-    };
-    match aiResult {
-      Err(e) => Err(e),
-      Ok(rawBlocks) => {
-        let ann = orchPdfAnnotations(filepath, opts.projectRoot);
-        let blocks = orchPdfFurniture(backend, rawBlocks, meta.pageCount);
-        let aiCalls = match selected { [] => 1, _ => listLength(selected) };
-        Ok(mkOutcome("pdf", filepath, meta,
-          concat(blocks, ann.blocks),
-          concat(["Parsed PDF (ai): ${show(countBlocks(blocks))} blocks"], ann.notes),
-          ann.warnings, aiCalls))
-      }
-    }
-  }
+  let pageSpec = opts.pdfPages;
+  let total = if length(trim(pageSpec)) == 0 then 0 else pdfDocPageCount(filepath);
+  let refusal = orchPageSpecRefusal(pageSpec, total, backend == "ai" || backend == "hybrid");
+  if length(refusal) > 0 then Err(orchParseError("invalid_page_range", refusal))
+  else if backend == "ai" then orchPdfAiPages(filepath, opts, pageSpec, "ai")
   else if backend == "hybrid" then orchPdfHybrid(filepath, opts, pageSpec)
   else if backend == "auto-local" then orchPdfAutoLocal(filepath, opts, pageSpec)
   else if backend == "auto-free" then orchPdfAutoFree(filepath, opts, pageSpec)
@@ -1689,29 +1738,7 @@ func orchPdfHybrid(filepath: string, opts: ParseOptions, pageSpec: string)
       }
     },
     Err(f) =>
-      if f.code == "pdf_text_layer_sparse" then {
-        let meta = parsePdfMetadata(filepath);
-        let selected = pdfParsePageSpec(pageSpec, meta.pageCount);
-        let aiResult = match selected {
-          [] => parsePdfPagedResult(filepath),
-          _ => match parsePdfSelectedPagesResult(filepath, selected) {
-            Err(e) => Err(e),
-            Ok(pageBlocks) => Ok(orchEmitOcrPages(pageBlocks))
-          }
-        };
-        match aiResult {
-          Err(e) => Err(e),
-          Ok(rawBlocks) => {
-            let ann = orchPdfAnnotations(filepath, opts.projectRoot);
-            let blocks = orchPdfFurniture("ai", rawBlocks, meta.pageCount);
-            let aiCalls = match selected { [] => 1, _ => listLength(selected) };
-            Ok(mkOutcome("pdf", filepath, meta,
-              concat(blocks, ann.blocks),
-              concat(["Parsed PDF (hybrid/ai, full scan): ${show(countBlocks(blocks))} blocks"], ann.notes),
-              ann.warnings, aiCalls))
-          }
-        }
-      }
+      if f.code == "pdf_text_layer_sparse" then orchPdfAiPages(filepath, opts, pageSpec, "hybrid/ai, full scan")
       else Err(orchParseError("pdf_backend_failed",
         "PDF backend 'hybrid' failed on ${filepath}: ${f.message}"))
   }
@@ -2106,19 +2133,31 @@ export func parseDocumentAI(filepath: string, opts: ParseOptions)
   -> Result[ParseOutcome, AIError] ! {AI, Clock, Env, FS, IO, Net} = {
   let ext = orchDispatchExt(filepath);
   let format = detectFormat(ext);
-  if format == "pdf" then match parsePdfResult(filepath) {
+  -- No Process here, so only pdf_pages can count (0 when it cannot).
+  let counted = if format == "pdf" then (match readFileBase64(filepath) { Ok(d) => pdfPagesCount(d), Err(_) => 0 }) else 0;
+  let refusal = if format == "pdf" then orchPageSpecRefusal(opts.pdfPages, counted, true) else "";
+  let selected = pdfParsePageSpec(opts.pdfPages, counted);
+  if length(refusal) > 0 then Err(orchParseError("invalid_page_range", refusal))
+  else if format == "pdf" then match (match selected {
+    [] => parsePdfResult(filepath),
+    _ => match parsePdfSelectedPagesResult(filepath, selected) {
+      Err(e) => Err(e),
+      Ok(pageBlocks) => Ok(orchEmitOcrPages(pageBlocks))
+    }
+  }) {
     Err(e) => Err(e),
     Ok(rawBlocks) => {
       let scan = scanAnnotationsDetailed(filepath);
       let annBlocks = annotationsAsBlocks(scan.annotations);
       let warns = orchPdfAnnotationWarning(scan.mayBeIncomplete, scan.incompleteReason);
-      let meta = parsePdfMetadata(filepath);
+      let probe = parsePdfMetadata(filepath);
+      let meta = if counted > 0 then {probe | pageCount: counted} else probe;
       let blocks = orchPdfFurniture("ai", rawBlocks, meta.pageCount);
       Ok(mkOutcome("pdf", filepath, meta,
         concat(blocks, annBlocks),
         ["Parsed PDF (ai): ${show(countBlocks(blocks))} blocks",
          "Found ${show(listLength(scan.annotations))} annotations (unanchored — anchoring needs Process)"],
-        warns, 1))
+        warns, orchAiPagesSent(listLength(selected), meta.pageCount)))
     }
   }
   else if format == "image" then Ok(orchMedia(filepath, "image", parseDocumentImage(filepath, orchImageMime(ext))))

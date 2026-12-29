@@ -9,6 +9,22 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.80.0](https://github.com/sunholo-data/ailang-parse/compare/v0.79.0...v0.80.0) — 2026-12-29
+
+**Requires AILANG >= 1.3.0.** `aiCallsUsed` is now the number of PDF pages sent to the model, and a page range is a per-request option.
+
+### Fixed
+- **`aiCallsUsed` said 1 for every whole-document AI read** (`ai` backend, and `hybrid` on a full scan), however many pages were sent. It is now the page count. Retries and the metadata probe are still not counted.
+- **The page count of an AI-read PDF came from the model's own answer.** When the model did not give one it was 0, and a requested page range was then ignored: the whole document was read. The count now comes from the file (`pdf_pages`, then `pdfinfo`), and `metadata.pageCount` with it.
+- **A page range that selects nothing is refused** (`invalid_page_range`) on every PDF backend. `--pages 9` on a 6-page PDF used to return the whole document.
+
+### Added
+- **`ParseOptions.pdfPages`** (`"1-5,9"`, `"3-"`; `""` = all pages): physical pages to read, applied before extraction. The CLI fills it from `--pages` / `DOCPARSE_PAGES`; the orchestrator no longer reads that variable, so a server can set a range per request. **Callers that build a `ParseOptions` record by hand must add the field.**
+- `pdf_ai_pages.pdfDocPageCount`: a PDF's page count with no AI call.
+- `tests/test_ai_page_count.sh`: page counts and ranges on digital, scanned and mixed PDFs, offline.
+
+---
+
 ## [v0.79.0](https://github.com/sunholo-data/ailang-parse/compare/v0.78.0...v0.79.0) — 2026-12-22
 
 **Requires AILANG >= 1.3.0.** Pure-AILANG poppler PDF backends (`pdftotext`, `pdftotext-paged`, `words`, `poppler`, `poppler-slides`) — zero Python and zero `uv` required for all deterministic PDF parsing, scanned-PDF detection, highlight anchoring, and PDF-to-slides conversion.
