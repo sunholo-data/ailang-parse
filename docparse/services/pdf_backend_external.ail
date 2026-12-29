@@ -22,7 +22,8 @@ module docparse/services/pdf_backend_external
 --      package at assets/pdf_backends/adapter.py and std/package.assetPath
 --      resolves its absolute installed location, independent of the caller's
 --      cwd (the shim deliberately leaves you in your own directory). uv runs it
---      with `--no-project --with <backend dep>`: an ephemeral environment in
+--      with `--no-project --with <backend dep>` (the docling tiers add
+--      `--with onnxruntime`, issue #260): an ephemeral environment in
 --      uv's own cache, so nothing is written into the registry cache, the
 --      caller's cwd pyproject is ignored, and a liteparse/pdftotext run never
 --      downloads docling (pdftotext and words need only the stdlib + poppler).
@@ -115,16 +116,26 @@ pure func adapterAsset() -> string = "pdf_backends/adapter.py"
 
 -- Python distributions a backend needs in the ephemeral `--no-project` env.
 -- pdftotext and words shell out to poppler and need only the stdlib.
+--
+-- The docling tiers also carry `--with onnxruntime` (issue #260): on a
+-- text-less PDF or an image, docling's OCR step is RapidOCR, and with PyTorch
+-- importable (docling depends on easyocr) RapidOCR picks its PyTorch engine,
+-- which torch 2.6+ refuses to run — the model file is a legacy pickle
+-- checkpoint and `torch.load(weights_only=True)` rejects it ("Cannot use
+-- weights_only=True with a checkpoint that is not in the zipfile format").
+-- With onnxruntime present RapidOCR runs its ONNX engine instead and
+-- docling / docling-pages / docling-image read the same files successfully.
 pure func backendWithArgs(backend: string) -> [string]
   tests [
-    ("docling", ["--with", "docling"]),
-    ("docling-image", ["--with", "docling"]),
+    ("docling", ["--with", "docling", "--with", "onnxruntime"]),
+    ("docling-pages", ["--with", "docling", "--with", "onnxruntime"]),
+    ("docling-image", ["--with", "docling", "--with", "onnxruntime"]),
     ("rapidocr-image", ["--with", "rapidocr-onnxruntime", "--with", "pillow"]),
     ("liteparse", ["--with", "liteparse"]),
     ("pdftotext", [])
   ]
 {
-  if backend == "docling" || backend == "docling-pages" || backend == "docling-image" then ["--with", "docling"]
+  if backend == "docling" || backend == "docling-pages" || backend == "docling-image" then ["--with", "docling", "--with", "onnxruntime"]
   else if backend == "rapidocr-image" then ["--with", "rapidocr-onnxruntime", "--with", "pillow"]
   else if backend == "liteparse" then ["--with", "liteparse"]
   else []
@@ -133,9 +144,26 @@ pure func backendWithArgs(backend: string) -> [string]
 -- Lightweight ephemeral deps added even under `--project` (rapidocr-onnxruntime
 -- is ~35 MiB with bundled PP-OCRv4 weights and works offline once cached, without
 -- requiring --install-backends or PyTorch).
-pure func projectExtraWithArgs(backend: string) -> [string] =
+--
+-- The docling tiers get onnxruntime here for the same reason as backendWithArgs
+-- above (issue #260): a managed env that resolved docling but whose
+-- rapidocr-onnxruntime slice is missing or stale would otherwise hit the same
+-- PyTorch checkpoint error. Where rapidocr-onnxruntime is already present this
+-- is a no-op (onnxruntime is its own dependency, so uv resolves the same wheel).
+pure func projectExtraWithArgs(backend: string) -> [string]
+  tests [
+    ("docling", ["--with", "onnxruntime"]),
+    ("docling-pages", ["--with", "onnxruntime"]),
+    ("docling-image", ["--with", "onnxruntime"]),
+    ("rapidocr-image", ["--with", "rapidocr-onnxruntime", "--with", "pillow"]),
+    ("liteparse", []),
+    ("pdftotext", [])
+  ]
+{
   if backend == "rapidocr-image" then ["--with", "rapidocr-onnxruntime", "--with", "pillow"]
+  else if backend == "docling" || backend == "docling-pages" || backend == "docling-image" then ["--with", "onnxruntime"]
   else []
+}
 
 -- Runtime layout for the adapter: its path, and the uv arguments that
 -- precede `python <adapter>`. Priority order at the top of this file.
