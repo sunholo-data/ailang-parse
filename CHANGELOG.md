@@ -9,6 +9,14 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## Unreleased
+
+### Fixed
+- **Docker: parsed files were lost with the container.** `docker run -v $(pwd):/data docparse /data/report.docx` wrote `report.docx.json` and `report.docx.md` to `/app` inside the container. They now go to `/data` when it is mounted and writable (`scripts/docker-entrypoint.sh`); `DOCPARSE_OUTPUT_DIR` still overrides that. CI now builds the image and checks where the files land.
+- **Docker: no PDF could be parsed, and the documented `--ai` command failed.** The image now includes poppler, so PDFs with a text layer parse without AI, and `--ai <model>` works for PDFs, scans and images. AI access is granted only with `--ai`; running programs is allowed only for PDFs, and only poppler's.
+
+---
+
 ## [v0.81.0](https://github.com/sunholo-data/ailang-parse/compare/v0.80.0...v0.81.0) — 2026-12-29
 
 **Requires AILANG >= 1.7.0** (unchanged from v0.80.0). `aiCallsUsed` is now the number of PDF pages sent to the model, and a page range is a per-request option.
