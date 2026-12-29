@@ -13,6 +13,8 @@ separately — see `sdks/` for per-SDK changelogs.
 
 **Requires AILANG >= 1.7.0** (unchanged from v0.80.0). `aiCallsUsed` is now the number of PDF pages sent to the model, and a page range is a per-request option.
 
+**Breaking for code that builds `ParseOptions` by hand:** add `pdfPages: ""`. The CLI, the hosted API and the SDKs are unaffected.
+
 ### Fixed
 - **`aiCallsUsed` said 1 for every whole-document AI read** (`ai` backend, and `hybrid` on a full scan), however many pages were sent. It is now the page count. Retries and the metadata probe are still not counted.
 - **The page count of an AI-read PDF came from the model's own answer.** When the model did not give one it was 0, and a requested page range was then ignored: the whole document was read. The count now comes from the file (`pdf_pages`, then `pdfinfo`), and `metadata.pageCount` with it.
