@@ -9,6 +9,15 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.81.2](https://github.com/sunholo-data/ailang-parse/compare/v0.81.1...v0.81.2) — 2026-12-30
+
+**Requires AILANG >= 1.7.0** (unchanged).
+
+### Fixed
+- **The docling backends failed on PDFs without a text layer and on images** (#260). On a scanned PDF or a PNG, docling's OCR step is RapidOCR, and with PyTorch importable (docling depends on easyocr) RapidOCR picked its PyTorch engine, which torch 2.6+ refuses to run — the model file is a legacy pickle checkpoint and `torch.load(weights_only=True)` rejects it (`Cannot use weights_only=True with a checkpoint that is not in the zipfile format`). PDFs with a text layer kept working, so the automatic pdftotext → docling escalation failed exactly where it is needed. The docling tiers (`docling`, `docling-pages`, `docling-image`) now also run `--with onnxruntime`, both in the ephemeral `uv run --no-project` env (the installed shims) and as an overlay on the `--project` managed env (`--install-backends`): with onnxruntime present RapidOCR runs its ONNX engine instead, and all three tiers read the same files.
+
+---
+
 ## [v0.81.1](https://github.com/sunholo-data/ailang-parse/compare/v0.81.0...v0.81.1) — 2026-12-29
 
 **Requires AILANG >= 1.7.0** (unchanged).
