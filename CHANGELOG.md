@@ -9,7 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
-## Unreleased
+## [v0.80.0](https://github.com/sunholo-data/ailang-parse/compare/v0.79.0...v0.80.0) — 2026-12-29
 
 **Requires AILANG >= 1.7.0** (was 1.3.0), because `sunholo/a2ui` 0.4.0 does.
 
