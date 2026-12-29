@@ -16,7 +16,7 @@ RUN ailang lock
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates && \
+    ca-certificates poppler-utils && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/ailang /usr/local/bin/ailang

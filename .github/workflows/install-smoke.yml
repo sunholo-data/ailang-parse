@@ -217,7 +217,7 @@ jobs:
   docker:
     # Builds the real image: nothing else in CI does, so a Go version too old for
     # AILANG_REF, or outputs left inside the container, went unnoticed.
-    name: Docker image writes its output to the mounted folder
+    name: Docker image parses, converts and reaches AI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -239,3 +239,17 @@ jobs:
           if docker run --rm -v /tmp/parse:/data docparse /data/missing.docx; then
             echo "::error::a missing file must fail"; exit 1
           fi
+
+      - name: Read a PDF without AI, and reach the AI provider with --ai
+        run: |
+          set -euo pipefail
+          mkdir /tmp/pdf
+          cp data/test_files/simple_text.pdf /tmp/pdf/
+          docker run --rm -v /tmp/pdf:/data docparse /data/simple_text.pdf
+          grep -q "Document parsing requires different strategies" /tmp/pdf/simple_text.pdf.md
+          # No key in CI: getting as far as "no key" shows the AI route works.
+          if docker run --rm -e AILANG_AI_NO_ADC=1 -v /tmp/pdf:/data docparse \
+            --ai gemini-3.5-flash-lite /data/simple_text.pdf > /tmp/ai.log 2>&1; then
+            echo "::error::--ai without a key must fail"; exit 1
+          fi
+          grep -q "GOOGLE_API_KEY is not set" /tmp/ai.log || { cat /tmp/ai.log; exit 1; }

@@ -13,6 +13,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ### Fixed
 - **Docker: parsed files were lost with the container.** `docker run -v $(pwd):/data docparse /data/report.docx` wrote `report.docx.json` and `report.docx.md` to `/app` inside the container. They now go to `/data` when it is mounted and writable (`scripts/docker-entrypoint.sh`); `DOCPARSE_OUTPUT_DIR` still overrides that. CI now builds the image and checks where the files land.
+- **Docker: no PDF could be parsed, and the documented `--ai` command failed.** The image now includes poppler, so PDFs with a text layer parse without AI, and `--ai <model>` works for PDFs, scans and images. AI access is granted only with `--ai`; running programs is allowed only for PDFs, and only poppler's.
 
 ---
 
