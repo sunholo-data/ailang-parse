@@ -21,7 +21,7 @@ import std/list (
 import std/map (empty as mapEmpty, insert as mapInsert, lookup as mapLookup, toList as mapToList, size as mapSize)
 import std/math (absFloat, intToFloat, floatToInt)
 import std/option (Option, Some, None, getOrElse)
-import std/process (exec)
+import std/process (exec, NotAllowed)
 import std/result (Result, Ok, Err)
 import std/string (
   length, substring, find, trim, toLower, split, join,
@@ -1136,15 +1136,60 @@ pure func ppWantedPictures(pages: [PpPage], htmlPages: [PpHtmlPage], pno: int,
       ppWantedPictures(rest, hrest, pno + 1, slides, acc + n)
   }
 
-func runPopplerInTmp(filepath: string, slides: bool, bboxXml: string,
-                     tmpdir: string, pictureCap: int) -> Result[PopplerLayoutRaw, string] ! {FS, Process} = {
-  let (htmlXml, htmlWarnings) = match exec("pdftohtml", ["-xml", "-q", "-fmt", "png", filepath, "${tmpdir}/page"]) {
+-- KB pdftohtml may write before it is stopped: 100 MB, or four times a larger
+-- picture limit (it writes PNG, bigger than what the PDF holds). 0 = unwatched,
+-- for no picture limit at all.
+pure func ppExtractCapKb(pictureCap: int) -> int
+  tests [(6000000, 100000), (100000000, 400000), (1000000000000, 0)]
+{
+  if pictureCap >= 1000000000000 then 0
+  else if pictureCap / 250 > 100000 then pictureCap / 250
+  else 100000
+}
+
+-- Runs a command, stopping it (exit 97) once folder $1 holds over $2 KB on
+-- disk. By disk use, not file count or size: 393,944 pictures of 200 bytes are
+-- 87 MB of data and 1.6 GB of blocks, and where /tmp is memory (Cloud Run)
+-- those blocks took the whole server down.
+pure func ppWatchScript() -> string =
+  "d=$1; lim=$2; shift 2; \"$@\" & p=$!; while kill -0 $p 2>/dev/null; do k=$(du -sk \"$d\" 2>/dev/null | cut -f1); [ -n \"$k\" ] && [ \"$k\" -gt \"$lim\" ] && { kill -9 $p; wait $p 2>/dev/null; exit 97; }; sleep 0.1; done; wait $p"
+
+func ppReadHtmlXml(tmpdir: string, exitCode: int, warnings: [string]) -> (string, [string]) ! {FS} =
+  if exitCode == 0 && fileExists("${tmpdir}/page.xml")
+  then (readFile("${tmpdir}/page.xml"), warnings)
+  else ("", [ppStyleWarning("pdftohtml exited ${intToStr(exitCode)}")])
+
+-- pdftohtml's XML, with the pictures written beside it. A PDF whose pictures
+-- outgrow the cap is read again without them: fonts and links are kept.
+func ppRunPdftohtml(filepath: string, tmpdir: string, pictureCap: int) -> (string, [string]) ! {FS, Process} = {
+  let args = ["-xml", "-q", "-fmt", "png", filepath, "${tmpdir}/page"];
+  let capKb = ppExtractCapKb(pictureCap);
+  let watched = if capKb == 0 then exec("pdftohtml", args)
+                else match exec("sh", ["-c", ppWatchScript(), "sh", tmpdir, intToStr(capKb), "pdftohtml"] ++ args) {
+                  -- a host whose process allowlist has no sh
+                  Err(NotAllowed(_)) => exec("pdftohtml", args),
+                  r => r
+                };
+  match watched {
     Err(e) => ("", [ppStyleWarning(popplerExecError("pdftohtml", e))]),
     Ok(out) =>
-      if out.exitCode == 0 && fileExists("${tmpdir}/page.xml")
-      then (readFile("${tmpdir}/page.xml"), [])
-      else ("", [ppStyleWarning("pdftohtml exited ${intToStr(out.exitCode)}")])
-  };
+      if out.exitCode != 97 then ppReadHtmlXml(tmpdir, out.exitCode, [])
+      else {
+        let _ = exec("find", [tmpdir, "-type", "f", "-delete"]);
+        match exec("pdftohtml", ["-xml", "-q", "-i", filepath, "${tmpdir}/page"]) {
+          Err(e) => ("", [ppStyleWarning(popplerExecError("pdftohtml", e))]),
+          Ok(again) => ppReadHtmlXml(tmpdir, again.exitCode, [ppPicturesStoppedWarning(capKb)])
+        }
+      }
+  }
+}
+
+pure func ppPicturesStoppedWarning(capKb: int) -> string =
+  "All pictures in this PDF were left out: unpacking them passed ${intToStr(capKb / 1000)} MB. The text is not affected. To keep more, use --pdf-picture-limit none, on a machine with the space (DOCPARSE_PDF_PICTURE_LIMIT; API option pdfPictureLimit)."
+
+func runPopplerInTmp(filepath: string, slides: bool, bboxXml: string,
+                     tmpdir: string, pictureCap: int) -> Result[PopplerLayoutRaw, string] ! {FS, Process} = {
+  let (htmlXml, htmlWarnings) = ppRunPdftohtml(filepath, tmpdir, pictureCap);
   let pages = ppParseBbox(bboxXml);
   let htmlPages = ppParseHtml(htmlXml);
   let outline = ppParseOutline(htmlXml);

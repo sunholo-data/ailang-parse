@@ -9,6 +9,13 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
+## [v0.82.1](https://github.com/sunholo-data/ailang-parse/compare/v0.82.0...v0.82.1) — 2026-12-29
+
+**Requires AILANG >= 1.7.0** (unchanged).
+
+### Fixed
+- **A PDF drawn from hundreds of thousands of tiny pictures could take a server down.** The picture limit applied only after `pdftohtml` had unpacked everything: UFC 3-240-13FN (4.4 MB) wrote 393,944 files, 1.6 GB of disk blocks, and where `/tmp` is memory (Cloud Run) that is 1.6 GB of memory. On the `poppler` backends unpacking now stops at 100 MB (four times the picture limit if that is more), and the PDF is read without pictures: text, fonts and links are kept, and a warning says so. `--pdf-picture-limit none` turns the stop off.
+
 ## [v0.82.0](https://github.com/sunholo-data/ailang-parse/compare/v0.81.1...v0.82.0) — 2026-12-29
 
 **Requires AILANG >= 1.7.0** (unchanged). Large PDFs parse, limits can be raised, and whatever a limit leaves out is reported.
