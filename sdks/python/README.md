@@ -156,7 +156,7 @@ print(meta.request_id)            # "req_abc123"
 print(meta.tier)                  # "free", "pro", or "business"
 print(meta.quota_remaining_day)   # Requests left today
 print(meta.quota_remaining_month) # Requests left this month
-print(meta.quota_remaining_ai)    # AI requests remaining
+print(meta.quota_remaining_ai)    # AI pages remaining
 print(meta.format)                # Detected input format ("docx", etc.)
 print(meta.replayable)            # Whether this request can be replayed
 ```
