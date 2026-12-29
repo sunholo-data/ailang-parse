@@ -337,7 +337,8 @@ pure func odtListToXml(items: [string], ordered: bool, itemRuns: [[InlineRun]], 
   let ours = if ordered then "List_20_Number" else "List_20_Bullet" in
   let fromTpl = if ordered then ref.numberId else ref.bulletId in
   let styleName = if ref.active && length(fromTpl) > 0 then fromTpl else ours in
-  "<text:list>${odtListItemsToXml(items, itemRuns, styleName)}</text:list>"
+  let listStyle = if ordered then "DocNumberList" else "DocBulletList" in
+  "<text:list text:style-name=\"${listStyle}\">${odtListItemsToXml(items, itemRuns, styleName)}</text:list>"
 
 pure func odtListItemsToXml(items: [string], itemRuns: [[InlineRun]], styleName: string) -> string =
   match items {
@@ -379,8 +380,40 @@ export pure func odfStyleDefs() -> [{name: string, xml: string}] = [
   {name: "Heading_20_5", xml: odtHeadingStyle(5, "85%")},
   {name: "Heading_20_6", xml: odtHeadingStyle(6, "75%")},
   {name: "List_20_Bullet", xml: "<style:style style:name=\"List_20_Bullet\" style:display-name=\"List Bullet\" style:family=\"paragraph\" style:parent-style-name=\"Standard\"/>"},
-  {name: "List_20_Number", xml: "<style:style style:name=\"List_20_Number\" style:display-name=\"List Number\" style:family=\"paragraph\" style:parent-style-name=\"Standard\"/>"}
+  {name: "List_20_Number", xml: "<style:style style:name=\"List_20_Number\" style:display-name=\"List Number\" style:family=\"paragraph\" style:parent-style-name=\"Standard\"/>"},
+  -- The text:list-level-style-* definitions WITHOUT which nothing numbers:
+  -- ODF keeps the marker definition in a text:list-style referenced from
+  -- text:list, not in the paragraph style, so until these existed every list
+  -- this generator wrote — ordered ones included — carried no numbering
+  -- definition at all and LibreOffice drew them all as plain bullet lists.
+  -- Three levels, the label positions Word's own list indents use
+  -- (0.635cm per level); text:list carries text:style-name pointing here.
+  {name: "DocBulletList", xml: "<text:list-style style:name=\"DocBulletList\">${odtListLevelBullet(1, "0.635", "•")}${odtListLevelBullet(2, "1.27", "◦")}${odtListLevelBullet(3, "1.905", "▪")}</text:list-style>"},
+  {name: "DocNumberList", xml: "<text:list-style style:name=\"DocNumberList\">${odtListLevelNumber(1, "0.635")}${odtListLevelNumber(2, "1.27")}${odtListLevelNumber(3, "1.905")}</text:list-style>"}
 ]
+
+-- One bullet level of the DocBulletList list style (ODF levels are 1-based).
+pure func odtListLevelBullet(level: int, pos: string, char: string) -> string =
+  "<text:list-level-style-bullet text:level=\"${intToStr(level)}\" text:bullet-char=\"${char}\">${odtListLevelProps(pos)}</text:list-level-style-bullet>"
+
+-- One decimal level of the DocNumberList list style ("1.", "2.", ...).
+pure func odtListLevelNumber(level: int, pos: string) -> string =
+  "<text:list-level-style-number text:level=\"${intToStr(level)}\" style:num-format=\"1\" style:num-suffix=\".\">${odtListLevelProps(pos)}</text:list-level-style-number>"
+
+-- Label-alignment properties at the given label position (cm), hanging the
+-- marker into the margin the way Word's list indents do.
+pure func odtListLevelProps(pos: string) -> string =
+  "<style:list-level-properties text:list-level-position-and-space-mode=\"label-alignment\"><style:list-level-label-alignment text:label-followed-by=\"listtab\" text:list-tab-stop-position=\"${pos}cm\" fo:text-indent=\"-0.635cm\" fo:margin-left=\"${pos}cm\"/></style:list-level-properties>"
+
+-- The list-style names odtListToXml writes into text:text:style-name must be
+-- the names odfStyleDefs defines — a rename on one side without the other is
+-- the orphaned-reference bug the (name, xml) pair shape exists to prevent.
+pure func odtListStylesReferenced() -> bool
+  tests [((), true)]
+{
+  let names = foldl(\acc d. "${acc};${d.name}", "", odfStyleDefs());
+  contains(names, "DocBulletList") && contains(names, "DocNumberList")
+}
 
 -- Sizes are PERCENTAGES of the document default, not absolute points. A
 -- template that sets a 9pt body should get proportionate headings, and a

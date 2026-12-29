@@ -42,29 +42,35 @@ pure func renderMetadataHeader(meta: DocMetadata, format: string, filename: stri
   "${titleLine}${metaLines}"
 }
 
--- Two lists in a row would read back as ONE list: CommonMark joins items
--- separated only by a blank line into a loose list. A list that directly
--- follows another therefore takes the alternate markers ("* " and "1) "), and
--- a change of marker is what ends a list in CommonMark and markdown_parser.
+-- Two lists in a row of the SAME kind would read back as ONE list: CommonMark
+-- joins items separated only by a blank line into a loose list. Such a list
+-- that directly follows another therefore takes the alternate markers ("* "
+-- and "1) "), and a change of marker is what ends a list in CommonMark and
+-- markdown_parser. Adjacent lists of DIFFERENT kinds (bulleted, then numbered
+-- — the split markdown_parser now makes for "- a" / "  1. b") already end each
+-- other, so they keep their ordinary markers and a mixed list round-trips as
+-- it was written.
 pure func renderBlocksMd(blocks: [Block]) -> string {
-  let st = foldl(mdRenderStep, {parts: [], prevList: false, alt: false}, blocks);
+  let st = foldl(mdRenderStep, {parts: [], prevList: false, alt: false, prevOrdered: false}, blocks);
   join("", reverse(st.parts))
 }
 
-type MdRenderSt = { parts: [string], prevList: bool, alt: bool }
+type MdRenderSt = { parts: [string], prevList: bool, alt: bool, prevOrdered: bool }
 
 -- prevList: the last block that rendered anything was a list; alt: that list
--- used the alternate markers. Blocks that render to "" do not separate lists.
+-- used the alternate markers; prevOrdered: that list's ordered flag. Blocks
+-- that render to "" do not separate lists.
 pure func mdRenderStep(st: MdRenderSt, b: Block) -> MdRenderSt =
   match b {
     ListBlock(l) => {
-      let useAlt = st.prevList && not st.alt;
+      let useAlt = st.prevList && not st.alt && l.ordered == st.prevOrdered;
       { parts: "${renderListMdM(l.items, l.itemRuns, l.ordered, [], l.itemLevels, useAlt)}\n" :: st.parts,
-        prevList: true, alt: useAlt }
+        prevList: true, alt: useAlt, prevOrdered: l.ordered }
     },
     _ => {
       let out = renderBlockMd(b);
-      if length(out) == 0 then st else { parts: out :: st.parts, prevList: false, alt: false }
+      if length(out) == 0 then st
+      else { parts: out :: st.parts, prevList: false, alt: false, prevOrdered: false }
     }
   }
 
@@ -488,4 +494,26 @@ pure func mdBulletListJumps() -> bool
 {
   renderListMd(["a", "b", "c"], [], false, [], [0, 2, 1]) ==
     "- a\n    - b\n  - c\n"
+}
+
+-- Adjacent lists of DIFFERENT kinds keep their ordinary markers: the kind
+-- change itself ends the list on read-back, so the alternation (a device for
+-- keeping SAME-kind lists apart) is unnecessary here — and applying it would
+-- turn a mixed list's numbered child into "1)" on the docx -> md waypoint.
+pure func mdMixedAdjacentKeepsMarkers() -> bool
+  tests [((), true)]
+{
+  let st = mdRenderStep({parts: ["- x\n"], prevList: true, alt: false, prevOrdered: false},
+                        ListBlock({items: ["y"], ordered: true, itemRuns: [], itemLevels: [0]}));
+  match st.parts { p :: _ => contains(p, "1. ") && not contains(p, "1) "), [] => false }
+}
+
+-- Same-kind adjacency still alternates: that is what stops two lists of one
+-- kind from reading back as a single loose list.
+pure func mdSameKindAdjacentStillAlt() -> bool
+  tests [((), true)]
+{
+  let st = mdRenderStep({parts: [], prevList: true, alt: false, prevOrdered: true},
+                        ListBlock({items: ["b"], ordered: true, itemRuns: [], itemLevels: [0]}));
+  match st.parts { p :: _ => contains(p, "1) "), [] => false }
 }

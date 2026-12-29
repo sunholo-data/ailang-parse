@@ -330,10 +330,19 @@ pure func mdListItemState(state: MdParseState, item: string, ordered: bool, mark
   -- list, without this "1. first" / "- top" / "1. step" collapsed into one
   -- ordered list, and markdown_writer could not keep two adjacent lists apart
   -- (it alternates - and *, . and ), between them).
-  -- Compared with the OUTERMOST items' marker: listOrdered follows the last
-  -- item, nested ones included, so "1. a" / "   - b" / "2. c" is one list.
-  let s = if listLength(s0.listItems) > 0 && marker != s0.listTopMarker
-             && n <= mdListBaseIndent(s0.itemIndents)
+  -- A bullet <-> number switch also ends the list when the switched item is
+  -- INDENTED (nested): a ListBlock carries one ordered flag for all its items,
+  -- so a bulleted list that kept its numbered child would number the outer
+  -- items too — "- a" / "- b" / "  1. c" rendered as DOCX "1. a / 2. b / a. c"
+  -- and PPTX "1. a / 2. b / 3. c". Ending the list leaves the outer block
+  -- bulleted and the child its own ordered block whose indent, read back by
+  -- mdIndentsToLevels, keeps the nesting (DOCX renders it at ilvl 1 of its
+  -- ordered numbering, markdown_writer indents it under the bullet). This is
+  -- the same split docx_parser already makes for Word documents, where a
+  -- bullet paragraph followed by a numbered one stays two blocks.
+  let kindChanged = listLength(s0.listItems) > 0 && ordered != s0.listOrdered;
+  let s = if (listLength(s0.listItems) > 0 && marker != s0.listTopMarker
+              && n <= mdListBaseIndent(s0.itemIndents)) || kindChanged
           then flushList(s0) else s0;
   let top = if listLength(s.listItems) == 0 || n <= mdListBaseIndent(s.itemIndents)
             then marker else s.listTopMarker;
@@ -882,6 +891,35 @@ pure func mdExtractOrderedItem(line: string) -> string
   let p = mdOrderedDelimPos(line);
   if p >= 0 then trim(substring(line, p + 2, length(line)))
   else line
+}
+
+-- One label per block for the list-split tests: the ordered flag as "o"/"b",
+-- the item count, and the comma-joined per-item levels.
+pure func mdBlockSplitLabel(b: Block) -> string =
+  match b {
+    ListBlock(l) => "${if l.ordered then "o" else "b"}${show(listLength(l.items))}:${join(",", map(\n. show(n), l.itemLevels))}",
+    _ => "?"
+  }
+
+pure func mdListSplitView(blocks: [Block]) -> string =
+  join("|", map(mdBlockSplitLabel, blocks))
+
+-- A bullet <-> number switch ends the list even when the switched item is
+-- nested, so "- a" / "  1. b" is TWO blocks: the outer items keep their
+-- bullets and the numbered child is its own ordered list (its indent reads
+-- back as level 1, which is what DOCX renders at ilvl 1 and the writer
+-- indents). The old reading — one block whose single ordered flag followed
+-- the LAST item — numbered the outer items too: DOCX "1. a / 2. b / a. b-child"
+-- and PPTX "1. a / 2. b / 3. b-child". Same-kind nesting and plain lists are
+-- untouched: a bulleted child stays in its parent's block, an ordered list
+-- keeps numbering across its items.
+pure func mdMixedListSplits() -> bool
+  tests [((), true)]
+{
+  mdListSplitView(parseMarkdown("- a\n- b\n  1. c\n")) == "b2:|o1:1" &&
+  mdListSplitView(parseMarkdown("1. a\n  - b\n2. c\n")) == "o1:|b1:1|o1:" &&
+  mdListSplitView(parseMarkdown("- a\n- b\n  - c\n")) == "b3:0,0,1" &&
+  mdListSplitView(parseMarkdown("1. a\n1. b\n")) == "o2:"
 }
 
 -- CriticMarkup scan, as one label per produced block: the paragraph keeps its
