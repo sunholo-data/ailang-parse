@@ -98,7 +98,7 @@ Every new page MUST follow this structure. Use [`resources/template.html`](resou
 The inline text is the no-JS fallback. `components.js` replaces it from `DP_DATA`.
 
 Available paths (check `site-data.js` for full list):
-- `pricing.tiers.{free,pro,business}.{price_eur,requests_per_day,requests_per_month,ai_requests_per_month,max_file_size_mb}`
+- `pricing.tiers.{free,pro,business}.{price_eur,requests_per_day,requests_per_month,ai_pages_per_month,max_file_size_mb}`
 - `formats.{input_count,output_count}`
 
 **Code examples** — use external files via `data-src`:

@@ -148,7 +148,7 @@ meta$request_id            # "req_abc123"
 meta$tier                  # "free", "pro", or "business"
 meta$quota_remaining_day   # Requests left today
 meta$quota_remaining_month # Requests left this month
-meta$quota_remaining_ai    # AI requests remaining
+meta$quota_remaining_ai    # AI pages remaining
 meta$format                # Detected input format ("docx", etc.)
 meta$replayable            # Whether this request can be replayed
 ```

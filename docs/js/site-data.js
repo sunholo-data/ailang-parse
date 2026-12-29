@@ -17,7 +17,7 @@ var DP_DATA = {
         price_eur: 0,
         daily_rate_limit: 1000000,
         requests_per_month: 1000000,
-        ai_requests_per_month: 1000000,
+        ai_pages_per_month: 1000000,
         max_file_size_mb: 20,
         ai_file_size_limits: { video_mb: 20, audio_mb: 20, pdf_mb: 20, image_mb: 20 },
 
@@ -28,7 +28,8 @@ var DP_DATA = {
         "price_eur": 0,
         "daily_rate_limit": 50,
         "requests_per_month": 1000,
-        "ai_requests_per_month": 50,
+        "ai_pages_per_month": 100,
+        "ai_requests_per_month": 100,
         "max_file_size_mb": 10,
         "ai_file_size_limits": {
           "pdf_mb": 10,
@@ -44,6 +45,7 @@ var DP_DATA = {
         "price_eur": 29,
         "daily_rate_limit": 5000,
         "requests_per_month": 100000,
+        "ai_pages_per_month": 500,
         "ai_requests_per_month": 500,
         "max_file_size_mb": 25,
         "ai_file_size_limits": {
@@ -57,9 +59,10 @@ var DP_DATA = {
         "support": "Email"
       },
       business: {
-        "price_eur": 99,
+        "price_eur": 299,
         "daily_rate_limit": 20000,
         "requests_per_month": 500000,
+        "ai_pages_per_month": 2000,
         "ai_requests_per_month": 2000,
         "max_file_size_mb": 50,
         "ai_file_size_limits": {

@@ -182,7 +182,7 @@ fmt.Println(meta.RequestID)           // "req_abc123"
 fmt.Println(meta.Tier)                // "free", "pro", or "business"
 fmt.Println(meta.QuotaRemainingDay)   // Requests left today
 fmt.Println(meta.QuotaRemainingMonth) // Requests left this month
-fmt.Println(meta.QuotaRemainingAI)    // AI requests remaining
+fmt.Println(meta.QuotaRemainingAI)    // AI pages remaining
 fmt.Println(meta.Format)              // Detected input format ("docx", etc.)
 fmt.Println(meta.Replayable)          // Whether this request can be replayed
 ```

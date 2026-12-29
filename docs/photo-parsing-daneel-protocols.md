@@ -78,7 +78,7 @@ Three routes, in preference order for an agent like Daneel:
    (`error` / `message` / `retryable` / `suggested_fix`) so the agent can
    distinguish "retry" from "give up".
 4. The AI call runs server-side under Sunholo's provider key; Daneel never
-   holds one. Tier quotas bound cost (Free: 50 AI parses/month, 10 MB/file;
+   holds one. Tier quotas bound cost (Free: 100 AI pages/month, 10 MB/file;
    Pro: 500, 25 MB; Business: 2,000, 50 MB).
 
 ### Route B — local with an explicit AI grant

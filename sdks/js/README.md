@@ -156,7 +156,7 @@ console.log(meta.requestId);           // "req_abc123"
 console.log(meta.tier);                // "free", "pro", or "business"
 console.log(meta.quotaRemainingDay);   // Requests left today
 console.log(meta.quotaRemainingMonth); // Requests left this month
-console.log(meta.quotaRemainingAi);    // AI requests remaining
+console.log(meta.quotaRemainingAi);    // AI pages remaining
 console.log(meta.format);             // Detected input format ("docx", etc.)
 console.log(meta.replayable);         // Whether this request can be replayed
 ```
