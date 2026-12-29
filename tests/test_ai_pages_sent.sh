@@ -40,20 +40,29 @@ for k, o in enumerate(objs, 1): offs.append(len(out)); out += b"%d 0 obj\n%s\nen
 x = len(out); out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs)+1) + b"".join(b"%010d 00000 n \n" % o for o in offs)
 open(sys.argv[1], "wb").write(out + b"trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(objs)+1, x))
 PY
+# The same, encrypted (opens without a password): pdf_pages refuses it, poppler cuts it.
+uv run -q --no-project --with pypdf --with cryptography python -I - "$W" <<'PY' || { echo "could not encrypt the fixture"; exit 2; }
+import sys
+from pypdf import PdfReader, PdfWriter
+w = PdfWriter(clone_from=PdfReader(sys.argv[1] + "/scan.pdf")); w.encrypt("", "owner", algorithm="AES-128"); w.write(sys.argv[1] + "/locked.pdf")
+PY
 python3 "$W/host.py" "$W" & HOST=$!
 for _ in $(seq 50); do [ -S "$W/s" ] && break; sleep 0.1; done
 
 fail=0
-check() { # pages, expected requests: title/author lookup + one per page
+check() { # file, pages, expected requests: title/author lookup + one per page
   rm -f "$W/log"
-  DOCPARSE_PAGES="$1" DOCPARSE_PDF_BACKEND=ai DOCPARSE_OUTPUT_DIR="$W" ailang run --entry main \
-    --caps IO,FS,Env,AI,Net,Process,Clock --ai-host "unix://$W/s" docparse/main.ail "$W/scan.pdf" >"$W/out" 2>&1
+  DOCPARSE_PAGES="$2" DOCPARSE_PDF_BACKEND=ai DOCPARSE_OUTPUT_DIR="$W" ailang run --entry main \
+    --caps IO,FS,Env,AI,Net,Process,Clock --ai-host "unix://$W/s" docparse/main.ail "$W/$1.pdf" >"$W/out" 2>&1
   local got; got="$(tr '\n' ' ' <"$W/log" 2>/dev/null)"
-  local want; want="$(printf '1 %.0s' $(seq "$2"))"
-  if [ "$got" = "$want" ]; then echo "  ok   pages='$1': $2 requests, one page each"
-  else echo "  FAIL pages='$1': pages per request [$got], want [$want]"; tail -3 "$W/out"; fail=1; fi
+  local want; want="$(printf '1 %.0s' $(seq "$3"))"
+  if [ "$got" = "$want" ]; then echo "  ok   $1 pages='$2': $3 requests, one page each"
+  else echo "  FAIL $1 pages='$2': pages per request [$got], want [$want]"; tail -3 "$W/out"; fail=1; fi
 }
-check "2-3" 3
-check "5"   2
-check ""    7
+check scan "2-3" 3
+check scan "5"   2
+check scan ""    7
+check locked "5"   2
+check locked "2-3" 3
+check locked ""    7
 [ $fail = 0 ] && echo "PASS: no request carries more than one page" || exit 1

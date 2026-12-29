@@ -8,12 +8,12 @@ import std/fs (readFileBase64, mkdirAllResult, removeFileResult, removeDirResult
 import std/process (exec)
 import std/bytes (toString as bytesToString)
 import std/string (length, find, substring, trim, split, stringToInt, intToStr, endsWith)
-import std/list (concat, filter, length as listLength)
+import std/list (concat, filter, flatMap, nth, length as listLength)
 import std/option (Some, None)
 import std/result (Result, Ok, Err)
-import docparse/types/document (Block)
-import docparse/services/direct_ai_parser (parsePdfResult, parsePdfSinglePageResult, parsePdfSplitResult, aiPdfLongPages)
-import docparse/services/pdf_pages (pdfPagesCount)
+import docparse/types/document (Block, DocMetadata)
+import docparse/services/direct_ai_parser (parsePdfResult, parsePdfSinglePageResult, parsePdfSplitResult, aiPdfLongPages, parsePdfSelectedPagesResult, parsePdfMetadataPage, parsePdfMetadataFrom, PageBlocks)
+import docparse/services/pdf_pages (pdfPagesCount, pdfPagesSplit)
 import docparse/services/pdf_annotations (extractAnnotations, annotationsAsBlocks)
 
 -- AI extraction of a long PDF, one page per request.
@@ -146,3 +146,72 @@ export func parsePdfPagedResult(filepath: string) -> Result[[Block], AIError] ! 
     }
   }
 }
+
+-- ── Selected pages ──────────────────────────────────────────────────
+-- A page limit is only a cost limit if the other pages are never sent. Gemini's
+-- page_options names a page of a whole file, but Vertex AI (eu) was seen to read
+-- the rest anyway (2026-12-29: asked for page 5, answered with page 1's title).
+-- So the pages are cut out first: in memory (pdf_pages), else by poppler, which
+-- also cuts encrypted files that open without a password. page_options is left
+-- for a file neither can cut.
+
+type CutPage = { page: int, data: string }
+
+func pdfAiCutPages(filepath: string, pages: [int]) -> [CutPage] ! {FS, Process, Env, Clock} =
+  match readFileBase64(filepath) {
+    Err(_) => [],
+    Ok(data) => match pdfPagesSplit(data) {
+      Ok(all) => flatMap(\p. match nth(all, p - 1) { Some(d) => [{page: p, data: d}], None => [] }, pages),
+      Err(_) => {
+        let dir = pdfAiPagesTempDir(filepath);
+        match mkdirAllResult(dir) {
+          Err(_) => [],
+          Ok(_) => {
+            let cut = pdfAiCutEach(filepath, dir, pages);
+            let _ = removeDirResult(dir);
+            if listLength(cut) == listLength(pages) then cut else []
+          }
+        }
+      }
+    }
+  }
+
+-- One pdfseparate per page. Stops at the first page that cannot be cut.
+func pdfAiCutEach(filepath: string, dir: string, pages: [int]) -> [CutPage] ! {FS, Process} =
+  match pages {
+    [] => [],
+    p :: rest => {
+      let n = intToStr(p);
+      let out = pdfAiPagesPath(dir, p);
+      let done = match exec("pdfseparate", ["-f", n, "-l", n, filepath, "${dir}/page-%d.pdf"]) {
+        Err(_) => false,
+        Ok(r) => r.exitCode == 0
+      };
+      let data = if done then (match readFileBase64(out) { Ok(d) => d, Err(_) => "" }) else "";
+      let _ = removeFileResult(out);
+      if length(data) == 0 then [] else concat([{page: p, data: data}], pdfAiCutEach(filepath, dir, rest))
+    }
+  }
+
+func pdfAiReadCut(cut: [CutPage], filepath: string, acc: [PageBlocks]) -> Result[[PageBlocks], AIError] ! {AI, Clock, Env} =
+  match cut {
+    [] => Ok(acc),
+    c :: rest => match parsePdfSinglePageResult(c.data, filepath) {
+      Err(e) => Err(e),
+      Ok(blocks) => pdfAiReadCut(rest, filepath, concat(acc, [{page: c.page, blocks: blocks}]))
+    }
+  }
+
+-- parsePdfSelectedPagesResult for callers that can run a process.
+export func parsePdfSelectedPagedResult(filepath: string, pages: [int]) -> Result[[PageBlocks], AIError] ! {FS, AI, Net, Env, Clock, Process} =
+  match pdfAiCutPages(filepath, pages) {
+    [] => parsePdfSelectedPagesResult(filepath, pages),
+    cut => pdfAiReadCut(cut, filepath, [])
+  }
+
+-- parsePdfMetadataPage for callers that can run a process. page 0 = whole file.
+export func parsePdfMetadataPaged(filepath: string, page: int) -> DocMetadata ! {FS, AI, Env, Clock, Process} =
+  match (if page > 0 then pdfAiCutPages(filepath, [page]) else []) {
+    c :: _ => parsePdfMetadataFrom(c.data),
+    [] => parsePdfMetadataPage(filepath, page)
+  }

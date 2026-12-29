@@ -9,9 +9,12 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 
-## Unreleased
+## [v0.81.1](https://github.com/sunholo-data/ailang-parse/compare/v0.81.0...v0.81.1) — 2026-12-29
+
+**Requires AILANG >= 1.7.0** (unchanged).
 
 ### Fixed
+- **A page range on an encrypted scan sent the whole file to the model.** These files (they open without a password but cannot be cut in memory) relied on Gemini's `page_options`, and Vertex AI (eu) was seen to read other pages anyway. Poppler now cuts the selected pages first, so only they are sent, for the title/author lookup too. `page_options` is left for files neither can cut.
 - **Docker: parsed files were lost with the container.** `docker run -v $(pwd):/data docparse /data/report.docx` wrote `report.docx.json` and `report.docx.md` to `/app` inside the container. They now go to `/data` when it is mounted and writable (`scripts/docker-entrypoint.sh`); `DOCPARSE_OUTPUT_DIR` still overrides that. CI now builds the image and checks where the files land.
 - **Docker: no PDF could be parsed, and the documented `--ai` command failed.** The image now includes poppler, so PDFs with a text layer parse without AI, and `--ai <model>` works for PDFs, scans and images. AI access is granted only with `--ai`; running programs is allowed only for PDFs, and only poppler's.
 
