@@ -18,7 +18,7 @@ import std/list (
   map, filter, foldl, reverse, any, all, flatMap, range, zip,
   length as listLength
 )
-import std/map (empty as mapEmpty, insert as mapInsert, lookup as mapLookup, toList as mapToList)
+import std/map (empty as mapEmpty, insert as mapInsert, lookup as mapLookup, toList as mapToList, size as mapSize)
 import std/math (absFloat, intToFloat, floatToInt)
 import std/option (Option, Some, None, getOrElse)
 import std/process (exec)
@@ -33,6 +33,7 @@ import docparse/types/document (
   mkHeading, mkText, mkTextRuns, mkListNested, mkImageFull,
   mkSection, mkNamedSection, TableCell
 )
+import docparse/services/pdf_poppler_text (runPdftotextRaw, popplerExecError)
 import docparse/services/pdf_poppler_xml (
   PpWord, PpLine, PpPage, PpHtmlImage, PpHtmlPage, PpBodyImage,
   PpBullet, PpTableRead, PpReadTable, PpReadColumns, PpFurniture,
@@ -56,7 +57,8 @@ export type PopplerLayoutRaw = {
   pageCount: int,
   pageTexts: [string],
   popplerPageWords: [int],
-  pdftotextPageWords: [int]
+  pdftotextPageWords: [int],
+  warnings: [string]
 }
 
 type PpDiagramCandidate = {
@@ -981,12 +983,18 @@ func removeDirTree(dir: string) -> Result[(), string] ! {FS} =
     removeDirResult(dir)
   }
 
-func cleanupTempDir(dir: string) -> () ! {FS} =
+-- `dir` is the folder mktemp made. pdftohtml writes one file per picture drawn,
+-- and a drawing made of tiny tiles can be hundreds of thousands (UFC
+-- 3-240-13FN: 393,944), so the folder goes in one step. File by file is for
+-- hosts whose process allowlist has no rm.
+func cleanupTempDir(dir: string) -> () ! {FS, Process} = {
+  let _ = exec("rm", ["-rf", dir]);
   if isDir(dir) then {
     removeAllFiles(walk(dir));
     let _ = removeDirTree(dir);
     ()
   } else ()
+}
 
 func loadPageImages(tmpdir: string, pno: int, bodyImgs: [PpBodyImage],
                     budget: int, acc: Map[string, PpLoadedImage]) -> (Map[string, PpLoadedImage], int) ! {FS} =
@@ -1091,14 +1099,51 @@ func preloadAssets(
       }
   }
 
+-- What the output lacks when pdftohtml gave nothing: the words come from
+-- pdftotext, everything else from here.
+pure func ppStyleWarning(why: string) -> string =
+  "PDF fonts, links and pictures could not be read (${why}): the text is complete, but headings are less reliable and links and pictures are missing."
+
+-- Bytes of pictures kept per document: 0 is the default, below 0 no limit.
+pure func ppPictureCap(limit: int) -> int
+  tests [(0, 6000000), (50, 50), (-1, 1000000000000)]
+{
+  if limit < 0 then 1000000000000 else if limit == 0 then ppImageBudget() else limit
+}
+
+pure func ppDroppedPicturesWarnings(wanted: int, loaded: int, cap: int) -> [string]
+  tests [((3, 3, 6), []), ((0, 0, 6), []),
+         ((5, 3, 6), ["2 of 5 PDF pictures were left out: they did not fit in the 6 bytes allowed per document, or could not be read. The text is not affected. To keep more, use --pdf-picture-limit SIZE (e.g. 50MB), or none for no limit (DOCPARSE_PDF_PICTURE_LIMIT; API option pdfPictureLimit)."])]
+{
+  if loaded >= wanted then []
+  else ["${show(wanted - loaded)} of ${show(wanted)} PDF pictures were left out: they did not fit in the ${show(cap)} bytes allowed per document, or could not be read. The text is not affected. To keep more, use --pdf-picture-limit SIZE (e.g. 50MB), or none for no limit (DOCPARSE_PDF_PICTURE_LIMIT; API option pdfPictureLimit)."]
+}
+
+-- Pictures the body wants, on pages not rendered whole as a slide.
+pure func ppWantedPictures(pages: [PpPage], htmlPages: [PpHtmlPage], pno: int,
+                           slides: Map[int, PpSlideRender], acc: int) -> int =
+  match pages {
+    [] => acc,
+    page :: rest =>
+      let (hp, hrest) = match htmlPages {
+        [] => (None, []),
+        h :: hr => (Some(h), hr)
+      } in
+      let n = match mapLookup(slides, pno) {
+        Some(_) => 0,
+        None => listLength(ppBodyImages(page, hp))
+      } in
+      ppWantedPictures(rest, hrest, pno + 1, slides, acc + n)
+  }
+
 func runPopplerInTmp(filepath: string, slides: bool, bboxXml: string,
-                     tmpdir: string) -> Result[PopplerLayoutRaw, string] ! {FS, Process} = {
-  let htmlXml = match exec("pdftohtml", ["-xml", "-q", "-fmt", "png", filepath, "${tmpdir}/page"]) {
-    Err(_) => "",
+                     tmpdir: string, pictureCap: int) -> Result[PopplerLayoutRaw, string] ! {FS, Process} = {
+  let (htmlXml, htmlWarnings) = match exec("pdftohtml", ["-xml", "-q", "-fmt", "png", filepath, "${tmpdir}/page"]) {
+    Err(e) => ("", [ppStyleWarning(popplerExecError("pdftohtml", e))]),
     Ok(out) =>
       if out.exitCode == 0 && fileExists("${tmpdir}/page.xml")
-      then readFile("${tmpdir}/page.xml")
-      else ""
+      then (readFile("${tmpdir}/page.xml"), [])
+      else ("", [ppStyleWarning("pdftohtml exited ${intToStr(out.exitCode)}")])
   };
   let pages = ppParseBbox(bboxXml);
   let htmlPages = ppParseHtml(htmlXml);
@@ -1109,12 +1154,12 @@ func runPopplerInTmp(filepath: string, slides: bool, bboxXml: string,
     let bodySize = ppBodySize(styledPages) in
     let furn = ppFurnitureKeys(styledPages) in
     preloadAssets(filepath, tmpdir, styledPages, htmlPages, slides, bodySize, furn,
-                  1, ppImageBudget(), mapEmpty(), mapEmpty())
+                  1, pictureCap, mapEmpty(), mapEmpty())
   else if hasAnyLines && slides then
     let bodySize = ppBodySize(styledPages) in
     let furn = ppFurnitureKeys(styledPages) in
     preloadAssets(filepath, tmpdir, styledPages, htmlPages, slides, bodySize, furn,
-                  1, ppImageBudget(), mapEmpty(), mapEmpty())
+                  1, pictureCap, mapEmpty(), mapEmpty())
   else (mapEmpty(), mapEmpty());
   let res = popplerBlocksCore(styledPages, htmlPages, outline, slides, loadedImgs, slideRenders);
   let pageTexts = ppRawPageTexts(pages);
@@ -1125,27 +1170,26 @@ func runPopplerInTmp(filepath: string, slides: bool, bboxXml: string,
     pageCount: res.pageCount,
     pageTexts: pageTexts,
     popplerPageWords: popplerWords,
-    pdftotextPageWords: pdftotextWords
+    pdftotextPageWords: pdftotextWords,
+    warnings: htmlWarnings ++ ppDroppedPicturesWarnings(
+      ppWantedPictures(styledPages, htmlPages, 1, slideRenders, 0), mapSize(loadedImgs), pictureCap)
   })
 }
 
-export func runPopplerRaw(filepath: string, slides: bool)
+-- `pictureLimit`: bytes of pictures to keep (ppPictureCap).
+export func runPopplerRaw(filepath: string, slides: bool, pictureLimit: int)
     -> Result[PopplerLayoutRaw, string] ! {FS, Process} =
-  match exec("pdftotext", ["-bbox-layout", filepath, "-"]) {
-    Err(pe) => Err("pdftotext -bbox-layout failed: ${show(pe)}"),
-    Ok(bboxOut) =>
-      if bboxOut.exitCode != 0 then
-        Err("pdftotext -bbox-layout exited ${intToStr(bboxOut.exitCode)}: ${trim(bytesToString(bboxOut.stderr))}")
-      else
-        let bboxXml = bytesToString(bboxOut.stdout) in
+  match runPdftotextRaw("-bbox-layout", filepath) {
+    Err(e) => Err(e),
+    Ok(bboxXml) =>
         match exec("mktemp", ["-d", "/tmp/docparse-poppler-XXXXXX"]) {
-          Err(pe) => Err("mktemp failed: ${show(pe)}"),
+          Err(pe) => Err(popplerExecError("mktemp", pe)),
           Ok(mkOut) =>
             if mkOut.exitCode != 0 then
               Err("mktemp exited ${intToStr(mkOut.exitCode)}: ${trim(bytesToString(mkOut.stderr))}")
             else {
               let tmpdir = trim(bytesToString(mkOut.stdout));
-              let result = runPopplerInTmp(filepath, slides, bboxXml, tmpdir);
+              let result = runPopplerInTmp(filepath, slides, bboxXml, tmpdir, ppPictureCap(pictureLimit));
               cleanupTempDir(tmpdir);
               result
             }

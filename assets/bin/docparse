@@ -435,6 +435,20 @@ Options:
   --eval            Run AILANG eval on all golden files (no file needed)
   -h, --help        Show this help
 
+Limits (anything they leave out is reported as a warning, on the console and
+in the JSON "warnings"):
+  --xlsx-row-limit N       Excel rows read per sheet (default 5000). "none" for
+                           no limit. Env: DOCPARSE_XLSX_ROW_LIMIT
+  --pdf-picture-limit SIZE Pictures kept per PDF by the poppler backends
+                           (default 6MB; e.g. 50MB). "none" for no limit.
+                           Env: DOCPARSE_PDF_PICTURE_LIMIT
+  --process-timeout T      Longest an external program may run (default 20m;
+                           e.g. 90s, 1h). Env: DOCPARSE_PROCESS_TIMEOUT
+  --process-max-output N   Most output kept from an external program, in bytes
+                           (default 268435456). Env: DOCPARSE_PROCESS_MAX_OUTPUT
+  --no-budgets             Lift the cap of 200 AI model calls per run (the run
+                           stops with an error there). AI calls cost money.
+
 Supported formats:
   Office:  .docx .pptx .xlsx                       (deterministic XML)
   ODF:     .odt .odp .ods                          (deterministic XML)
@@ -977,6 +991,21 @@ while [ $# -gt 0 ]; do
       PAGES_SPEC="$2"
       shift 2
       ;;
+    # Limits (see "Limits" in --help). Exported: main reads the first two from
+    # the environment, so batch runs get them too.
+    --pdf-picture-limit|--xlsx-row-limit|--process-timeout|--process-max-output)
+      if [ $# -lt 2 ]; then
+        echo "Error: $1 requires a value" >&2
+        exit 2
+      fi
+      case "$1" in
+        --pdf-picture-limit)  export DOCPARSE_PDF_PICTURE_LIMIT="$2" ;;
+        --xlsx-row-limit)     export DOCPARSE_XLSX_ROW_LIMIT="$2" ;;
+        --process-timeout)    DOCPARSE_PROCESS_TIMEOUT="$2" ;;
+        --process-max-output) DOCPARSE_PROCESS_MAX_OUTPUT="$2" ;;
+      esac
+      shift 2
+      ;;
     --max-memory)
       if [ $# -lt 2 ]; then
         echo "Error: --max-memory requires a size (e.g. 384MB, 256MB, 1GB, cgroup, or none)" >&2
@@ -1412,6 +1441,10 @@ CMD+=(--entry main --caps "$CAPS" --max-recursion-depth 50000)
 # in 3s. Override with DOCPARSE_PROCESS_TIMEOUT (any Go duration: 90s, 5m, 1h).
 if $NEEDS_PROCESS; then
   CMD+=(--process-timeout "${DOCPARSE_PROCESS_TIMEOUT:-20m}")
+  # The runtime keeps 10 MB of a command's output by default. Word positions of
+  # a dense 100-page PDF, or an OCR result with pictures in it, are larger. Also
+  # a ceiling, in bytes; override with DOCPARSE_PROCESS_MAX_OUTPUT.
+  CMD+=(--process-max-output "${DOCPARSE_PROCESS_MAX_OUTPUT:-268435456}")
 fi
 
 if $USE_AI; then

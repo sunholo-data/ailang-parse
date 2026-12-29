@@ -6,10 +6,12 @@ module docparse/services/pdf_poppler_text
 --   _blocks_from_plaintext, _pdftotext_pages, _pdf_page_count,
 --   _text_layer, _picture_pages.
 --
--- Effect discipline: every effectful function uses at most `! {Process}`
--- (no FS, no Env, no Clock). No dependency on pdf_backend_external.
+-- Effect discipline: `! {Process}`, plus FS where pdftotext runs, for output
+-- larger than the process output cap (runPdftotextRaw). No Env, no Clock. No
+-- dependency on pdf_backend_external.
 
-import std/process (exec)
+import std/process (exec, ProcessError, NotAllowed, NotFound, PermissionDenied, Timeout, OutputLimitExceeded, SpawnFailed, AbnormalExit)
+import std/fs (createTemp, readFile, removeFileResult)
 import std/bytes (fromInts, toString as bytesToString)
 import std/list (map, filter, foldl, reverse, sortBy, any, drop, range, nthOr, length as listLength)
 import std/map (empty as emptyMap, lookup as mapLookup, fromList as mapFromList)
@@ -419,11 +421,11 @@ export func pdfPicturePages(filepath: string) -> Option[[int]] ! {Process} =
   match exec("pdfimages", ["-list", filepath]) {
     Err(_) => None,
     Ok(listing) =>
-      if listing.exitCode != 0 then None
+      if listing.exitCode != 0 || listing.truncated then None
       else match exec("pdfinfo", ["-f", "1", "-l", "1000000", filepath]) {
         Err(_) => None,
         Ok(info) =>
-          if info.exitCode != 0 then None
+          if info.exitCode != 0 || info.truncated then None
           else Some(picturePagesFromOutputs(bytesToString(listing.stdout), bytesToString(info.stdout)))
       }
   }
@@ -731,12 +733,66 @@ pure func pptScanBboxLines(lines: [string], pageNo: int, pageH: float, accRev: [
       }
   }
 
+-- One line for a poppler command that did not run to completion. Never
+-- show(e): several variants carry the partial output, which can be megabytes.
+export pure func popplerExecError(cmd: string, e: ProcessError) -> string
+  tests [
+    (("pdftotext", NotFound("pdftotext")), "'pdftotext' was not found on PATH (install poppler)"),
+    (("pdftotext", OutputLimitExceeded(100, fromInts([65]), fromInts([66]))), "'pdftotext' wrote more than the 100-byte process output limit")
+  ]
+{
+  match e {
+    NotAllowed(m) => "'${cmd}' is not on the process allowlist (${m})",
+    NotFound(_) => "'${cmd}' was not found on PATH (install poppler)",
+    PermissionDenied(m) => "permission denied running '${cmd}' (${m})",
+    Timeout(ms, _, _) => "'${cmd}' was stopped by the process timeout (${show(ms)}ms; raise --process-timeout)",
+    OutputLimitExceeded(n, _, _) => "'${cmd}' wrote more than the ${show(n)}-byte process output limit",
+    SpawnFailed(m) => "could not start '${cmd}' (${m})",
+    AbnormalExit(code, m, _, _) => "'${cmd}' ended abnormally (${show(code)}: ${m})"
+  }
+}
+
+-- The whole output of `pdftotext <mode> <file>`.
+--
+-- The runtime keeps only the first --process-max-output bytes of a command's
+-- output (10 MB by default) and marks the rest lost with `truncated`. Positions
+-- take ~150 bytes a word, so a dense PDF of ~100 pages passes that: its cut-off
+-- XML read as 0 blocks and was reported as "no text layer". When output was
+-- lost, pdftotext runs again into a temp file, which has no cap. Partial output
+-- is never returned.
+export func runPdftotextRaw(mode: string, filepath: string) -> Result[string, string] ! {FS, Process} =
+  match exec("pdftotext", [mode, filepath, "-"]) {
+    Err(OutputLimitExceeded(_, _, _)) => pptPdftotextToFile(mode, filepath),
+    Err(e) => Err(popplerExecError("pdftotext", e)),
+    Ok(p) =>
+      if p.truncated then pptPdftotextToFile(mode, filepath)
+      else if p.exitCode != 0 then
+        Err("pdftotext ${mode} exited ${intToStr(p.exitCode)}: ${trim(bytesToString(p.stderr))}")
+      else Ok(bytesToString(p.stdout))
+  }
+
+func pptPdftotextToFile(mode: string, filepath: string) -> Result[string, string] ! {FS, Process} =
+  match createTemp("", "docparse-pdftotext-*") {
+    Err(e) => Err("pdftotext output is over the process output limit and no temp file could be made: ${e}"),
+    Ok(tmp) => {
+      -- -q: font warnings alone can fill the cap on a large file.
+      let res = match exec("pdftotext", ["-q", mode, filepath, tmp]) {
+        Err(e) => Err(popplerExecError("pdftotext", e)),
+        Ok(p) =>
+          if p.exitCode != 0 then
+            Err("pdftotext ${mode} exited ${intToStr(p.exitCode)}: ${trim(bytesToString(p.stderr))}")
+          else Ok(readFile(tmp))
+      };
+      let _ = removeFileResult(tmp);
+      res
+    }
+  }
+
 -- Word-level bounding boxes via poppler's `pdftotext -bbox`.
--- Returns [] on any error or non-zero exit code.
-export func runPdfWords(filepath: string) -> [PdfWord] ! {Process} =
-  match exec("pdftotext", ["-bbox", filepath, "-"]) {
-    Err(_) => [],
-    Ok(p) => if p.exitCode != 0 then [] else parseBboxWords(bytesToString(p.stdout))
+export func runPdfWords(filepath: string) -> Result[[PdfWord], string] ! {FS, Process} =
+  match runPdftotextRaw("-bbox", filepath) {
+    Err(e) => Err(e),
+    Ok(xml) => Ok(parseBboxWords(xml))
   }
 
 -- =====================================================================
@@ -747,14 +803,10 @@ export func runPdfWords(filepath: string) -> [PdfWord] ! {Process} =
 -- When `paged == false`: flat blocksFromPlaintext(stdout).
 -- When `paged == true`: emits page-break section before each page's non-empty
 -- blocks (matching decodeBlocksPaged on run_pdftotext_paged).
-export func runPdftotext(filepath: string, paged: bool) -> Result[PopplerDocResult, string] ! {Process} =
-  match exec("pdftotext", ["-layout", filepath, "-"]) {
-    Err(e) => Err("pdftotext failed: ${show(e)}"),
-    Ok(p) =>
-      if p.exitCode != 0 then
-        Err("pdftotext exited ${intToStr(p.exitCode)}: ${trim(bytesToString(p.stderr))}")
-      else
-        let stdout = bytesToString(p.stdout) in
+export func runPdftotext(filepath: string, paged: bool) -> Result[PopplerDocResult, string] ! {FS, Process} =
+  match runPdftotextRaw("-layout", filepath) {
+    Err(e) => Err(e),
+    Ok(stdout) =>
         let pages = pdftotextPages(stdout) in
         let blocks = if paged then pptBuildPagedBlocks(pages, 1, [])
                      else blocksFromPlaintext(stdout) in
@@ -764,7 +816,7 @@ export func runPdftotext(filepath: string, paged: bool) -> Result[PopplerDocResu
         let tl = auditTextLayer(pages, filepath) in
         let allTextless = tl.pages > 0 && listLength(tl.textlessPages) >= tl.pages in
         if listLength(blocks) == 0 && not allTextless then
-          Err("backend 'pdftotext' extracted no content (0 blocks) from ${filepath} (no text layer?).")
+          Err("backend 'pdftotext' extracted no content (0 blocks) from ${filepath}.")
         else
           Ok({ metadata: meta, blocks: blocks, textLayer: tl })
   }

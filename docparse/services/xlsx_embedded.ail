@@ -8,7 +8,7 @@ import std/result (Ok, Err)
 import docparse/types/document (Block, SectionBlock, TableBlock, mkText, mkNamedSection)
 import docparse/services/zip_extract (readZipEntry, findSheetEntries)
 import docparse/services/pptx_extras (pptxPartRelsPath, pptxResolvePartTarget, pptxEmbeddedPackageTargets)
-import docparse/services/xlsx_parser (parseXlsxWithWarnings, xlsxWorkbookSheets)
+import docparse/services/xlsx_parser (parseXlsxLimited, xlsxWorkbookSheets)
 import docparse/services/docx_embedded (ooxmlEmbeddedPartSection, ooxmlChartBlocks)
 
 -- XLSX charts and embedded objects, appended to the sheet that holds them.
@@ -28,8 +28,12 @@ export pure func xlsxEmbeddedPerSheetCap() -> int = 16
 
 -- parseXlsxWithWarnings, with each sheet's charts and embedded objects
 -- appended to that sheet's section.
-export func parseXlsxWithEmbedded(filepath: string) -> { blocks: [Block], warnings: [string] } ! {FS} {
-  let parsed = parseXlsxWithWarnings(filepath);
+export func parseXlsxWithEmbedded(filepath: string) -> { blocks: [Block], warnings: [string] } ! {FS} =
+  parseXlsxWithEmbeddedLimited(filepath, 0)
+
+-- The same with a row limit per sheet: 0 is the default, below 0 no limit.
+export func parseXlsxWithEmbeddedLimited(filepath: string, rowLimit: int) -> { blocks: [Block], warnings: [string] } ! {FS} {
+  let parsed = parseXlsxLimited(filepath, rowLimit);
   let sheets = xlsxWorkbookSheets(filepath, findSheetEntries(filepath));
   { blocks: mapE(\b. xlsxEmbAttach(filepath, sheets, b), parsed.blocks), warnings: parsed.warnings }
 }

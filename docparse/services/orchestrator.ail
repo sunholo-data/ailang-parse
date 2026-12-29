@@ -67,7 +67,7 @@ import docparse/services/docx_parser (
 import docparse/services/pptx_parser (parsePptxMetadata)
 import docparse/services/pptx_package (parsePptxWithEmbedded, pptxResolveSlideImages)
 import docparse/services/docx_embedded (parseDocxWithEmbedded, parseDocxWithEmbeddedWarned)
-import docparse/services/xlsx_embedded (parseXlsxWithEmbedded)
+import docparse/services/xlsx_embedded (parseXlsxWithEmbedded, parseXlsxWithEmbeddedLimited)
 import docparse/services/embedded_doc (embeddedTempStem, embeddedTempDir, embeddedReadEntry, embeddedDecode, embeddedWithTempFile, embeddedReadProblem, embeddedNote, EmbeddedRead, EmbeddedBytes, EmbeddedTooLarge)
 import docparse/services/xlsx_parser (parseXlsxWithWarnings, parseXlsxMetadata)
 import docparse/services/odt_parser (parseOdt, parseOdtMetadata, parseOdtHeadersFooters)
@@ -100,7 +100,7 @@ import docparse/services/doc_backend_external (convertDocToDocx)
 import docparse/services/tex_parser (parseLatex, parseLatexMetadata)
 import docparse/services/tex_input_resolver (expandInputs, texDirname)
 import docparse/services/tex_archive_extract (isTarGz, extractArxivBundle)
-import docparse/services/pdf_backend_external (parsePdfChecked, parsePdfLadder, parsePdfWithFallback, parsePdfViaBackend, parsePdfPagesViaBackend, fetchPdfWords, pdfTextLayerPartialWarning, pdfPageRanges, PdfTextLayer, ExternalDocResult)
+import docparse/services/pdf_backend_external (parsePdfChecked, parsePdfCheckedLimited, parsePdfLadder, parsePdfWithFallback, parsePdfViaBackend, parsePdfPagesViaBackend, fetchPdfWords, pdfTextLayerPartialWarning, pdfPageRanges, PdfTextLayer, ExternalDocResult)
 import docparse/services/image_size (imagePixelSize)
 import docparse/services/pdf_router (pdfAuditsFromTextLayer, pdfAuditsWithWords, pdfRoutePages, pdfPagesForEngine, pdfParsePageSpec, pdfFilterBlockPages)
 import docparse/services/pdf_furniture (pdfFurnitureApply)
@@ -132,6 +132,11 @@ export type ParseOptions = {
   pdfPages: string,     -- PDF: physical pages to read, 1-based ("1-5,9", "3-");
                         -- "" = all. Applied BEFORE extraction, so on ai/hybrid
                         -- only these pages reach the model.
+  pdfPictureLimit: int, -- PDF (poppler backends): bytes of pictures kept per
+                        -- document. 0 = default (6 MB), below 0 = no limit
+  xlsxRowLimit: int,    -- XLSX: rows read per sheet. 0 = default (5,000),
+                        -- below 0 = no limit. What either limit leaves out is
+                        -- reported in the outcome's warnings
   dxfEntities: bool       -- DXF: append the per-entity geometry section
                           -- (docparse/services/dxf_entities). Applied by the
                           -- CLI (docparse/main.ail): dxf_entities is not a
@@ -147,6 +152,8 @@ export pure func defaultParseOptions() -> ParseOptions = {
   projectRoot: "",
   noAttachmentData: false,
   pdfPages: "",
+  pdfPictureLimit: 0,
+  xlsxRowLimit: 0,
   dxfEntities: false
 }
 
@@ -489,7 +496,7 @@ func orchOffice(filepath: string, ext: string, opts: ParseOptions)
         else {
           -- Warnings name colour the workbook carries that the blocks do not
           -- (conditional formatting, gradient/pattern fills, unresolvable theme).
-          let parsed = parseXlsxWithEmbedded(filepath);
+          let parsed = parseXlsxWithEmbeddedLimited(filepath, opts.xlsxRowLimit);
           Ok(mkOutcome("xlsx", filepath, parseXlsxMetadata(filepath), parsed.blocks,
             ["Parsed XLSX: ${show(countBlocks(parsed.blocks))} blocks"], parsed.warnings, 0))
         }
@@ -1035,9 +1042,20 @@ func orchZipManifest(filepath: string) -> Result[ParseOutcome, string] ! {FS} =
         mkTable(rows, [simpleCell("Entry"), simpleCell("Detected Format")])
       ]);
       Ok(mkOutcome("zip", filepath, { emptyMetadata() | pageCount: 1 }, [sec],
-        ["Listed ZIP archive: ${show(listLength(files))} file(s) (pass --deep to extract and parse supported inner files)"], [], 0))
+        ["Listed ZIP archive: ${show(listLength(files))} file(s) (pass --deep to extract and parse supported inner files)"], orchZipCutWarnings(listLength(files), false), 0))
     }
   }
+
+-- What the archive caps (200 entries listed, 50 parsed with --deep) leave out.
+pure func orchZipCutWarnings(total: int, deep: bool) -> [string]
+  tests [((50, true), []), ((200, false), []),
+         ((51, true), ["Only the first 50 of 51 files in the archive were parsed. To read them all, unpack it and parse the folder."]),
+         ((201, false), ["Only the first 200 of 201 files in the archive are listed. To see them all, unpack it and parse the folder."])]
+{
+  if deep && total > 50 then ["Only the first 50 of ${show(total)} files in the archive were parsed. To read them all, unpack it and parse the folder."]
+  else if not deep && total > 200 then ["Only the first 200 of ${show(total)} files in the archive are listed. To see them all, unpack it and parse the folder."]
+  else []
+}
 
 func orchZipDeepEntries(filepath: string, entries: [string], idx: int, opts: ParseOptions) -> [Block] ! {FS} =
   match entries {
@@ -1085,7 +1103,7 @@ func orchZipDeep(filepath: string, opts: ParseOptions) -> Result[ParseOutcome, A
       let innerSections = orchZipDeepEntries(filepath, take(50, files), 0, opts);
       let allBlocks = manifest :: innerSections;
       Ok(mkOutcome("zip", filepath, { emptyMetadata() | pageCount: 1 }, allBlocks,
-        ["Parsed ZIP archive (--deep): ${show(listLength(innerSections))}/${show(listLength(files))} inner file(s) extracted"], [], 0))
+        ["Parsed ZIP archive (--deep): ${show(listLength(innerSections))}/${show(listLength(files))} inner file(s) extracted"], orchZipCutWarnings(listLength(files), true), 0))
     }
   }
 
@@ -1540,7 +1558,7 @@ func orchPdfBackends(filepath: string, opts: ParseOptions)
   else if backend == "auto-local" then orchPdfAutoLocal(filepath, opts, pageSpec)
   else if backend == "auto-free" then orchPdfAutoFree(filepath, opts, pageSpec)
   else
-    if explicit then match parsePdfChecked(backend, filepath, opts.projectRoot) {
+    if explicit then match parsePdfCheckedLimited(backend, filepath, opts.projectRoot, opts.pdfPictureLimit) {
       Ok(ext) => {
         let ann = orchPdfAnnotations(filepath, opts.projectRoot);
         let selected = pdfParsePageSpec(pageSpec, ext.metadata.pageCount);
@@ -1549,7 +1567,7 @@ func orchPdfBackends(filepath: string, opts: ParseOptions)
         Ok(mkOutcome("pdf", filepath, ext.metadata,
           concat(blocks, ann.blocks),
           concat(["Parsed PDF (${backend}): ${show(countBlocks(blocks))} blocks"], ann.notes),
-          concat(orchPdfTextLayerWarnings(ext.textLayer), ann.warnings), 0))
+          concat(orchPdfTextLayerWarnings(ext.textLayer), concat(ext.warnings, ann.warnings)), 0))
       },
       Err(f) =>
         if f.code == "pdf_text_layer_sparse" then Err(orchParseError(f.code, f.message))
@@ -1583,13 +1601,15 @@ func orchPdfBackends(filepath: string, opts: ParseOptions)
 -- warning with the install command. Full scans escalate to docling. Zero AI.
 func orchPdfAutoLocal(filepath: string, opts: ParseOptions, pageSpec: string)
   -> Result[ParseOutcome, AIError] ! {IO, FS, Env, Process} =
-  match parsePdfChecked("poppler", filepath, opts.projectRoot) {
+  match parsePdfCheckedLimited("poppler", filepath, opts.projectRoot, opts.pdfPictureLimit) {
     Ok(ext) => {
       let audits = pdfAuditsWithWords(ext.textLayer.pages, ext.textLayer.textlessPages,
                                       ext.textLayer.popplerPageWords, ext.textLayer.pdftotextPageWords);
       let routes = pdfRoutePages(audits, "auto-local", "");
       let fallbackPages = pdfPagesForEngine(routes, "pdftotext");
-      let baseBlocks = orchSplicePdftotextFallback(filepath, opts.projectRoot, ext.blocks, fallbackPages);
+      let spliced = orchSplicePdftotextFallback(filepath, opts.projectRoot, ext.blocks, fallbackPages);
+      let baseBlocks = spliced.blocks;
+      let readWarns = concat(ext.warnings, spliced.warnings);
       let selected = pdfParsePageSpec(pageSpec, ext.metadata.pageCount);
       let rawDoclingPages = pdfPagesForEngine(routes, "docling");
       let doclingPages = match selected {
@@ -1608,7 +1628,7 @@ func orchPdfAutoLocal(filepath: string, opts: ParseOptions, pageSpec: string)
           Ok(mkOutcome("pdf", filepath, ext.metadata,
             concat(blocks, ann.blocks),
             concat([note], ann.notes),
-            ann.warnings, 0))
+            concat(readWarns, ann.warnings), 0))
         },
         _ => match parsePdfPagesViaBackend("docling-pages", filepath, doclingPages, opts.projectRoot) {
           Ok(ocrDoc) => {
@@ -1620,7 +1640,7 @@ func orchPdfAutoLocal(filepath: string, opts: ParseOptions, pageSpec: string)
             Ok(mkOutcome("pdf", filepath, ext.metadata,
               concat(blocks, ann.blocks),
               concat(["Parsed PDF (auto-local): poppler + docling OCR on page(s) ${pdfPageRanges(doclingPages)} (${show(countBlocks(blocks))} blocks)"], ann.notes),
-              ann.warnings, 0))
+              concat(readWarns, ann.warnings), 0))
           },
           Err(ocrErr) => {
             -- Graceful degradation: never fail the good digital pages when local
@@ -1633,7 +1653,7 @@ func orchPdfAutoLocal(filepath: string, opts: ParseOptions, pageSpec: string)
             Ok(mkOutcome("pdf", filepath, ext.metadata,
               concat(blocks, ann.blocks),
               concat(["Parsed PDF (auto-local/poppler, OCR skipped): ${show(countBlocks(blocks))} blocks"], ann.notes),
-              concat(tlWarns, concat([installHint], ann.warnings)), 0))
+              concat(tlWarns, concat([installHint], concat(readWarns, ann.warnings))), 0))
           }
         }
       }
@@ -1661,13 +1681,15 @@ func orchPdfAutoLocal(filepath: string, opts: ParseOptions, pageSpec: string)
 -- on any page where poppler dropped >5% of pdftotext's words. Zero AI cost.
 func orchPdfAutoFree(filepath: string, opts: ParseOptions, pageSpec: string)
   -> Result[ParseOutcome, AIError] ! {IO, FS, Env, Process} =
-  match parsePdfChecked("poppler", filepath, opts.projectRoot) {
+  match parsePdfCheckedLimited("poppler", filepath, opts.projectRoot, opts.pdfPictureLimit) {
     Ok(ext) => {
       let audits = pdfAuditsWithWords(ext.textLayer.pages, ext.textLayer.textlessPages,
                                       ext.textLayer.popplerPageWords, ext.textLayer.pdftotextPageWords);
       let routes = pdfRoutePages(audits, "auto-free", "");
       let fallbackPages = pdfPagesForEngine(routes, "pdftotext");
-      let merged = orchSplicePdftotextFallback(filepath, opts.projectRoot, ext.blocks, fallbackPages);
+      let spliced = orchSplicePdftotextFallback(filepath, opts.projectRoot, ext.blocks, fallbackPages);
+      let merged = spliced.blocks;
+      let readWarns = concat(ext.warnings, spliced.warnings);
       let selected = pdfParsePageSpec(pageSpec, ext.metadata.pageCount);
       let kept = pdfFilterBlockPages(merged, selected);
       let ann = orchPdfAnnotations(filepath, opts.projectRoot);
@@ -1679,7 +1701,7 @@ func orchPdfAutoFree(filepath: string, opts: ParseOptions, pageSpec: string)
       Ok(mkOutcome("pdf", filepath, ext.metadata,
         concat(blocks, ann.blocks),
         concat([note], ann.notes),
-        concat(orchPdfTextLayerWarnings(ext.textLayer), ann.warnings), 0))
+        concat(orchPdfTextLayerWarnings(ext.textLayer), concat(readWarns, ann.warnings)), 0))
     },
     Err(f) =>
       if f.code == "pdf_text_layer_sparse" then Err(orchParseError(f.code, f.message))
@@ -1690,15 +1712,18 @@ func orchPdfAutoFree(filepath: string, opts: ParseOptions, pageSpec: string)
 -- Splice pdftotext blocks for specific pages where poppler lost >5% of words.
 func orchSplicePdftotextFallback(filepath: string, projectRoot: string,
                                  popplerBlocks: [Block], fallbackPages: [int])
-  -> [Block] ! {FS, Process} =
+  -> {blocks: [Block], warnings: [string]} ! {FS, Process} =
   match fallbackPages {
-    [] => popplerBlocks,
+    [] => {blocks: popplerBlocks, warnings: []},
     _ => match parsePdfChecked("pdftotext-paged", filepath, projectRoot) {
       Ok(pt) => {
         let replacements = orchExtractPageBlocks(pt.blocks, fallbackPages);
-        orchSplicePdfPages(popplerBlocks, replacements)
+        {blocks: orchSplicePdfPages(popplerBlocks, replacements), warnings: []}
       },
-      Err(_) => popplerBlocks
+      Err(f) => {
+        blocks: popplerBlocks,
+        warnings: ["Some words may be missing on PDF page(s) ${pdfPageRanges(fallbackPages)}: the check against pdftotext found fewer words there, and re-reading them failed (${f.message})."]
+      }
     }
   }
 
@@ -1727,7 +1752,7 @@ export func planPdfAiPages(filepath: string, opts: ParseOptions) -> Result[int, 
     let every = orchAiPagesSent(listLength(selected), total);
     if length(refusal) > 0 then Err(orchParseError("invalid_page_range", refusal))
     else if opts.pdfBackend == "ai" then Ok(every)
-    else match parsePdfChecked("poppler", filepath, opts.projectRoot) {
+    else match parsePdfCheckedLimited("poppler", filepath, opts.projectRoot, opts.pdfPictureLimit) {
       Ok(ext) => Ok(listLength(orchHybridAiPages(ext, selected))),
       Err(f) => if f.code == "pdf_text_layer_sparse" then Ok(every) else Ok(0)
     }
@@ -1738,13 +1763,15 @@ export func planPdfAiPages(filepath: string, opts: ParseOptions) -> Result[int, 
 -- (textlessPages). Clean digital PDFs make 0 AI calls. Full scans escalate to AI.
 func orchPdfHybrid(filepath: string, opts: ParseOptions, pageSpec: string)
   -> Result[ParseOutcome, AIError] ! {IO, FS, AI, Env, Net, Process, Clock} =
-  match parsePdfChecked("poppler", filepath, opts.projectRoot) {
+  match parsePdfCheckedLimited("poppler", filepath, opts.projectRoot, opts.pdfPictureLimit) {
     Ok(ext) => {
       let audits = pdfAuditsWithWords(ext.textLayer.pages, ext.textLayer.textlessPages,
                                       ext.textLayer.popplerPageWords, ext.textLayer.pdftotextPageWords);
       let routes = pdfRoutePages(audits, "hybrid", "");
       let fallbackPages = pdfPagesForEngine(routes, "pdftotext");
-      let baseBlocks = orchSplicePdftotextFallback(filepath, opts.projectRoot, ext.blocks, fallbackPages);
+      let spliced = orchSplicePdftotextFallback(filepath, opts.projectRoot, ext.blocks, fallbackPages);
+      let baseBlocks = spliced.blocks;
+      let readWarns = concat(ext.warnings, spliced.warnings);
       let selected = pdfParsePageSpec(pageSpec, ext.metadata.pageCount);
       let aiPages = orchHybridAiPages(ext, selected);
       match aiPages {
@@ -1755,7 +1782,7 @@ func orchPdfHybrid(filepath: string, opts: ParseOptions, pageSpec: string)
           Ok(mkOutcome("pdf", filepath, ext.metadata,
             concat(blocks, ann.blocks),
             concat(["Parsed PDF (hybrid/poppler, 0 AI pages): ${show(countBlocks(blocks))} blocks"], ann.notes),
-            ann.warnings, 0))
+            concat(readWarns, ann.warnings), 0))
         },
         _ => match parsePdfSelectedPagedResult(filepath, aiPages) {
           Err(e) => Err(e),
@@ -1767,7 +1794,7 @@ func orchPdfHybrid(filepath: string, opts: ParseOptions, pageSpec: string)
             Ok(mkOutcome("pdf", filepath, ext.metadata,
               concat(blocks, ann.blocks),
               concat(["Parsed PDF (hybrid): poppler + AI OCR on page(s) ${pdfPageRanges(aiPages)} (${show(countBlocks(blocks))} blocks)"], ann.notes),
-              ann.warnings, listLength(aiPages)))
+              concat(readWarns, ann.warnings), listLength(aiPages)))
           }
         }
       }
@@ -1891,9 +1918,15 @@ func orchPdfAnnotations(filepath: string, projectRoot: string)
   if listLength(anns) == 0
     then {blocks: [], notes: [], warnings: warns}
     else {
-      blocks: annotationsAsBlocksAnchored(anns, fetchPdfWords(filepath, projectRoot)),
-      notes: ["Found ${show(listLength(anns))} annotations"],
-      warnings: warns
+      let (words, wordWarns) = match fetchPdfWords(filepath, projectRoot) {
+        Ok(ws) => (ws, []),
+        Err(e) => ([], ["PDF comments are listed without the text they mark: word positions could not be read (${e})."])
+      };
+      {
+        blocks: annotationsAsBlocksAnchored(anns, words),
+        notes: ["Found ${show(listLength(anns))} annotations"],
+        warnings: concat(warns, wordWarns)
+      }
     }
 }
 

@@ -49,11 +49,13 @@ import docparse/services/pdf_poppler_text (
 )
 import docparse/services/pdf_poppler_layout (PopplerLayoutRaw, runPopplerRaw)
 
--- Output bundle from an external backend run.
+-- Output bundle from an external backend run. `warnings` says what a parse that
+-- succeeded had to leave out (pictures, fonts); callers must pass them on.
 export type ExternalDocResult = {
   metadata: DocMetadata,
   blocks: [Block],
-  textLayer: PdfTextLayer
+  textLayer: PdfTextLayer,
+  warnings: [string]
 }
 
 -- What a text-layer backend (pdftotext, poppler, liteparse) found on each
@@ -479,7 +481,7 @@ export pure func decodeAdapterDocPages(doc: Json, keepPages: bool) -> ExternalDo
   let blocks = if keepPages then decodeBlocksPaged(blocksArr, 0) else decodeBlocks(blocksArr);
   let metaJson = getOr(doc, "metadata", doc);
   let meta = decodeMetadata(metaJson);
-  {metadata: meta, blocks: blocks, textLayer: decodeTextLayer(doc)}
+  {metadata: meta, blocks: blocks, textLayer: decodeTextLayer(doc), warnings: []}
 }
 
 -- =====================================================================
@@ -525,7 +527,7 @@ export func parsePdfLadder(filepath: string, projectRoot: string)
           -- escalation above is automatic, so a scanned PDF hits it on the
           -- DEFAULT backend, not only when someone asks for docling by name.
           else Err({code: "pdf_backend_failed", textLayer: pdfTextLayerUnknown(),
-                    message: "no text layer (pdftotext: ${first.message}) and OCR found nothing (docling: ${ocr.message}) — if docling is not installed, run: docparse --install-backends"})
+                    message: "text extraction failed (pdftotext: ${first.message}) and so did OCR (docling: ${ocr.message}) — if docling is not installed, run: docparse --install-backends"})
     }
   }
 
@@ -554,11 +556,11 @@ export func parsePdfWithFallback(backend: string, filepath: string, projectRoot:
 -- Fetch word positions for a PDF via pure-AILANG poppler `pdftotext -bbox`,
 -- used to resolve what a highlight covers.
 --
--- Returns [] on any failure. Missing word positions must degrade to unanchored
--- annotations, never block the parse: the comment text itself is still worth
--- returning, and an annotation that says "page 3" is honest where a guessed
--- span would not be.
-export func fetchPdfWords(filepath: string, _projectRoot: string) -> [PdfWord] ! {FS, Process} =
+-- Missing word positions must degrade to unanchored annotations, never block the
+-- parse: the comment text itself is still worth returning, and an annotation
+-- that says "page 3" is honest where a guessed span would not be. The caller
+-- turns Err into a warning (orchPdfAnnotations).
+export func fetchPdfWords(filepath: string, _projectRoot: string) -> Result[[PdfWord], string] ! {FS, Process} =
   runPdfWords(filepath)
 
 pure func decodeWords(items: [Json]) -> [PdfWord] =
@@ -594,7 +596,13 @@ export func parsePdfViaBackend(backend: string, filepath: string, projectRoot: s
 -- that broke. Backends that do not audit (docling) are never judged by it.
 export func parsePdfChecked(backend: string, filepath: string, projectRoot: string)
     -> Result[ExternalDocResult, PdfFailure] ! {FS, Process} =
-  match pdfRunBackend(backend, filepath, projectRoot) {
+  parsePdfCheckedLimited(backend, filepath, projectRoot, 0)
+
+-- The same with the bytes of pictures the poppler backends keep per document:
+-- 0 is the default, below 0 no limit.
+export func parsePdfCheckedLimited(backend: string, filepath: string, projectRoot: string, pictureLimit: int)
+    -> Result[ExternalDocResult, PdfFailure] ! {FS, Process} =
+  match pdfRunBackend(backend, filepath, projectRoot, pictureLimit) {
     Err(e) => Err({code: "pdf_backend_failed", message: e, textLayer: pdfTextLayerUnknown()}),
     Ok(res) =>
       if pdfTextLayerSparse(res.textLayer)
@@ -629,18 +637,19 @@ pure func pdfPopplerBlockHasSubstance(b: Block) -> bool =
 pure func pdfPopplerHasSubstance(blocks: [Block]) -> bool =
   any(pdfPopplerBlockHasSubstance, blocks)
 
-func pdfRunPdftotextNative(filepath: string, paged: bool) -> Result[ExternalDocResult, string] ! {Process} =
+func pdfRunPdftotextNative(filepath: string, paged: bool) -> Result[ExternalDocResult, string] ! {FS, Process} =
   match runPdftotext(filepath, paged) {
     Err(e) => Err(e),
     Ok(res) => Ok({
       metadata: res.metadata,
       blocks: res.blocks,
-      textLayer: pdfPopplerToTextLayer(res.textLayer)
+      textLayer: pdfPopplerToTextLayer(res.textLayer),
+      warnings: []
     })
   }
 
-func pdfRunPopplerNative(filepath: string, slides: bool) -> Result[ExternalDocResult, string] ! {FS, Process} =
-  match runPopplerRaw(filepath, slides) {
+func pdfRunPopplerNative(filepath: string, slides: bool, pictureLimit: int) -> Result[ExternalDocResult, string] ! {FS, Process} =
+  match runPopplerRaw(filepath, slides, pictureLimit) {
     Err(e) => Err(e),
     Ok(raw) => {
       let pageCount = if raw.pageCount > 0 then raw.pageCount else pdfInfoPageCount(filepath);
@@ -656,28 +665,39 @@ func pdfRunPopplerNative(filepath: string, slides: bool) -> Result[ExternalDocRe
       let allTextless = tl.pages > 0 && listLength(tl.textlessPages) >= tl.pages;
       if not pdfPopplerHasSubstance(raw.blocks) && not allTextless then {
         let name = if slides then "poppler-slides" else "poppler";
-        Err("backend '${name}' extracted no content (0 blocks) from ${filepath} (no text layer?).")
+        Err("backend '${name}' extracted no content (0 blocks) from ${filepath}.")
       } else {
         let baseMeta = emptyMetadata();
         let meta: DocMetadata = { baseMeta | pageCount: pageCount };
-        Ok({ metadata: meta, blocks: raw.blocks, textLayer: tl })
+        Ok({ metadata: meta, blocks: raw.blocks, textLayer: tl, warnings: raw.warnings })
       }
     }
   }
 
-func pdfRunBackend(backend: string, filepath: string, projectRoot: string) -> Result[ExternalDocResult, string] ! {FS, Process} =
+-- An adapter's JSON cut off at the process output limit fails to decode, and
+-- the runner cannot tell that from bad JSON: name the limit as a cause.
+pure func pdfBackendErrorText(msg: string) -> string
+  tests [("exec failed: x", "exec failed: x"),
+         ("JSON decode failed: eof", "JSON decode failed: eof. If the result was larger than the process output limit, raise it with DOCPARSE_PROCESS_MAX_OUTPUT (bytes).")]
+{
+  if startsWith(msg, "JSON decode failed")
+  then "${msg}. If the result was larger than the process output limit, raise it with DOCPARSE_PROCESS_MAX_OUTPUT (bytes)."
+  else msg
+}
+
+func pdfRunBackend(backend: string, filepath: string, projectRoot: string, pictureLimit: int) -> Result[ExternalDocResult, string] ! {FS, Process} =
   -- Poppler-only backends run 100% in pure AILANG (zero Python / zero uv):
   -- pdftotext, pdftotext-paged, poppler, poppler-slides (and words above).
   if backend == "pdftotext" then pdfRunPdftotextNative(filepath, false)
   else if backend == "pdftotext-paged" then pdfRunPdftotextNative(filepath, true)
-  else if backend == "poppler" then pdfRunPopplerNative(filepath, false)
-  else if backend == "poppler-slides" then pdfRunPopplerNative(filepath, true)
+  else if backend == "poppler" then pdfRunPopplerNative(filepath, false, pictureLimit)
+  else if backend == "poppler-slides" then pdfRunPopplerNative(filepath, true, pictureLimit)
   else {
     -- Python-library backends (docling, rapidocr-image, liteparse, enterprise
     -- OCR plugins) run through `uv run` so deps resolve from the managed env.
     let layout = backendLayout(projectRoot, backend);
     match runJson("uv", layout.uvArgs ++ ["python", layout.adapter, backend, filepath]) {
-      Err(e) => Err(formatError(e)),
+      Err(e) => Err(pdfBackendErrorText(formatError(e))),
       Ok(doc) => Ok(decodeAdapterDocPages(doc, true))
     }
   }
@@ -692,7 +712,7 @@ export func parsePdfPagesViaBackend(backend: string, filepath: string, pages: [i
       let layout = backendLayout(projectRoot, backend);
       let pagesCsv = join(",", map(\p. show(p), pages));
       match runJson("uv", layout.uvArgs ++ ["python", layout.adapter, backend, filepath, pagesCsv]) {
-        Err(e) => Err(formatError(e)),
+        Err(e) => Err(pdfBackendErrorText(formatError(e))),
         Ok(doc) => Ok(decodeAdapterDocPages(doc, true))
       }
     }
