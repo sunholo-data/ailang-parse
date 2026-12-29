@@ -20,6 +20,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ### Added
 - **`ParseOptions.pdfPages`** (`"1-5,9"`, `"3-"`; `""` = all pages): physical pages to read, applied before extraction. The CLI fills it from `--pages` / `DOCPARSE_PAGES`; the orchestrator no longer reads that variable, so a server can set a range per request. **Callers that build a `ParseOptions` record by hand must add the field.**
+- `orchestrator.planPdfAiPages`: how many pages a parse would send to the model, without calling it, so a server can check an allowance first. On `hybrid` that is only the pages with no text layer.
 - `pdf_ai_pages.pdfDocPageCount`: a PDF's page count with no AI call.
 - `tests/test_ai_page_count.sh`: page counts and ranges on digital, scanned and mixed PDFs, offline.
 

@@ -100,7 +100,7 @@ import docparse/services/doc_backend_external (convertDocToDocx)
 import docparse/services/tex_parser (parseLatex, parseLatexMetadata)
 import docparse/services/tex_input_resolver (expandInputs, texDirname)
 import docparse/services/tex_archive_extract (isTarGz, extractArxivBundle)
-import docparse/services/pdf_backend_external (parsePdfChecked, parsePdfLadder, parsePdfWithFallback, parsePdfViaBackend, parsePdfPagesViaBackend, fetchPdfWords, pdfTextLayerPartialWarning, pdfPageRanges, PdfTextLayer)
+import docparse/services/pdf_backend_external (parsePdfChecked, parsePdfLadder, parsePdfWithFallback, parsePdfViaBackend, parsePdfPagesViaBackend, fetchPdfWords, pdfTextLayerPartialWarning, pdfPageRanges, PdfTextLayer, ExternalDocResult)
 import docparse/services/image_size (imagePixelSize)
 import docparse/services/pdf_router (pdfAuditsFromTextLayer, pdfAuditsWithWords, pdfRoutePages, pdfPagesForEngine, pdfParsePageSpec, pdfFilterBlockPages)
 import docparse/services/pdf_furniture (pdfFurnitureApply)
@@ -1694,6 +1694,37 @@ func orchSplicePdftotextFallback(filepath: string, projectRoot: string,
     }
   }
 
+-- The pages `hybrid` sends to the model: those with no text layer, within the
+-- selection. Shared with planPdfAiPages so the plan cannot drift from the parse.
+pure func orchHybridAiPages(ext: ExternalDocResult, selected: [int]) -> [int] = {
+  let audits = pdfAuditsWithWords(ext.textLayer.pages, ext.textLayer.textlessPages,
+                                  ext.textLayer.popplerPageWords, ext.textLayer.pdftotextPageWords);
+  let raw = pdfPagesForEngine(pdfRoutePages(audits, "hybrid", ""), "ai");
+  match selected {
+    [] => raw,
+    _ => filter(\p. any(\s. s == p, selected), raw)
+  }
+}
+
+-- How many pages parseDocument would send to the model for this PDF and these
+-- options, found without calling it: for a caller that must check an allowance
+-- before the parse. Err only for a page range that cannot be honoured. A file
+-- the parse itself will fail on plans 0.
+export func planPdfAiPages(filepath: string, opts: ParseOptions) -> Result[int, AIError] ! {FS, Process} =
+  if opts.pdfBackend != "ai" && opts.pdfBackend != "hybrid" then Ok(0)
+  else {
+    let total = pdfDocPageCount(filepath);
+    let refusal = orchPageSpecRefusal(opts.pdfPages, total, true);
+    let selected = pdfParsePageSpec(opts.pdfPages, total);
+    let every = orchAiPagesSent(listLength(selected), total);
+    if length(refusal) > 0 then Err(orchParseError("invalid_page_range", refusal))
+    else if opts.pdfBackend == "ai" then Ok(every)
+    else match parsePdfChecked("poppler", filepath, opts.projectRoot) {
+      Ok(ext) => Ok(listLength(orchHybridAiPages(ext, selected))),
+      Err(f) => if f.code == "pdf_text_layer_sparse" then Ok(every) else Ok(0)
+    }
+  }
+
 -- Hybrid PDF backend: deterministic poppler first; pdftotext fallback for
 -- word-loss pages; AI OCR ONLY for pages whose text layer is empty/stamp-only
 -- (textlessPages). Clean digital PDFs make 0 AI calls. Full scans escalate to AI.
@@ -1707,11 +1738,7 @@ func orchPdfHybrid(filepath: string, opts: ParseOptions, pageSpec: string)
       let fallbackPages = pdfPagesForEngine(routes, "pdftotext");
       let baseBlocks = orchSplicePdftotextFallback(filepath, opts.projectRoot, ext.blocks, fallbackPages);
       let selected = pdfParsePageSpec(pageSpec, ext.metadata.pageCount);
-      let rawAiPages = pdfPagesForEngine(routes, "ai");
-      let aiPages = match selected {
-        [] => rawAiPages,
-        _ => filter(\p. any(\s. s == p, selected), rawAiPages)
-      };
+      let aiPages = orchHybridAiPages(ext, selected);
       match aiPages {
         [] => {
           let ann = orchPdfAnnotations(filepath, opts.projectRoot);

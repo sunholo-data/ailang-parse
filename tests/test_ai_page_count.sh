@@ -39,16 +39,38 @@ pdf(w+"/digital.pdf", "tttttt"); pdf(w+"/scan.pdf", "ssssss")
 pdf(w+"/mixed.pdf", "ttsstt"); pdf(w+"/short.pdf", "sss")
 PY
 
+# Prints what planPdfAiPages says for the same file, backend and range: the
+# hosted API reserves that many pages, so it must equal what the parse uses.
+cat > "$W/plan_harness.ail" <<'AIL'
+module plan_harness
+import docparse/services/orchestrator (planPdfAiPages, defaultParseOptions)
+import std/env (getArgs, getEnvOr)
+import std/io (println)
+import std/result (Ok, Err)
+export func main() -> () ! {IO, FS, Env, Process} = {
+  let opts = {defaultParseOptions() | pdfBackend: getEnvOr("P_BACKEND", ""), pdfPages: getEnvOr("P_PAGES", "")};
+  match planPdfAiPages(getEnvOr("P_FILE", ""), opts) {
+    Ok(n) => println("plan=${show(n)}"),
+    Err(e) => println("plan=refused ${e.code}")
+  }
+}
+AIL
 # Each case has its own output directory, so they run at the same time.
 n=0; pids=()
 check() { # file backend pages expected(aiCallsUsed/pageCount, or "refused")
   n=$((n+1)); local d="$W/case$n"; mkdir -p "$d/out"
-  ( if DOCPARSE_PDF_BACKEND="$2" DOCPARSE_PAGES="$3" DOCPARSE_OUTPUT_DIR="$d/out" \
+  echo "  FAIL $1 $2 pages='$3': the case crashed" >"$d/result"
+  ( set +e; if DOCPARSE_PDF_BACKEND="$2" DOCPARSE_PAGES="$3" DOCPARSE_OUTPUT_DIR="$d/out" \
        ailang run --entry main --caps IO,FS,Env,AI,Net,Process,Clock --ai-stub \
          docparse/main.ail "$W/$1.pdf" >"$d/log" 2>&1
     then got="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print("%s/%s"%(d["aiCallsUsed"],d["document"]["metadata"].get("pageCount")))' "$d/out/$1.pdf.json" 2>/dev/null || echo "no output")"
     elif [ -z "$(ls -A "$d/out")" ]; then got=refused
     else got="failed but wrote output"; fi
+    if [ "$2" = ai ] || [ "$2" = hybrid ]; then
+      plan="$(P_FILE="$W/$1.pdf" P_BACKEND="$2" P_PAGES="$3" ailang run --package-dir "$PWD" --relax-modules \
+        --entry main --caps IO,FS,Env,Process "$W/plan_harness.ail" 2>>"$d/log" | sed -n 's/^plan=\([^ ]*\).*/\1/p')"
+      [ "$plan" = "${got%%/*}" ] || got="$got but planned '$plan'"
+    fi
     if [ "$got" = "$4" ]; then echo "  ok   $1 $2 pages='$3' -> $got" >"$d/result"
     else { echo "  FAIL $1 $2 pages='$3': expected $4, got $got"; tail -5 "$d/log"; } >"$d/result"; fi ) &
   pids+=($!)
