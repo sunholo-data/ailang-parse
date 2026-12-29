@@ -25,8 +25,10 @@ WORKDIR /app
 COPY docparse/ ./docparse/
 COPY ailang.toml ailang.lock ./
 COPY --from=builder /root/.ailang/ /root/.ailang/
+COPY scripts/docker-entrypoint.sh /usr/local/bin/
 
 # CLI-only: parse files via volume mount
 # Usage: docker run -v $(pwd):/data docparse /data/file.docx
+#        writes file.docx.json and file.docx.md to the mounted folder
 # AI:    docker run -e GOOGLE_API_KEY=... -v $(pwd):/data docparse --ai gemini-3.5-flash-lite /data/file.pdf
-ENTRYPOINT ["ailang", "run", "--entry", "main", "--caps", "IO,FS,Env", "--max-memory", "cgroup", "docparse/main.ail"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

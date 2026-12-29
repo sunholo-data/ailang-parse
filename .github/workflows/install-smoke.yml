@@ -213,3 +213,29 @@ jobs:
             || { echo "::error::docling absent — --install-backends did nothing"; exit 1; }
           cd /tmp/work && docparse simple_text.pdf --pdf-backend docling --output-dir /tmp/out2
           test -s /tmp/out2/simple_text.pdf.json || { echo "::error::docling produced nothing"; exit 1; }
+
+  docker:
+    # Builds the real image: nothing else in CI does, so a Go version too old for
+    # AILANG_REF, or outputs left inside the container, went unnoticed.
+    name: Docker image writes its output to the mounted folder
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build the image
+        run: docker build -t docparse .
+
+      - name: Parse and convert, as documented
+        run: |
+          set -euo pipefail
+          mkdir /tmp/parse /tmp/convert
+          cp data/test_files/comments.docx /tmp/parse/
+          cp data/test_files/comments.docx /tmp/convert/
+          docker run --rm -v /tmp/parse:/data docparse /data/comments.docx
+          grep -q "I left a comment" /tmp/parse/comments.docx.md
+          jq -e .document /tmp/parse/comments.docx.json > /dev/null
+          docker run --rm -v /tmp/convert:/data docparse /data/comments.docx --convert /data/out.html
+          test "$(ls /tmp/convert | xargs)" = "comments.docx out.html"
+          if docker run --rm -v /tmp/parse:/data docparse /data/missing.docx; then
+            echo "::error::a missing file must fail"; exit 1
+          fi
