@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- HTML code blocks preserve explicit `<br>` line breaks between highlighted tokens (#249).
 
 - Fixed duplicate nested HTML list text and preserved item depth in Markdown (#251).
 - HTML to Markdown preserves the language of fenced code blocks and avoids extra inline backticks inside `<pre><code>` (#250).

@@ -347,8 +347,14 @@ pure func htmlSummaryBlocks(node: XmlNode) -> [Block] {
   else []
 }
 
+-- A line break in highlighted code has no text of its own.
+pure func htmlPreText(node: XmlNode) -> string =
+  if getTag(node) == "br" then "\n"
+  else if nodeKind(node) == KindText then getText(node)
+  else join("", map(htmlPreText, getChildren(node)))
+
 pure func htmlPreBlocks(node: XmlNode) -> [Block] {
-  let text = getText(node);
+  let text = htmlPreText(node);
   if length(text) > 0 then [mkText(text, htmlPreCodeStyle(node), 0)]
   else []
 }
@@ -863,6 +869,8 @@ pure func verifyNestedList(html: string) -> [string]
 
 pure func verifyPreCode(html: string) -> [Block]
   tests [
+    ("<pre><code><span>a</span><br>  <span>b</span></code></pre>", [mkText("a\n  b", "code", 0)]),
+    ("<pre><span>a</span> <span>b</span></pre>", [mkText("a b", "code", 0)]),
     ("<pre><code class=\"language-go\">x := 1\ny := 2</code></pre>", [mkText("x := 1\ny := 2", "code:go", 0)]),
     ("<pre><code>x</code></pre>", [mkText("x", "code", 0)])
   ]
