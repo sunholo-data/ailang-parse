@@ -316,10 +316,20 @@ pure func pptPageCountLines(lines: [string]) -> int
       else pptPageCountLines(rest)
   }
 
+-- A process cap can split the page count in the middle of its digits.
+pure func pptPageCountResult(info: string, truncated: bool) -> int
+  tests [
+    (("Pages: 12", true), 0),
+    (("Pages: 12", false), 12)
+  ]
+{
+  if truncated then 0 else pdfInfoPageCountFromOutput(info)
+}
+
 export func pdfInfoPageCount(filepath: string) -> int ! {Process} =
   match exec("pdfinfo", [filepath]) {
     Err(_) => 0,
-    Ok(p) => if p.exitCode != 0 then 0 else pdfInfoPageCountFromOutput(bytesToString(p.stdout))
+    Ok(p) => if p.exitCode != 0 then 0 else pptPageCountResult(bytesToString(p.stdout), p.truncated)
   }
 
 -- =====================================================================

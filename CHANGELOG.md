@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- Discard truncated pdfinfo page counts so large PDFs cannot be reported with only the leading digits (#259).
 - HTML code blocks preserve explicit `<br>` line breaks between highlighted tokens (#249).
 
 - Fixed duplicate nested HTML list text and preserved item depth in Markdown (#251).
