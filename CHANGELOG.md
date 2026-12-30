@@ -10,6 +10,7 @@ separately — see `sdks/` for per-SDK changelogs.
 ---
 ## [Unreleased]
 
+- Fixed duplicate nested HTML list text and preserved item depth in Markdown (#251).
 - HTML to Markdown preserves the language of fenced code blocks and avoids extra inline backticks inside `<pre><code>` (#250).
 
 

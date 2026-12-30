@@ -1,14 +1,14 @@
 module docparse/services/html_parser
 
 import std/html (parse)
-import std/xml (findAll, findFirst, getText, getAttr, getChildren, getTag, getAttrMap, nodeKind, NodeKind, KindElement, KindText, KindComment, flatMapChildren)
+import std/xml (xmlElement, findAll, findFirst, getText, getAttr, getChildren, getTag, getAttrMap, nodeKind, NodeKind, KindElement, KindText, KindComment, flatMapChildren)
 import std/option (Some, None, getOrElse)
 import std/result (Ok, Err)
 import std/string (length, trim, find, contains, replace, join, stringToInt, substring, charAt)
 import std/list (map, flatMap, filter, concat, any, length as listLength)
 import std/map (lookup)
 import docparse/services/html_layout (htmlLayoutStripEnvelope, htmlLayoutFinish, htmlLayoutDiv, htmlLayoutTableBlocks)
-import docparse/types/document (mkHeadingRuns, mkListRuns, mkHeading, mkList, mkText, mkTextRuns, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, LinkBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, scopedCell, mkImageFull, mkTable, mkTableFull, mkSection)
+import docparse/types/document (mkListNested, mkHeadingRuns, mkListRuns, mkHeading, mkList, mkText, mkTextRuns, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, LinkBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, scopedCell, mkImageFull, mkTable, mkTableFull, mkSection)
 
 -- HTML Parser — converts HTML5 to Block ADT.
 -- Pure AILANG implementation using std/html (WHATWG HTML5 spec via
@@ -807,20 +807,30 @@ pure func htmlParseIntDefault(s: string) -> int
   else 1
 }
 
+-- Keep nested lists out of both the parent text and its inline runs.
+pure func htmlListEntries(list: XmlNode, depth: int) -> [{text: string, runs: [InlineRun], level: int}] {
+  let items = filter(\node. getTag(node) == "li", getChildren(list));
+  flatMap(\li. {
+    let children = getChildren(li);
+    let nested = \node. getTag(node) == "ul" || getTag(node) == "ol";
+    let own = xmlElement("li", [], filter(\node. not nested(node), children));
+    let label = trim(htmlDeepText(own));
+    let entry = if length(label) > 0 then [{text: label, runs: htmlRunsFor(own), level: depth}] else [];
+    concat(entry, flatMap(\child. htmlListEntries(child, depth + 1), filter(nested, children)))
+  }, items)
+}
+
 -- Parse a <ul> or <ol> into a ListBlock
 -- Contract: produces exactly one ListBlock if items exist
 pure func htmlParseList(list: XmlNode, ordered: bool) -> [Block] {
-  let items = findAll(list, "li");
-  -- Text and runs are carried together through the empty-item filter. Building
-  -- them as separate lists and filtering only the texts would silently shift
-  -- itemRuns out of alignment with items the moment any <li> is blank.
-  let pairs = map(\li. {text: trim(htmlDeepText(li)), runs: htmlRunsFor(li)}, items);
-  let nonEmpty = filter(\pr. length(pr.text) > 0, pairs);
+  let nonEmpty = htmlListEntries(list, 0);
   if listLength(nonEmpty) > 0
   then {
     let texts = map(\pr. pr.text, nonEmpty);
     let itemRuns = map(\pr. pr.runs, nonEmpty);
-    if any(\r. listLength(r) > 0, itemRuns)
+    if any(\pr. pr.level > 0, nonEmpty)
+    then [mkListNested(texts, ordered, itemRuns, map(\pr. pr.level, nonEmpty))]
+    else if any(\r. listLength(r) > 0, itemRuns)
     then [mkListRuns(texts, ordered, itemRuns)]
     else [mkList(texts, ordered)]
   }
@@ -846,6 +856,10 @@ pure func htmlParseDlChild(node: XmlNode) -> [Block] {
     then [mkTextRuns(text, "dd", 0, htmlRunsFor(node))]
   else []
 }
+
+pure func verifyNestedList(html: string) -> [string]
+  tests [("<ul><li>one<ul><li>two</li></ul></li></ul>", ["one", "two"])]
+{ match parseHtml(html) { [ListBlock(l)] => l.items, _ => [] } }
 
 pure func verifyPreCode(html: string) -> [Block]
   tests [
