@@ -4,7 +4,7 @@ import std/html (parse)
 import std/xml (xmlElement, findAll, findFirst, getText, getAttr, getChildren, getTag, getAttrMap, nodeKind, NodeKind, KindElement, KindText, KindComment, flatMapChildren)
 import std/option (Some, None, getOrElse)
 import std/result (Ok, Err)
-import std/string (length, trim, find, contains, replace, join, stringToInt, substring, charAt)
+import std/string (length, trim, find, contains, replace, join, stringToInt, splitAny, stripPrefix)
 import std/list (map, flatMap, filter, concat, any, length as listLength)
 import std/map (lookup)
 import docparse/services/html_layout (htmlLayoutStripEnvelope, htmlLayoutFinish, htmlLayoutDiv, htmlLayoutTableBlocks, htmlLayoutOwnRows, htmlLayoutRowCells)
@@ -658,36 +658,22 @@ pure func htmlPreCodeStyle(pre: XmlNode) -> string {
   }
 }
 
--- Pull `language-X` from a <code class="..."> attribute.
+-- HTML class tokens are separated by ASCII whitespace. Only a complete
+-- language-X token supplies a fence language, never e.g. no-language-js.
 pure func htmlCodeLanguageStyle(code: XmlNode) -> string {
   let cls = getOrElse(getAttr(code, "class"), "");
-  let prefix = "language-";
-  let idx = find(cls, prefix);
-  if idx < 0 then "code"
-  else {
-    -- Extract substring from end-of-prefix up to next space or end.
-    let prefixLen = length(prefix);
-    let start = idx + prefixLen;
-    htmlCodeLangAt(cls, start, start)
-  }
+  htmlCodeClassStyle(splitAny(cls, [" ", "\t", "\n", "\r", "\x0c"]))
 }
 
--- Scan from `start` forward, returning "code:<lang>" once we hit a
--- space, end of string, or non-language character. Lang chars are
--- alphanumeric and `-` (e.g. "objective-c", "csharp", "html5").
-pure func htmlCodeLangAt(cls: string, start: int, i: int) -> string {
-  if i >= length(cls) then "code:${trim(htmlCodeLangSubstring(cls, start, i))}"
-  else {
-    let c = charAt(cls, i);
-    if c == " " || c == "\t" || c == "\n"
-    then "code:${trim(htmlCodeLangSubstring(cls, start, i))}"
-    else htmlCodeLangAt(cls, start, i + 1)
+pure func htmlCodeClassStyle(classes: [string]) -> string {
+  match classes {
+    [] => "code",
+    token :: rest => {
+      let lang = stripPrefix(token, "language-");
+      if lang != token && lang != "" then "code:${lang}"
+      else htmlCodeClassStyle(rest)
+    }
   }
-}
-
-pure func htmlCodeLangSubstring(s: string, start: int, end: int) -> string {
-  if start >= end then ""
-  else substring(s, start, end)
 }
 
 -- Collapse runs of 3+ newlines down to 2 (one blank line max).
@@ -867,6 +853,9 @@ pure func verifyPreCode(html: string) -> [Block]
     ("<pre><span>a</span> <span>b</span></pre>", [mkText("a b", "code", 0)]),
     ("<pre><code class=\"language-go\">x := 1\ny := 2</code></pre>", [mkText("x := 1\ny := 2", "code:go", 0)]),
     ("<pre>  <code class=\"language-go\">x := 1</code>\n</pre>", [mkText("  x := 1\n", "code:go", 0)]),
+    ("<pre><code class=\"no-language-js language-go\">x</code></pre>", [mkText("x", "code:go", 0)]),
+    ("<pre><code class=\"no-language-js\">x</code></pre>", [mkText("x", "code", 0)]),
+    ("<pre><code class=\"language-\tlanguage-objective-c extra\">x</code></pre>", [mkText("x", "code:objective-c", 0)]),
     ("<pre>prefix <code class=\"language-go\">x</code></pre>", [mkText("prefix x", "code", 0)]),
     ("<pre><code>x</code></pre>", [mkText("x", "code", 0)])
   ]

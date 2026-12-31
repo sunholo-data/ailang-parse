@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- HTML to Markdown now uses the first nonempty `language-*` class on `<pre><code>` and ignores unrelated classes such as `no-language-js` (#250).
 - HTML to Markdown now keeps the fenced code language when whitespace surrounds a single `<code>` element inside `<pre>`, preserving indentation and newlines (#250).
 - The installed `docparse-pdf` shim now limits temporary backend dependencies to releases available through 2026-12-30, reducing unexpected changes between runs (#260). Project environments are unchanged.
 - Added a Linux DOCX scaling benchmark with measured throughput, per-worker peak memory and CPU cost for 1–32 workers ([results and VM limits](benchmarks/throughput/README.md), #244).
