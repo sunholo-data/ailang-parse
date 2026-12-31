@@ -11,7 +11,7 @@
  * copy of this page carries web copies (data/sec-s1/img/<src>), which it shows
  * and can send to Claude for transcription.
  *
- * AI: the visitor's own Gemini key (localStorage 'gemini-api-key', the slot the
+ * AI: the visitor's own Gemini key (sessionStorage 'gemini-api-key', the slot the
  * homepage and Workbench share), or Claude where the page runs as a Claude
  * artifact (window.claude.use('sample')). Only the selected sections are sent.
  */
@@ -393,7 +393,7 @@
   ];
   var ai = { claude: null, ctl: null };
 
-  function getKey() { try { return (localStorage.getItem(KEY_SLOT) || '').trim(); } catch (e) { return ''; } }
+  function getKey() { try { return (sessionStorage.getItem(KEY_SLOT) || '').trim(); } catch (e) { return ''; } }
   function provider() { return ai.claude ? 'claude' : (getKey() ? 'gemini' : null); }
 
   function initAsk() {
@@ -416,11 +416,11 @@
     });
     try { $('sec-key').value = getKey(); } catch (e) { /* storage unavailable */ }
     $('sec-key-save').addEventListener('click', function () {
-      try { localStorage.setItem(KEY_SLOT, $('sec-key').value.trim()); } catch (e) { /* storage unavailable */ }
+      try { sessionStorage.setItem(KEY_SLOT, $('sec-key').value.trim()); } catch (e) { /* storage unavailable */ }
       aiStatus();
     });
     $('sec-key-clear').addEventListener('click', function () {
-      try { localStorage.removeItem(KEY_SLOT); } catch (e) { /* storage unavailable */ }
+      try { sessionStorage.removeItem(KEY_SLOT); } catch (e) { /* storage unavailable */ }
       $('sec-key').value = ''; aiStatus();
     });
     $('sec-compare-btn').addEventListener('click', renderCompare);
@@ -442,8 +442,8 @@
     $('sec-claude-link').hidden = IN_CLAUDE;
     $('sec-ai-status').textContent =
       p === 'claude' ? 'Answers come from Claude in this preview. Only the selected sections are sent.'
-      : p === 'gemini' ? 'Using your Gemini key, saved in this browser and shared with the Workbench. Only the selected sections are sent to Google.'
-      : 'Add a Gemini API key to ask questions. It is saved in this browser only, and the Workbench uses the same key.';
+      : p === 'gemini' ? 'Using your Gemini key, kept in this tab until you close it. Only the selected sections are sent to Google.'
+      : 'Add a Gemini API key to ask questions. It is kept in this tab only, until you close it.';
     $('sec-ask-btn').disabled = !p;
   }
 

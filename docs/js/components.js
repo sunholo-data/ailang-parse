@@ -18,6 +18,19 @@ var API_BASE = (_dpParams && _dpParams.get('api')) || _dpApiUrl || 'https://docp
 (function () {
   'use strict';
 
+  // ── Keys live in this tab only ──
+  // Keys are kept in sessionStorage. Earlier versions used localStorage, so
+  // move any old copy into this tab and delete it. Runs on every page load.
+  ['dp_api_key', 'gemini-api-key'].forEach(function (slot) {
+    try {
+      var saved = window.localStorage.getItem(slot);
+      if (saved === null) return;
+      try {
+        if (!window.sessionStorage.getItem(slot)) window.sessionStorage.setItem(slot, saved);
+      } finally { window.localStorage.removeItem(slot); }
+    } catch (e) { /* storage unavailable */ }
+  });
+
   // ── Campaign attribution + visit counter ──
   // Shared contract with the docparse API (/api/v1/referral/claim, /api/v1/visit)
   // and docparse/docs/js/firebase-app.js. Partner and campaign links land here
