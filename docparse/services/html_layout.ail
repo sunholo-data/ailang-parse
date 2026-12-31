@@ -412,9 +412,37 @@ pure func htmlLayoutCell(cell: XmlNode, deepText: XmlNode -> string) -> TableCel
    rowSpan: htmlLayoutSpan(cell, "rowspan"), merged: false, scope: "", align: "",
    runs: [], fill: "", color: "", formula: ""}
 
+-- Direct <tr> children of a table section (<thead>, <tbody>, <tfoot>).
+pure func htmlLayoutDirectTrs(node: XmlNode) -> [XmlNode] =
+  filter(\c. getTag(c) == "tr", getChildren(node))
+
+-- A table's own rows in visual order (thead, tbody / bare tr, tfoot),
+-- without descending into tables nested inside cells.
+export pure func htmlLayoutOwnRows(table: XmlNode) -> [XmlNode] {
+  let children = getChildren(table);
+  let headRows = flatMap(\c. if getTag(c) == "thead" then htmlLayoutDirectTrs(c) else [], children);
+  let bodyRows = flatMap(\c. {
+    let t = getTag(c);
+    if t == "tbody" then htmlLayoutDirectTrs(c)
+    else if t == "tr" then [c]
+    else []
+  }, children);
+  let footRows = flatMap(\c. if getTag(c) == "tfoot" then htmlLayoutDirectTrs(c) else [], children);
+  concat(headRows, concat(bodyRows, footRows))
+}
+
 -- A row's own cells, in order (not those of a table nested in a cell).
-pure func htmlLayoutRowCells(tr: XmlNode) -> [XmlNode] =
+export pure func htmlLayoutRowCells(tr: XmlNode) -> [XmlNode] =
   filter(\c. getTag(c) == "td" || getTag(c) == "th", getChildren(tr))
+
+-- Top-level nested <table> elements inside a cell, without descending past
+-- a nested <table> (deeper nesting is emitted when that table is parsed).
+pure func htmlLayoutCellNestedTables(node: XmlNode) -> [XmlNode] =
+  flatMap(\c. if getTag(c) == "table" then [c] else htmlLayoutCellNestedTables(c), getChildren(node))
+
+-- All top-level nested <table> elements contained in a table's own cells.
+export pure func htmlLayoutNestedTables(table: XmlNode) -> [XmlNode] =
+  flatMap(\tr. flatMap(htmlLayoutCellNestedTables, htmlLayoutRowCells(tr)), htmlLayoutOwnRows(table))
 
 pure func htmlLayoutCellSpan(row: [TableCell], j: int) -> int =
   match nth(row, j) {
@@ -464,7 +492,7 @@ pure func htmlLayoutWithContinuations(row: [TableCell]) -> [TableCell] =
 -- A laid-out table: blank rows and empty columns gone, the first row with
 -- text as the header.
 export pure func htmlLayoutTable(table: XmlNode, deepText: XmlNode -> string) -> Block {
-  let rows = map(\tr. map(\c. htmlLayoutCell(c, deepText), htmlLayoutRowCells(tr)), findAll(table, "tr"));
+  let rows = map(\tr. map(\c. htmlLayoutCell(c, deepText), htmlLayoutRowCells(tr)), htmlLayoutOwnRows(table));
   let filled = filter(\r. any(\c. length(c.text) > 0, r), rows);
   match map(htmlLayoutWithContinuations, htmlLayoutPrune(filled)) {
     [] => mkTableFull([], [], ""),
@@ -485,10 +513,14 @@ export pure func htmlLayoutDiv(node: XmlNode, processNode: XmlNode -> [Block], d
   else children(node)
 
 -- A <table>: laid out for print, or plain (`parse`). A table with no text in
--- any cell is layout — a ruled line, a spacer — and yields nothing.
+-- any cell is layout — a ruled line, a spacer, or an empty wrapper around a
+-- nested table — and yields nothing of its own; nested tables inside its cells
+-- are still emitted once, in document order.
 export pure func htmlLayoutTableBlocks(node: XmlNode, parse: XmlNode -> Block, deepText: XmlNode -> string) -> [Block] {
   let t = if htmlLayoutIsTable(node) then htmlLayoutTable(node, deepText) else parse(node);
-  if htmlLayoutTableIsEmpty(t) then [] else [t]
+  let own = if htmlLayoutTableIsEmpty(t) then [] else [t];
+  let nested = flatMap(\sub. htmlLayoutTableBlocks(sub, parse, deepText), htmlLayoutNestedTables(node));
+  concat(own, nested)
 }
 
 pure func htmlLayoutTableIsEmpty(block: Block) -> bool =

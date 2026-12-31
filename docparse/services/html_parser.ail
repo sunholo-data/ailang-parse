@@ -7,7 +7,7 @@ import std/result (Ok, Err)
 import std/string (length, trim, find, contains, replace, join, stringToInt, substring, charAt)
 import std/list (map, flatMap, filter, concat, any, length as listLength)
 import std/map (lookup)
-import docparse/services/html_layout (htmlLayoutStripEnvelope, htmlLayoutFinish, htmlLayoutDiv, htmlLayoutTableBlocks)
+import docparse/services/html_layout (htmlLayoutStripEnvelope, htmlLayoutFinish, htmlLayoutDiv, htmlLayoutTableBlocks, htmlLayoutOwnRows, htmlLayoutRowCells)
 import docparse/types/document (mkListNested, mkHeadingRuns, mkListRuns, mkHeading, mkList, mkText, mkTextRuns, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, LinkBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, scopedCell, mkImageFull, mkTable, mkTableFull, mkSection)
 
 -- HTML Parser — converts HTML5 to Block ADT.
@@ -716,29 +716,15 @@ pure func htmlIsBlockTag(tag: string) -> bool =
   tag == "h4" || tag == "h5" || tag == "h6" ||
   tag == "dl" || tag == "dt" || tag == "dd" || tag == "hr"
 
--- Parse an HTML <table> into a TableBlock
--- Handles <thead>/<tbody> structure or flat <tr> rows
+-- Parse an HTML <table>'s own rows, cells, and direct <caption> into a TableBlock.
+-- Nested <table> elements inside cells are excluded here and emitted separately
+-- by htmlLayoutTableBlocks so each table's rows and cells appear once.
 pure func htmlParseTable(table: XmlNode) -> Block
   ensures { isTable(result) }
 {
-  -- Try thead/tbody structure first
-  let theadRows = htmlFindTheadRows(table);
-  let tbodyRows = htmlFindTbodyRows(table);
-
-  -- Fall back to direct <tr> children if no thead/tbody
-  let directRows = findAll(table, "tr");
-
-  let allRows = if listLength(theadRows) > 0 || listLength(tbodyRows) > 0
-    then concat(theadRows, tbodyRows)
-    else directRows;
-
+  let allRows = htmlLayoutOwnRows(table);
   let parsedRows = map(htmlParseTableRow, allRows);
-
-  -- Extract the optional <caption> (any depth under <table>).
-  let caption = match findFirst(table, "caption") {
-    Some(c) => trim(htmlDeepText(c)),
-    None => ""
-  };
+  let caption = htmlDirectCaption(table);
 
   match parsedRows {
     [] => mkTableFull([], [], caption),
@@ -754,29 +740,42 @@ pure func isTable(block: Block) -> bool =
     _ => false
   }
 
--- Find <tr> rows inside <thead>
-pure func htmlFindTheadRows(table: XmlNode) -> [XmlNode] {
-  match findFirst(table, "thead") {
-    Some(thead) => findAll(thead, "tr"),
-    None => []
+-- Extract a table's own direct <caption> child (not a nested table's caption).
+pure func htmlDirectCaption(table: XmlNode) -> string =
+  match filter(\c. getTag(c) == "caption", getChildren(table)) {
+    c :: _ => trim(htmlDeepText(c)),
+    [] => ""
   }
+
+-- Parse a single <tr>'s own <th>/<td> cells in document order.
+pure func htmlParseTableRow(tr: XmlNode) -> [TableCell] =
+  map(htmlParseTableCell, htmlLayoutRowCells(tr))
+
+-- Extract a table cell's own text, excluding any nested <table> subtrees so
+-- their text is not duplicated when those tables are emitted separately.
+pure func htmlCellOwnText(cell: XmlNode) -> string =
+  match findFirst(cell, "table") {
+    None => trim(htmlDeepText(cell)),
+    Some(_) => trim(htmlDeepTextSkipTables(cell))
+  }
+
+pure func htmlDeepTextSkipTables(node: XmlNode) -> string {
+  let children = getChildren(node);
+  if listLength(children) == 0 then getText(node)
+  else htmlCollapseNewlines(join("", map(htmlChildTextSkipTables, children)))
 }
 
--- Find <tr> rows inside <tbody>
-pure func htmlFindTbodyRows(table: XmlNode) -> [XmlNode] {
-  match findFirst(table, "tbody") {
-    Some(tbody) => findAll(tbody, "tr"),
-    None => []
+pure func htmlChildTextSkipTables(node: XmlNode) -> string {
+  let tag = getTag(node);
+  if tag == "table" then ""
+  else {
+    let text = htmlDeepTextSkipTables(node);
+    if length(trim(text)) == 0 then
+      if tag == "br" then "\n" else ""
+    else if tag == "br" then "\n"
+    else if htmlIsBlockTag(tag) then "\n${text}"
+    else htmlInlineWrap(node, tag, text)
   }
-}
-
--- Parse a single <tr> into TableCells
--- Contract: row-level cell count is preserved
-pure func htmlParseTableRow(tr: XmlNode) -> [TableCell] {
-  let thCells = findAll(tr, "th");
-  let tdCells = findAll(tr, "td");
-  let allCells = concat(thCells, tdCells);
-  map(htmlParseTableCell, allCells)
 }
 
 -- Parse a <td> or <th> into a TableCell. Reads:
@@ -784,7 +783,7 @@ pure func htmlParseTableRow(tr: XmlNode) -> [TableCell] {
 --   scope (on <th>)   → accessibility-style scope hint ("row" | "col" |
 --                       "rowgroup" | "colgroup"); empty for <td>.
 pure func htmlParseTableCell(cell: XmlNode) -> TableCell {
-  let text = trim(htmlDeepText(cell));
+  let text = htmlCellOwnText(cell);
   let colSpanStr = getOrElse(getAttr(cell, "colspan"), "1");
   let colSpan = htmlParseIntDefault(colSpanStr);
   let rowSpanStr = getOrElse(getAttr(cell, "rowspan"), "1");
@@ -800,17 +799,10 @@ pure func htmlParseTableCell(cell: XmlNode) -> TableCell {
 pure func htmlParseIntDefault(s: string) -> int
   ensures { result >= 1 }
 {
-  if s == "1" then 1
-  else if s == "2" then 2
-  else if s == "3" then 3
-  else if s == "4" then 4
-  else if s == "5" then 5
-  else if s == "6" then 6
-  else if s == "7" then 7
-  else if s == "8" then 8
-  else if s == "9" then 9
-  else if s == "10" then 10
-  else 1
+  match stringToInt(trim(s)) {
+    Some(n) => if n >= 1 then n else 1,
+    None => 1
+  }
 }
 
 -- Keep nested lists out of both the parent text and its inline runs.
@@ -875,3 +867,51 @@ pure func verifyPreCode(html: string) -> [Block]
     ("<pre><code>x</code></pre>", [mkText("x", "code", 0)])
   ]
 { parseHtml(html) }
+
+pure func htmlTableShape(block: Block) -> (string, [[string]]) =
+  match block {
+    TableBlock(t) =>
+      (t.caption, concat([map(\c. c.text, t.headers)], map(\r. map(\c. c.text, r), t.rows))),
+    _ => ("", [])
+  }
+
+pure func verifyHtmlTables(html: string) -> [(string, [[string]])]
+  tests [
+    -- Nested table: outer table keeps only its own rows/cells; inner table is emitted once
+    ("<table><tr><td>Outer 1</td><td><table><tr><td>Inner A</td><td>Inner B</td></tr><tr><td>Inner C</td><td>Inner D</td></tr></table></td></tr><tr><td>Outer 2</td><td>Simple</td></tr></table>",
+     [("", [["Outer 1", ""], ["Outer 2", "Simple"]]),
+      ("", [["Inner A", "Inner B"], ["Inner C", "Inner D"]])]),
+    -- Cell with both own text and a nested table keeps own text and emits nested table once
+    ("<table><tr><td>Note: <table><caption>Sub</caption><tr><td>X</td><td>Y</td></tr></table></td><td>End</td></tr></table>",
+     [("", [["Note:", "End"]]),
+      ("Sub", [["X", "Y"]])]),
+    -- Empty layout wrapper around a nested data table emits only the inner table
+    ("<table><tr><td><table><tr><td>A</td><td>B</td></tr></table></td></tr></table>",
+     [("", [["A", "B"]])]),
+    -- tfoot rows and multiple tbody sections are all preserved in header/body/footer order
+    ("<table><thead><tr><th>Name</th><th>Val</th></tr></thead><tfoot><tr><td>Total</td><td>30</td></tr></tfoot><tbody><tr><td>A</td><td>10</td></tr></tbody><tbody><tr><td>B</td><td>20</td></tr></tbody></table>",
+     [("", [["Name", "Val"], ["A", "10"], ["B", "20"], ["Total", "30"]])]),
+    -- Mixed td/th cells preserve document column order instead of grouping th before td
+    ("<table><tr><td>Label</td><th>Total</th><td>Notes</td></tr></table>",
+     [("", [["Label", "Total", "Notes"]])]),
+    -- Three-level nested tables emit each table once in document order and keep inline links in outer cell
+    ("<table><tr><td>See <a href=\"https://example.com\">ref</a><table><tr><td>Mid<table><tr><td>Deep</td></tr></table></td></tr></table></td></tr></table>",
+     [("", [["See [ref](https://example.com)"]]),
+      ("", [["Mid"]]),
+      ("", [["Deep"]])])
+  ]
+{ map(htmlTableShape, parseHtml(html)) }
+
+pure func verifyHtmlTableSpans(html: string) -> (int, int)
+  tests [
+    ("<table><tr><th colspan=\"12\" rowspan=\"11\">Wide</th></tr></table>", (12, 11))
+  ]
+{
+  match parseHtml(html) {
+    [TableBlock(t)] => match t.headers {
+      c :: _ => (c.colSpan, c.rowSpan),
+      [] => (0, 0)
+    },
+    _ => (0, 0)
+  }
+}
