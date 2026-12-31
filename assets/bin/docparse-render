@@ -34,19 +34,20 @@ if [ ! -f "$PROJECT_DIR/$MAIN_AIL" ]; then
   exit 1
 fi
 usage() {
-  echo 'Usage: docparse-render FILE --output-dir NEW_DIR [--compare FILE] [--dpi 144] [--timeout 120] [--soffice PATH] [--pdftoppm PATH]'
+  echo 'Usage: docparse-render FILE (--output-dir NEW_DIR [--compare FILE] | --page N) [--dpi 144] [--timeout 120] [--soffice PATH] [--pdftoppm PATH]'
 }
 fail() { echo "docparse-render: $*" >&2; exit 2; }
 [[ $# -gt 0 ]] || { usage; exit 2; }
 [[ "$1" != --help && "$1" != -h ]] || { usage; exit 0; }
 input="$1"; shift
-output=''; other=''; dpi=144; timeout=120
+output=''; other=''; page=''; dpi=144; timeout=120
 soffice="${DOCPARSE_SOFFICE:-}"; poppler="${DOCPARSE_PDFTOPPM:-}"
 while [[ $# -gt 0 ]]; do
   [[ $# -ge 2 ]] || fail "missing value for $1"
   case "$1" in
     --output-dir) output="$2" ;;
     --compare) other="$2" ;;
+    --page) page="$2"; [[ "$page" =~ ^[1-9][0-9]*$ ]] || fail 'page must be a positive integer' ;;
     --dpi) dpi="$2" ;;
     --timeout) timeout="$2" ;;
     --soffice) soffice="$2" ;;
@@ -57,7 +58,11 @@ while [[ $# -gt 0 ]]; do
 done
 [[ "$dpi" =~ ^[1-9][0-9]*$ ]] && (( dpi <= 600 )) || fail 'DPI must be an integer from 1 to 600'
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] && (( timeout <= 3600 )) || fail 'timeout must be seconds from 1 to 3600'
-[[ -n "$output" ]] || fail '--output-dir is required'
+if [[ -n "$page" ]]; then
+  [[ -z "$output" && -z "$other" ]] || fail '--page cannot be combined with --output-dir or --compare'
+else
+  [[ -n "$output" ]] || fail '--output-dir is required'
+fi
 absolute_input() {
   [[ -f "$1" ]] || fail "input does not exist: $1"
   case "$1" in *.docx|*.odt|*.pptx|*.xlsx|*.pdf) ;; *) fail 'supported inputs: .docx .odt .pptx .xlsx .pdf' ;; esac
@@ -65,9 +70,11 @@ absolute_input() {
 }
 input="$(absolute_input "$input")"
 [[ -z "$other" ]] || other="$(absolute_input "$other")"
-[[ ! -e "$output" && ! -L "$output" ]] || fail "output already exists: $output"
-mkdir -p "$(dirname "$output")"
-output="$(cd "$(dirname "$output")" && pwd -P)/$(basename "$output")"
+if [[ -z "$page" ]]; then
+  [[ ! -e "$output" && ! -L "$output" ]] || fail "output already exists: $output"
+  mkdir -p "$(dirname "$output")"
+  output="$(cd "$(dirname "$output")" && pwd -P)/$(basename "$output")"
+fi
 resolve_tool() {
   local candidate="$1" default="$2"
   [[ -n "$candidate" ]] || candidate="$(command -v "$default" || true)"
@@ -87,8 +94,13 @@ else
   soffice="$(resolve_tool "$soffice" soffice)"
 fi
 poppler="$(resolve_tool "$poppler" pdftoppm)"
+if [[ -n "$page" ]]; then
+  set -- "$input" "$page" "$soffice" "$poppler" "$dpi"
+else
+  set -- "$input" "$other" "$output" "$soffice" "$poppler" "$dpi"
+fi
 cd "$PROJECT_DIR"
 exec ailang run --quiet --entry main --caps IO,FS,Env,Process \
   --process-allowlist "$soffice,$poppler,mktemp,mkdir" \
   --process-timeout "${timeout}s" --process-max-output 2097152 \
-  docparse/services/document_render.ail -- "$input" "$other" "$output" "$soffice" "$poppler" "$dpi"
+  docparse/services/document_render.ail -- "$@"

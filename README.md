@@ -169,6 +169,7 @@ the installed release; in a checkout use `./bin/docparse-audit` and
 
 ```bash
 docparse-audit report.docx --strict
+docparse-render report.docx --page 2 --dpi 100 > page.json
 docparse-render report.docx --output-dir qa/report
 docparse-render before.docx --compare after.docx --output-dir qa/comparison
 ```
@@ -183,7 +184,16 @@ Rendering supports `.docx`, `.odt`, `.pptx`, `.xlsx` and `.pdf`. Install LibreOf
 and Poppler for Office input; PDF needs only Poppler. No new Python dependency is
 needed. Select tools with `--soffice` / `--pdftoppm` (or `DOCPARSE_SOFFICE` /
 `DOCPARSE_PDFTOPPM`). `--dpi` defaults to 144 and `--timeout` to 120 seconds per
-process. The output directory must be new. Each document gets a PDF and numbered
+process.
+
+Use `--page N` to rasterize one page, counting from 1. The command writes JSON
+to stdout with `encoding` set to `base64`, `content_type` set to `image/png`, and
+the encoded PNG in `content`. Office inputs still require conversion to a temporary
+PDF. The command removes the temporary files on completion. You can also call
+`renderPage(source, page, dpi, soffice, poppler)` from AILANG for the same JSON.
+
+For all pages or a comparison, use `--output-dir` without `--page`.
+The output directory must be new. Each document gets a PDF and numbered
 PNG pages; the manifest records source hashes, tool paths and page directories.
 Comparison identifies changed/added/removed pages using uncompressed raster
 hashes. Inspect the two PNG sets side by side; no diff overlays are generated.
