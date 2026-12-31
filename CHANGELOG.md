@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- Added `docparse-render --page N` and AILANG `renderPage` to return a single page as a base64 PNG for visual review (#21).
 - Discard truncated pdfinfo page counts so large PDFs cannot be reported with only the leading digits (#259).
 - HTML code blocks preserve explicit `<br>` line breaks between highlighted tokens (#249).
 

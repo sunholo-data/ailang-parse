@@ -230,12 +230,54 @@ export func renderDocuments(source: string, other: string, output: string, soffi
     }
   }
 
+pure func validPage(page: int, dpi: int) -> bool
+  tests [
+    ((1, 100), true), ((2, 600), true), ((0, 100), false),
+    ((2147483648, 100), false), ((1, 0), false), ((1, 601), false)
+  ]
+{
+  page > 0 && page <= 2147483647 && dpi > 0 && dpi <= 600
+}
+
+-- Restrict Poppler itself to one page. -singlefile gives a predictable
+-- filename regardless of the total page count or its zero padding.
+func pagePng(dir: string, poppler: string, page: int, dpi: int) -> Result[Json, string] ! {FS, Process} {
+  let n = intToStr(page);
+  match runCommand(poppler, ["-f", n, "-l", n, "-singlefile", "-r", intToStr(dpi), "-png", "${dir}/document.pdf", "${dir}/page"]) {
+    Err(e) => Err(e),
+    Ok(_) => match readFileBase64("${dir}/page.png") {
+      Err(e) => Err(e),
+      Ok(data) => if not startsWith(data, "iVBORw0KGgo") then Err("Poppler produced no valid PNG")
+        else Ok(jo([kv("encoding", js("base64")), kv("content_type", js("image/png")), kv("content", js(data))]))
+    }
+  }
+}
+
+export func renderPage(source: string, page: int, dpi: int, soffice: string, poppler: string) -> Result[Json, string] ! {FS, Process} =
+  if not validPage(page, dpi) then Err("Expected page 1..2147483647 and DPI 1..600")
+  else match runCommand("mktemp", ["-d", "/tmp/docparse-page.XXXXXX"]) {
+    Err(e) => Err(e),
+    Ok(path) => {
+      let dir = trim(path);
+      let result = match makePdf(source, dir, soffice) {
+        Err(e) => Err(e),
+        Ok(_) => pagePng(dir, poppler, page, dpi)
+      };
+      removeTree(dir);
+      result
+    }
+  }
+
 export func main() -> () ! {IO, FS, Env, Process} {
   match getArgs() {
+    source :: page :: soffice :: poppler :: dpi :: [] => match renderPage(source, getOrElse(stringToInt(page), 0), getOrElse(stringToInt(dpi), 0), soffice, poppler) {
+      Err(e) => { println(encode(jo([kv("error", js(e))]))); exit(2) },
+      Ok(image) => println(encode(image))
+    },
     source :: other :: output :: soffice :: poppler :: dpi :: [] => match renderDocuments(source, other, output, soffice, poppler, dpi) {
       Err(e) => { println(encode(jo([kv("error", js(e))]))); exit(2) },
       Ok(manifest) => println(encode(jo([kv("manifest", js(manifest)), kv("visual_review", js("pending"))])))
     },
-    _ => { println("Use bin/docparse-render FILE --output-dir NEW_DIR [--compare FILE]"); exit(2) }
+    _ => { println("Use bin/docparse-render FILE (--output-dir NEW_DIR [--compare FILE] | --page N)"); exit(2) }
   }
 }
