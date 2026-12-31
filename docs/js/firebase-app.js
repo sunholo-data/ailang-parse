@@ -106,6 +106,9 @@
     try {
       app = firebase.initializeApp(firebaseConfig);
       auth = firebase.auth();
+      // Sign-in lasts for this tab only. Moves an existing session over.
+      auth.setPersistence(firebase.auth.Auth.Persistence.SESSION)
+        .catch(function (err) { console.warn('Tab-only sign-in unavailable:', err.message); });
       auth.onAuthStateChanged(onAuthChange);
 
       // Handle email link sign-in callback (user clicked magic link)
@@ -178,7 +181,7 @@
       claimReferral();
     } else {
       // Signed out — clear cached API key so it doesn't leak to another account
-      localStorage.removeItem('dp_api_key');
+      sessionStorage.removeItem('dp_api_key');
 
       if (dashPlaceholder) dashPlaceholder.style.display = 'block';
       if (dashActive) dashActive.style.display = 'none';
@@ -350,7 +353,7 @@
   //   1. POST /api/v1/auth/device       → get device_code + user_code
   //   2. POST /api/v1/auth/device/approve → approve with Firebase Bearer token
   //   3. Result includes api_key directly (no poll needed for signed-in users)
-  // Returns Promise<{api_key, key_id, tier}>. Also stores key in localStorage.
+  // Returns Promise<{api_key, key_id, tier}>. Also keeps the key in this tab (sessionStorage).
   window.dpGenerateKeyAsync = function (label) {
     label = label || 'default';
     var idToken;
@@ -378,7 +381,7 @@
       .then(function (data) {
         var result = typeof data.result === 'string' ? JSON.parse(data.result) : data;
         if (result.status === 'approved' && result.api_key) {
-          localStorage.setItem('dp_api_key', result.api_key);
+          sessionStorage.setItem('dp_api_key', result.api_key);
           return { api_key: result.api_key, key_id: result.key_id, tier: result.tier || 'free' };
         } else if (result.error) {
           throw new Error(result.error.message || JSON.stringify(result.error));
@@ -405,7 +408,7 @@
 
   window.dpRevokeKey = function (keyId) {
     if (!confirm('Revoke key ' + keyId + '? This cannot be undone.')) return;
-    var storedKey = localStorage.getItem('dp_api_key');
+    var storedKey = sessionStorage.getItem('dp_api_key');
     if (!storedKey) { alert('No API key stored. Generate one first.'); return; }
     fetch(API_BASE + '/api/v1/keys/revoke', {
       method: 'POST',
@@ -427,7 +430,7 @@
     }
 
     // List keys (authenticates via stored API key)
-    var storedKey = localStorage.getItem('dp_api_key');
+    var storedKey = sessionStorage.getItem('dp_api_key');
     if (!storedKey) {
       if (keysTable) {
         keysTable.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:20px">No keys yet. Generate one below.</td></tr>';
@@ -492,7 +495,7 @@
   window.dpGetCurrentUser = function () { return currentUser; };
   window.dpGetIdToken = function () { return getIdToken(); };
   window.dpListKeysAsync = function () {
-    var storedKey = localStorage.getItem('dp_api_key');
+    var storedKey = sessionStorage.getItem('dp_api_key');
     if (!storedKey) return Promise.reject(new Error('No API key stored. Generate one first.'));
     return fetch(API_BASE + '/api/v1/keys/list', {
       method: 'POST',

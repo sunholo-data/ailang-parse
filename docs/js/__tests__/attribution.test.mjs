@@ -11,7 +11,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import vm from 'node:vm';
 
 const COMPONENTS = readFileSync(new URL('../components.js', import.meta.url), 'utf8');
@@ -51,7 +51,7 @@ function makeCookieJar(initial = {}) {
   };
 }
 
-function baseContext(href, { storage, cookies, navigator } = {}) {
+function baseContext(href, { storage, session, cookies, navigator } = {}) {
   const url = new URL(href);
   const replaced = [];
   const ctx = {
@@ -66,6 +66,7 @@ function baseContext(href, { storage, cookies, navigator } = {}) {
     },
     history: { replaceState: (_s, _t, u) => replaced.push(u) },
     localStorage: storage || makeStorage(),
+    sessionStorage: session || makeStorage(),
     navigator: navigator || {},
     // The visit counter uses window.fetch; tests hand it in via navigator.__fetch.
     fetch: navigator && navigator.__fetch,
@@ -334,6 +335,7 @@ function loadFirebaseApp({ storage, cookies, fetchResult } = {}) {
   const { ctx } = baseContext('https://www.sunholo.com/ailang-parse/api.html', { storage });
   const jar = cookies || makeCookieJar();
   let authCallback = null;
+  const persistence = [];
   const fetches = [];
   ctx.document = {
     readyState: 'complete',
@@ -348,9 +350,13 @@ function loadFirebaseApp({ storage, cookies, fetchResult } = {}) {
   ctx.firebase = {
     initializeApp: () => ({}),
     auth: Object.assign(() => ({
+      setPersistence: async (mode) => { persistence.push(mode); },
       onAuthStateChanged: (cb) => { authCallback = cb; },
       isSignInWithEmailLink: () => false,
-    }), { GoogleAuthProvider: {}, GithubAuthProvider: {}, EmailAuthProvider: {} }),
+    }), {
+      GoogleAuthProvider: {}, GithubAuthProvider: {}, EmailAuthProvider: {},
+      Auth: { Persistence: { LOCAL: 'local', SESSION: 'session', NONE: 'none' } },
+    }),
   };
   ctx.fetch = async (url, init) => {
     fetches.push({ url, init });
@@ -363,7 +369,7 @@ function loadFirebaseApp({ storage, cookies, fetchResult } = {}) {
     authCallback({ email: 'someone@example.com', getIdToken: async () => 'id-token' });
     for (let i = 0; i < 5; i++) await new Promise(setImmediate);
   };
-  return { ctx, fetches, signIn, jar, storage: ctx.localStorage };
+  return { ctx, fetches, signIn, jar, persistence, storage: ctx.localStorage };
 }
 
 test('claim body comes from docparse_attr, without `at`', () => {
@@ -431,4 +437,34 @@ test('sign-in without stored attribution makes no claim request', async () => {
   const { fetches, signIn } = loadFirebaseApp();
   await signIn();
   assert.equal(fetches.length, 0);
+});
+
+// ── keys and sign-in stay in the tab ─────────
+
+test('saved keys move from localStorage into this tab', () => {
+  const storage = makeStorage();
+  storage.setItem('dp_api_key', 'dp_old');
+  storage.setItem('gemini-api-key', 'g_old');
+  const session = makeStorage();
+  session.setItem('gemini-api-key', 'g_new');
+  loadComponents(`${SITE}`, { storage, session });
+  assert.equal(storage.getItem('dp_api_key'), null);
+  assert.equal(storage.getItem('gemini-api-key'), null);
+  assert.equal(session.getItem('dp_api_key'), 'dp_old');
+  assert.equal(session.getItem('gemini-api-key'), 'g_new', 'a key set in this tab wins');
+});
+
+test('Firebase sign-in lasts for the tab only', () => {
+  assert.deepEqual(loadFirebaseApp().persistence, ['session']);
+});
+
+test('no page or script saves a key in localStorage', () => {
+  const docs = new URL('../../', import.meta.url);
+  const files = readdirSync(docs).filter((f) => f.endsWith('.html')).map((f) => new URL(f, docs))
+    .concat(readdirSync(new URL('js/', docs)).filter((f) => f.endsWith('.js')).map((f) => new URL(`js/${f}`, docs)));
+  assert.ok(files.length > 20);
+  for (const f of files) {
+    assert.doesNotMatch(readFileSync(f, 'utf8'),
+      /localStorage\.(get|set)Item\((['"](dp_api_key|gemini-api-key)|KEY_SLOT)/, f.pathname);
+  }
 });

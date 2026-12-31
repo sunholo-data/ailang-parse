@@ -7,7 +7,7 @@
  * - JSZip handles ZIP extraction in JS
  * - Mammoth.js handles DOCX preview rendering
  * - AILANG handles XML → Block ADT → JSON conversion
- * - AI calls (PDF/image) use Gemini via user's own API key in localStorage
+ * - AI calls (PDF/image) use Gemini via user's own API key in sessionStorage
  *
  * Sensible limits:
  * - Max file size: 20MB
@@ -472,7 +472,7 @@
         }
 
         // Set up AI handler if user has API key
-        var apiKey = localStorage.getItem('gemini-api-key');
+        var apiKey = sessionStorage.getItem('gemini-api-key');
         if (apiKey && typeof repl.setAIHandler === 'function') {
           repl.setAIHandler(createGeminiHandler(apiKey));
           if (typeof repl.grantCapability === 'function') repl.grantCapability('AI');
@@ -841,7 +841,7 @@
       pipelineLog('done', allBlocks.length + ' blocks extracted', 'done');
 
       // AI post-pass: describe embedded images if API key is present
-      var apiKey = localStorage.getItem('gemini-api-key');
+      var apiKey = sessionStorage.getItem('gemini-api-key');
       if (apiKey && allBlocks.length > 0) {
         allBlocks = await describeEmbeddedImages(allBlocks, apiKey);
       }
@@ -1564,7 +1564,7 @@
 
   // ── AI-based parsing (PDF/image) ──
   async function parseAIFile(file, ext) {
-    var apiKey = localStorage.getItem('gemini-api-key');
+    var apiKey = sessionStorage.getItem('gemini-api-key');
     if (!apiKey) {
       if (aiUpsell) aiUpsell.classList.add('visible');
       pipelineLog('error', 'No API key \u2014 AI parsing requires a Gemini key', 'error');
@@ -2831,7 +2831,7 @@
   // Mirrors what parseAIFile() does internally for the homepage demo, but
   // returns a clean { name, ext, sizeKB, ms, blocks } shape instead of
   // poking the homepage DOM. The workbench calls this transparently when
-  // the user has a Gemini key in localStorage.
+  // the user has a Gemini key in sessionStorage.
   async function parseAIFileViaWasm(file, ext, sizeKB, apiKey) {
     // Always (re-)register the AI handler so a freshly added key takes
     // effect without a page reload.
@@ -2906,20 +2906,20 @@
     },
 
     /**
-     * Get/set the Gemini API key in localStorage. The key unlocks PDF, image,
+     * Get/set the Gemini API key in sessionStorage. The key unlocks PDF, image,
      * audio, and video parsing in the browser via WASM → Gemini. Returns null
      * if no key is set. Both the homepage demo and the workbench read/write
-     * the same `gemini-api-key` slot, so a key set on one page is immediately
-     * usable on the other.
+     * the same `gemini-api-key` slot, so a key set on one page is usable on
+     * the other within the same tab.
      */
     getApiKey: function () {
-      var k = localStorage.getItem('gemini-api-key') || '';
+      var k = sessionStorage.getItem('gemini-api-key') || '';
       return k.trim() ? k : null;
     },
     setApiKey: function (key) {
       var trimmed = (key || '').trim();
       if (trimmed) {
-        localStorage.setItem('gemini-api-key', trimmed);
+        sessionStorage.setItem('gemini-api-key', trimmed);
         // Re-register the AI handler if WASM is already up so the new key
         // takes effect without a reload.
         if (engine && engine.repl && typeof engine.repl.setAIHandler === 'function') {
@@ -2927,7 +2927,7 @@
           if (typeof engine.repl.grantCapability === 'function') engine.repl.grantCapability('AI');
         }
       } else {
-        localStorage.removeItem('gemini-api-key');
+        sessionStorage.removeItem('gemini-api-key');
       }
     },
 
@@ -2962,9 +2962,9 @@
 
       if (aiFormats.indexOf(ext) !== -1) {
         // Try AI parsing in-browser if the user has a Gemini key in
-        // localStorage. Otherwise fall back to NEEDS_API so the workbench
+        // sessionStorage. Otherwise fall back to NEEDS_API so the workbench
         // can show its "needs API" UI with a link to add a key.
-        var apiKey = localStorage.getItem('gemini-api-key');
+        var apiKey = sessionStorage.getItem('gemini-api-key');
         if (!apiKey) {
           var needsKey = new Error(ext.toUpperCase() + ' parsing needs an AI model — add a Google API key to enable it.');
           needsKey.code = 'NEEDS_API_KEY';
@@ -3064,7 +3064,7 @@
         properties = await readDocProperties(zip, ext);
 
         // AI post-pass: describe embedded images in-place when user configured a Gemini API key
-        var zipApiKey = localStorage.getItem('gemini-api-key');
+        var zipApiKey = sessionStorage.getItem('gemini-api-key');
         if (zipApiKey && blocks.length > 0) {
           blocks = await describeEmbeddedImages(blocks, zipApiKey);
         }

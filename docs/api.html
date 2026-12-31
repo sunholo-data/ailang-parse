@@ -846,7 +846,7 @@
     <!-- State C: Has stored key (playground ready) -->
     <div id="akp-ready" style="display:none">
       <h3 style="color:var(--success)" id="api-key-active">&#x2713; API Key Active</h3>
-      <p style="font-size:13px;color:var(--text-secondary)">Your key is saved in this browser. The API Explorer below is ready to use.</p>
+      <p style="font-size:13px;color:var(--text-secondary)">Your key is kept in this tab until you close it, so copy it somewhere safe. The API Explorer below is ready to use.</p>
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
         <a href="/docparse/dashboard.html" class="dp-btn dp-btn--ghost" style="font-size:12px;text-decoration:none">Manage Keys in Dashboard</a>
         <button class="dp-btn dp-btn--ghost" onclick="akpShowGenerate()" style="font-size:12px">Generate Another Key</button>
@@ -1562,7 +1562,7 @@ function updateHeroCTA() {
   if (!ctaOut) return;
 
   var user = window.dpGetCurrentUser ? window.dpGetCurrentUser() : null;
-  var storedKey = localStorage.getItem('dp_api_key');
+  var storedKey = sessionStorage.getItem('dp_api_key');
 
   ctaOut.style.display = 'none';
   ctaNokey.style.display = 'none';
@@ -1615,7 +1615,7 @@ var dpEndpointMap = {}; // ep.id → ep object, for playground lookups
 
 // Client-side parameter hints for endpoints where the capabilities manifest
 // has incomplete input_schema.  'auto' values are resolved at send time:
-//   'api_key'      → stored dp_ key from localStorage
+//   'api_key'      → stored dp_ key from sessionStorage
 var PARAM_HINTS = {
   keys_usage: [
     { name: 'keyId', type: 'string', description: 'Key ID (from keys/list)' },
@@ -2195,7 +2195,7 @@ var pgKeyValid = false;
 
 // Store API key in localStorage and activate playground
 function pgSetApiKey(rawKey) {
-  localStorage.setItem('dp_api_key', rawKey);
+  sessionStorage.setItem('dp_api_key', rawKey);
   var keyInput = document.getElementById('pg-api-key');
   if (keyInput) {
     keyInput.value = rawKey;
@@ -2211,7 +2211,7 @@ function pgSetApiKey(rawKey) {
 
 // Clear stored key and deactivate playground
 function pgForgetKey() {
-  localStorage.removeItem('dp_api_key');
+  sessionStorage.removeItem('dp_api_key');
   var keyInput = document.getElementById('pg-api-key');
   if (keyInput) {
     keyInput.value = '';
@@ -2228,7 +2228,7 @@ function pgValidateKey(input) {
   if (pgKeyValid) {
     status.className = 'dp-pg-key-valid';
     status.innerHTML = '&#x2713;';
-    localStorage.setItem('dp_api_key', val);
+    sessionStorage.setItem('dp_api_key', val);
     pgFetchQuota(val);
     loadHistory(val);
     document.querySelectorAll('.pg-authed').forEach(function(el) { el.classList.add('visible'); });
@@ -2263,12 +2263,12 @@ function pgFetchQuota(apiKey) {
 
 function pgGetApiKey() {
   var input = document.getElementById('pg-api-key');
-  return input ? input.value.trim() : localStorage.getItem('dp_api_key') || '';
+  return input ? input.value.trim() : sessionStorage.getItem('dp_api_key') || '';
 }
 
 // Resolve auto-fill value for a PARAM_HINTS entry
 function resolveAutoValue(auto) {
-  if (auto === 'api_key') return localStorage.getItem('dp_api_key') || '';
+  if (auto === 'api_key') return sessionStorage.getItem('dp_api_key') || '';
   return '';
 }
 
@@ -2619,7 +2619,7 @@ function pgSendKeygen() {
 function pgSendUsage() {
   var keyId = document.getElementById('pg-usage-keyid');
   if (!keyId || !keyId.value) { alert('Select a key ID'); return; }
-  var storedKey = localStorage.getItem('dp_api_key');
+  var storedKey = sessionStorage.getItem('dp_api_key');
   if (!storedKey) { alert('No API key stored. Generate one first.'); return; }
   var container = document.getElementById('pg-usage-response');
   if (!container) return;
@@ -2650,7 +2650,7 @@ function updateApiKeyPanel() {
   if (!panelSignin) return; // not on api.html
 
   var user = window.dpGetCurrentUser ? window.dpGetCurrentUser() : null;
-  var storedKey = localStorage.getItem('dp_api_key');
+  var storedKey = sessionStorage.getItem('dp_api_key');
 
   panelSignin.style.display = 'none';
   panelGenerate.style.display = 'none';
@@ -2764,7 +2764,7 @@ function initPlayground(user) {
   }
 
   // Check localStorage for stored key first
-  var storedKey = localStorage.getItem('dp_api_key');
+  var storedKey = sessionStorage.getItem('dp_api_key');
   if (storedKey && /^dp_[0-9a-f]{32}$/.test(storedKey)) {
     if (bannerNokeys) bannerNokeys.classList.remove('visible');
     if (bar) bar.classList.add('visible');
