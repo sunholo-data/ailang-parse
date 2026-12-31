@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- Added a Linux DOCX scaling benchmark with measured throughput, per-worker peak memory and CPU cost for 1–32 workers ([results and VM limits](benchmarks/throughput/README.md), #244).
 - Fixed HTML table parsing so nested tables are emitted once without duplicating cells/rows into the outer table, `<tfoot>` and multiple `<tbody>` sections are preserved in order, mixed `<td>`/`<th>` cells keep document column order, captions stay scoped to direct children, and `colspan`/`rowspan` > 10 are parsed properly.
 - Added `docparse-render --page N` and AILANG `renderPage` to return a single page as a base64 PNG for visual review (#21).
 - Discard truncated pdfinfo page counts so large PDFs cannot be reported with only the leading digits (#259).

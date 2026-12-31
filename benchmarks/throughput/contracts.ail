@@ -1,0 +1,30 @@
+module benchmarks/throughput/contracts
+
+import docparse/services/docx_parser (parseDocx)
+import std/list (length)
+import std/io (println, exit)
+
+-- Each fixture has one heading and five clauses on each of 30 pages.
+pure func complete(blocks: int) -> bool
+  tests [(180, true), (179, false), (1, false)]
+{
+  blocks == 30 * 6
+}
+
+func parseBatch(dir: string, remaining: int) -> () ! {IO, FS} {
+  if remaining == 0 then ()
+  else {
+    let path = "${dir}/contract-${remaining}.docx";
+    let count = length(parseDocx(path));
+    if complete(count) then {
+      println("parsed");
+      parseBatch(dir, remaining - 1)
+    } else {
+      println("Unexpected block count in ${path}: ${count}");
+      exit(1)
+    }
+  }
+}
+
+export func main(batch: {dir: string, count: int}) -> () ! {IO, FS} =
+  parseBatch(batch.dir, batch.count)
