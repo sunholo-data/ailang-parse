@@ -139,6 +139,21 @@ pure func projectExtraWithArgs(backend: string) -> [string] =
   if backend == "rapidocr-image" then ["--with", "rapidocr-onnxruntime", "--with", "pillow"]
   else []
 
+-- Bound dependency drift for the installed shim (#260). Advance the cutoff
+-- when validating new backend releases. Project installs use their own lock.
+pure func installedUvArgs(deps: [string]) -> [string]
+  tests [
+    ([], ["run", "--no-project"]),
+    (["--with", "liteparse"], ["run", "--no-project", "--exclude-newer", "2026-12-30", "--with", "liteparse"]),
+    (["--with", "rapidocr-onnxruntime", "--with", "pillow"],
+     ["run", "--no-project", "--exclude-newer", "2026-12-30", "--with", "rapidocr-onnxruntime", "--with", "pillow"])
+  ]
+{
+  let base = ["run", "--no-project"];
+  if listLength(deps) == 0 then base
+  else base ++ ["--exclude-newer", "2026-12-30"] ++ deps
+}
+
 -- Runtime layout for the adapter: its path, and the uv arguments that
 -- precede `python <adapter>`. Priority order at the top of this file.
 func backendLayout(projectRoot: string, backend: string) -> {adapter: string, uvArgs: [string]} ! {FS} =
@@ -147,7 +162,7 @@ func backendLayout(projectRoot: string, backend: string) -> {adapter: string, uv
   else if fileExists(adapterPath(""))
     then {adapter: adapterPath(""), uvArgs: ["run", "--project", backendProject("")] ++ projectExtraWithArgs(backend)}
   else match assetPath(adapterPackage(), adapterAsset()) {
-    Ok(p) => {adapter: p, uvArgs: ["run", "--no-project"] ++ backendWithArgs(backend)},
+    Ok(p) => {adapter: p, uvArgs: installedUvArgs(backendWithArgs(backend))},
     Err(_) => {adapter: adapterPath(""), uvArgs: ["run", "--project", backendProject("")] ++ projectExtraWithArgs(backend)}
   }
 
