@@ -131,7 +131,7 @@
         return fetch(BILLING_BASE + '/billing/checkout-session', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-          body: JSON.stringify({ args: [user.uid, user.email, body] })
+          body: body
         });
       }).then(function (r) { return r.json(); })
         .then(function (data) {
