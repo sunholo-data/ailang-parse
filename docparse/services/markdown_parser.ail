@@ -1,7 +1,7 @@
 module docparse/services/markdown_parser
 
-import std/string (split, trim, length, startsWith, endsWith, substring, find, charAt, join)
-import std/list (map, foldl, reverse, length as listLength)
+import std/string (split, trim, length, startsWith, endsWith, substring, find, charAt, join, chars, replace)
+import std/list (map, foldl, reverse, takeWhile, length as listLength)
 import std/option (Some, None)
 import docparse/types/document (DocMetadata, emptyMetadata, mkText, mkNamedSection, Block, TextBlock, ChangeBlock, CommentBlock)
 import docparse/services/markdown_inline (mdTextBlock, mdHeadingBlock, mdListBlock, mdIsImageOnly, mdImageBlock)
@@ -143,7 +143,7 @@ type MdParseState = {
   quoteLines: [string],  -- accumulated blockquote lines (reversed)
   tableAligns: [string], -- per-column alignment from the separator row
   itemIndents: [(int, int)], -- per list item: (indent, content column), reversed
-  inCode: bool,          -- inside a ``` fence
+  fenceWidth: int,       -- opening backtick count, zero outside code
   codeLang: string,      -- info string of the open fence, "" when absent
   listBlank: bool,       -- a blank line was just consumed with the list open
   fnDefs: [(string, string)], -- closed footnote definitions, reversed
@@ -171,7 +171,7 @@ pure func emptyParseState() -> MdParseState
   quoteLines: [],
   tableAligns: [],
   itemIndents: [],
-  inCode: false,
+  fenceWidth: 0,
   codeLang: "",
   listBlank: false,
   fnDefs: [],
@@ -189,7 +189,7 @@ pure func mdProcessLine(state: MdParseState, line: string) -> MdParseState {
   -- Inside a fence, nothing is markup: the line is code, verbatim and
   -- untrimmed. Running the inline scanner over it would eat the backticks out
   -- of a shell command and the asterisks out of a C pointer.
-  if st.inCode then mdFenceLine(st, line, trimmedLine)
+  if st.fenceWidth > 0 then mdFenceLine(st, line, trimmedLine)
 
   -- Opening fence
   else if startsWith(trimmedLine, "```") then mdOpenFence(st, trimmedLine)
@@ -295,12 +295,15 @@ pure func mdProcessLine(state: MdParseState, line: string) -> MdParseState {
 -- unify function results.
 
 pure func mdFenceLine(state: MdParseState, line: string, trimmedLine: string) -> MdParseState =
-  if startsWith(trimmedLine, "```") then mdFlushCode(mdCloseFn(state))
+  if startsWith(trimmedLine, "```") && length(trimmedLine) >= state.fenceWidth
+     && replace(trimmedLine, "`", "") == ""
+  then mdFlushCode(mdCloseFn(state))
   else { state | codeLines: line :: state.codeLines }
 
 pure func mdOpenFence(state: MdParseState, trimmedLine: string) -> MdParseState {
   let s = flushToState(mdCloseFn(state));
-  { s | inCode: true, codeLang: trim(substring(trimmedLine, 3, length(trimmedLine))), codeLines: [] }
+  let width = listLength(takeWhile(\c. c == "`", chars(trimmedLine)));
+  { s | fenceWidth: width, codeLang: trim(substring(trimmedLine, width, length(trimmedLine))), codeLines: [] }
 }
 
 pure func mdBlankLine(state: MdParseState) -> MdParseState =
@@ -379,7 +382,7 @@ pure func mdFnHasOpen(state: MdParseState) -> bool = length(state.fnOpen) > 0
 -- Does this line continue an open footnote definition? Only an indented
 -- line outside a fence; everything else closes it (see mdProcessLine).
 pure func mdFnContinues(state: MdParseState, line: string) -> bool =
-  not state.inCode && mdFnHasOpen(state) && mdCountIndent(line, 0, 0) >= 1
+  state.fenceWidth == 0 && mdFnHasOpen(state) && mdCountIndent(line, 0, 0) >= 1
 
 -- "[^1]: note" -> ("1", "note"); anything else is not a definition.
 pure func mdFnSplit(line: string) -> Option[(string, string)] =
@@ -486,7 +489,7 @@ pure func mdFlushCode(state: MdParseState) -> MdParseState {
   let body = join("\n", reverse(state.codeLines));
   let style = if length(state.codeLang) > 0 then "code:${state.codeLang}" else "code";
   { state | blocks: mkText(body, style, 0) :: state.blocks,
-            codeLines: [], inCode: false, codeLang: "" }
+            codeLines: [], fenceWidth: 0, codeLang: "" }
 }
 
 -- Flush accumulated indented-code lines into a TextBlock with style "code",
@@ -554,7 +557,7 @@ pure func flushState(state: MdParseState) -> [Block] {
 -- Flush accumulated text, list, and table into state
 pure func flushToState(state: MdParseState) -> MdParseState {
   let s0 = mdCloseFn(state);
-  let s = if s0.inCode && not mdIsEmptyList(s0.codeLines)
+  let s = if s0.fenceWidth > 0 && not mdIsEmptyList(s0.codeLines)
     then mdFlushCode(s0)   -- unterminated fence: keep the code, don't drop it
     else s0;
   flushQuote(flushText(flushList(flushTable(flushIndentCode(s)))))
@@ -906,3 +909,10 @@ pure func mdCriticLabel(b: Block) -> string =
     CommentBlock(c) => "COMMENT ${c.text}",
     _ => "?"
   }
+
+pure func mdReadCodeExample(source: string) -> [Block]
+  tests [
+    ("````md\nbefore\n```\nafter\n````", [mkText("before\n```\nafter", "code:md", 0)]),
+    ("```md\n```go\nx\n````", [mkText("```go\nx", "code:md", 0)])
+  ]
+{ parseMarkdown(source) }
