@@ -275,10 +275,7 @@ pure func htmlProcessElement(node: XmlNode) -> [Block] {
   -- ImageBlock. Any <img>'s own srcset takes priority and is preserved.
   else if tag == "picture" then htmlParsePicture(node)
 
-  -- Pre/code blocks → TextBlock with code style. If the <pre> wraps a
-  -- single <code class="language-X"> child, the language tag is
-  -- captured as `code:X` in the style field; otherwise the style is
-  -- just `code`.
+  -- Preformatted text carries style "code" or "code:X" for language X.
   else if tag == "pre" then htmlPreBlocks(node)
 
   -- Definition lists
@@ -643,9 +640,7 @@ pure func htmlInlineAbbr(node: XmlNode, text: string) -> string {
   else text
 }
 
--- Style string for a <pre> block. If the <pre> wraps exactly one
--- <code class="language-X"> child, capture the language as `code:X`;
--- otherwise return `code`.
+-- A sole <code> child can override the language on the enclosing <pre>.
 pure func htmlPreCodeStyle(pre: XmlNode) -> string {
   -- Ignore comments and surrounding whitespace only for language detection. htmlPreText
   -- still reads the original children so indentation and newlines survive.
@@ -654,18 +649,19 @@ pure func htmlPreCodeStyle(pre: XmlNode) -> string {
     KindText => trim(getText(child)) != "",
     KindElement => true
   }, getChildren(pre));
-  match children {
+  let childStyle = match children {
     [singleChild] =>
       if getTag(singleChild) == "code" then htmlCodeLanguageStyle(singleChild)
       else "code",
     _ => "code"
-  }
+  };
+  if childStyle == "code" then htmlCodeLanguageStyle(pre) else childStyle
 }
 
 -- HTML class tokens are separated by ASCII whitespace. Only a complete
 -- language-X token supplies a fence language, never e.g. no-language-js.
-pure func htmlCodeLanguageStyle(code: XmlNode) -> string {
-  let cls = getOrElse(getAttr(code, "class"), "");
+pure func htmlCodeLanguageStyle(node: XmlNode) -> string {
+  let cls = getOrElse(getAttr(node, "class"), "");
   htmlCodeClassStyle(splitAny(cls, [" ", "\t", "\n", "\r", "\x0c"]))
 }
 
@@ -881,6 +877,9 @@ pure func verifyWrappedList(html: string) -> ([string], [int], [[string]])
 
 pure func verifyPreCode(html: string) -> [Block]
   tests [
+    ("<pre class=\"highlight language-go\"><code class=highlight>x := 1\ny := 2</code></pre>", [mkText("x := 1\ny := 2", "code:go", 0)]),
+    ("<pre class=language-js><code class=language-go>x</code></pre>", [mkText("x", "code:go", 0)]),
+    ("<pre class=language-css><span>a</span> {}</pre>", [mkText("a {}", "code:css", 0)]),
     ("<pre><!--start-->  <code class=language-go>x</code>\n<!--end--></pre>", [mkText("  x\n", "code:go", 0)]),
     ("<pre><code><span>a</span><br>  <span>b</span></code></pre>", [mkText("a\n  b", "code", 0)]),
     ("<pre><span>a</span> <span>b</span></pre>", [mkText("a b", "code", 0)]),
