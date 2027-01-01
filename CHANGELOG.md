@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- HTML to Markdown now preserves code fences, language hints and indentation for `<pre>` blocks directly inside definition descriptions (`<dd>`) (#250).
 - HTML to Markdown now skips language classes containing backticks so code fences remain valid and other language hints can still apply (#250).
 - Inline code spans containing backticks, surrounding spaces, or literal backslashes now follow CommonMark §6.1 across HTML parsing, Markdown/QMD writing, and Markdown inline reading (multi-backtick delimiters with space padding and exact-length closing match).
 - HTML to Markdown now preserves code examples containing their own backtick fences. The Markdown reader keeps the language and full example when reading longer fences (#250).
