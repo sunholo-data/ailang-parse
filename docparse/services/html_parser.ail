@@ -1,7 +1,7 @@
 module docparse/services/html_parser
 
 import std/html (parse)
-import std/xml (xmlElement, findAll, findFirst, getText, getAttr, getChildren, getTag, getAttrMap, nodeKind, NodeKind, KindElement, KindText, KindComment, flatMapChildren)
+import std/xml (XmlNode, Element, xmlElement, findAll, findFirst, getText, getAttr, getChildren, getTag, getAttrMap, nodeKind, NodeKind, KindElement, KindText, KindComment, flatMapChildren)
 import std/option (Some, None, getOrElse)
 import std/result (Ok, Err)
 import std/string (length, trim, find, contains, replace, join, stringToInt, splitAny, stripPrefix)
@@ -797,16 +797,30 @@ pure func htmlParseIntDefault(s: string) -> int
   }
 }
 
+-- Wrappers do not add list levels. Stop at each child list so its own
+-- items are visited only when htmlListEntries advances the depth.
+pure func htmlSplitListContent(node: XmlNode) -> {own: [XmlNode], nested: [XmlNode]} =
+  match node {
+    Element(tag, attrs, children) =>
+      if tag == "ul" || tag == "ol" then {own: [], nested: [node]}
+      else {
+        let parts = map(htmlSplitListContent, children);
+        let nested = flatMap(\part. part.nested, parts);
+        if listLength(nested) == 0 then {own: [node], nested: []}
+        else {own: [xmlElement(tag, attrs, flatMap(\part. part.own, parts))], nested: nested}
+      },
+    _ => {own: [node], nested: []}
+  }
+
 -- Keep nested lists out of both the parent text and its inline runs.
 pure func htmlListEntries(list: XmlNode, depth: int) -> [{text: string, runs: [InlineRun], level: int}] {
   let items = filter(\node. getTag(node) == "li", getChildren(list));
   flatMap(\li. {
-    let children = getChildren(li);
-    let nested = \node. getTag(node) == "ul" || getTag(node) == "ol";
-    let own = xmlElement("li", [], filter(\node. not nested(node), children));
+    let parts = map(htmlSplitListContent, getChildren(li));
+    let own = xmlElement("li", [], flatMap(\part. part.own, parts));
     let label = trim(htmlDeepText(own));
     let entry = if length(label) > 0 then [{text: label, runs: htmlRunsFor(own), level: depth}] else [];
-    concat(entry, flatMap(\child. htmlListEntries(child, depth + 1), filter(nested, children)))
+    concat(entry, flatMap(\child. htmlListEntries(child, depth + 1), flatMap(\part. part.nested, parts)))
   }, items)
 }
 
@@ -850,6 +864,20 @@ pure func htmlParseDlChild(node: XmlNode) -> [Block] {
 pure func verifyNestedList(html: string) -> [string]
   tests [("<ul><li>one<ul><li>two</li></ul></li></ul>", ["one", "two"])]
 { match parseHtml(html) { [ListBlock(l)] => l.items, _ => [] } }
+
+pure func verifyWrappedList(html: string) -> ([string], [int], [[string]])
+  tests [
+    ("<ul><li><div><strong>one</strong><section><ul><li>two</li></ul></section></div></li><li>three</li></ul>",
+     (["**one**", "two", "three"], [0, 1, 0], [["one"], [], []])),
+    ("<ol><li>one<div><ol><li>two<ol><li>three</li></ol></li></ol></div><ol><li>four</li></ol></li></ol>",
+     (["one", "two", "three", "four"], [0, 1, 2, 1], [[], [], [], []]))
+  ]
+{
+  match parseHtml(html) {
+    [ListBlock(l)] => (l.items, l.itemLevels, map(\runs. map(\r. r.text, runs), l.itemRuns)),
+    _ => ([], [], [])
+  }
+}
 
 pure func verifyPreCode(html: string) -> [Block]
   tests [
