@@ -671,7 +671,8 @@ pure func htmlCodeClassStyle(classes: [string]) -> string {
     [] => "code",
     token :: rest => {
       let lang = stripPrefix(token, "language-");
-      if lang != token && lang != "" then "code:${lang}"
+      -- CommonMark forbids backticks anywhere in a backtick fence info string.
+      if lang != token && lang != "" && not contains(lang, "`") then "code:${lang}"
       else htmlCodeClassStyle(rest)
     }
   }
@@ -878,6 +879,9 @@ pure func verifyWrappedList(html: string) -> ([string], [int], [[string]])
 
 pure func verifyPreCode(html: string) -> [Block]
   tests [
+    ("<pre><code class=\"language-go`\">x</code></pre>", [mkText("x", "code", 0)]),
+    ("<pre><code class=\"language-`bad language-c++\">x</code></pre>", [mkText("x", "code:c++", 0)]),
+    ("<pre class=language-js><code class=\"language-a&#96;b\">x</code></pre>", [mkText("x", "code:js", 0)]),
     ("<pre class=\"highlight language-go\"><code class=highlight>x := 1\ny := 2</code></pre>", [mkText("x := 1\ny := 2", "code:go", 0)]),
     ("<pre class=language-js><code class=language-go>x</code></pre>", [mkText("x", "code:go", 0)]),
     ("<pre class=language-css><span>a</span> {}</pre>", [mkText("a {}", "code:css", 0)]),
