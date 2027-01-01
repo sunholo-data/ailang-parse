@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- Inline code spans containing backticks, surrounding spaces, or literal backslashes now follow CommonMark §6.1 across HTML parsing, Markdown/QMD writing, and Markdown inline reading (multi-backtick delimiters with space padding and exact-length closing match).
 - HTML to Markdown now preserves code examples containing their own backtick fences. The Markdown reader keeps the language and full example when reading longer fences (#250).
 - HTML to Markdown now reads `language-*` classes on `<pre>` when a sole `<code>` child does not specify a language (#250).
 - HTML to Markdown now preserves nested lists inside wrappers such as `<div>` and `<section>`, keeping child text out of the parent item (#251).

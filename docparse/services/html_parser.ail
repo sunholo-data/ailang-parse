@@ -8,6 +8,7 @@ import std/string (length, trim, find, contains, replace, join, stringToInt, spl
 import std/list (map, flatMap, filter, concat, any, length as listLength)
 import std/map (lookup)
 import docparse/services/html_layout (htmlLayoutStripEnvelope, htmlLayoutFinish, htmlLayoutDiv, htmlLayoutTableBlocks, htmlLayoutOwnRows, htmlLayoutRowCells)
+import docparse/services/markdown_writer (mdInlineCode)
 import docparse/types/document (mkListNested, mkHeadingRuns, mkListRuns, mkHeading, mkList, mkText, mkTextRuns, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, LinkBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, scopedCell, mkImageFull, mkTable, mkTableFull, mkSection)
 
 -- HTML Parser — converts HTML5 to Block ADT.
@@ -600,7 +601,7 @@ pure func htmlApplyTagPlain(f: HtmlFmt, tag: string) -> HtmlFmt =
 pure func htmlInlineWrap(node: XmlNode, tag: string, text: string) -> string {
   if tag == "strong" || tag == "b" then "**${text}**"
   else if tag == "em" || tag == "i" then "*${text}*"
-  else if tag == "code" || tag == "kbd" || tag == "samp" then "`${text}`"
+  else if tag == "code" || tag == "kbd" || tag == "samp" then mdInlineCode(text)
   else if tag == "del" || tag == "s" then "~~${text}~~"
   else if tag == "mark" then "==${text}=="
   else if tag == "a" then htmlInlineAnchor(node, text)
@@ -938,5 +939,18 @@ pure func verifyHtmlTableSpans(html: string) -> (int, int)
       [] => (0, 0)
     },
     _ => (0, 0)
+  }
+}
+
+pure func verifyHtmlInlineBackticks(html: string) -> (string, [(string, bool)])
+  tests [
+    ("<p>Use <code>`foo`</code> and <code>```go</code></p>",
+     ("Use `` `foo` `` and ```` ```go ````",
+      [("Use ", false), ("`foo`", true), (" and ", false), ("```go", true)]))
+  ]
+{
+  match parseHtml(html) {
+    [TextBlock(t)] => (t.text, map(\r. (r.text, r.code), t.runs)),
+    _ => ("", [])
   }
 }

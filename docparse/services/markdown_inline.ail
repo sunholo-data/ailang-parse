@@ -1,6 +1,6 @@
 module docparse/services/markdown_inline
 
-import std/string (split, length, startsWith, endsWith, substring, find, contains, charAt, charCode, join, replaceMany)
+import std/string (split, length, startsWith, endsWith, substring, find, contains, charAt, charCode, join, replace, replaceMany)
 import std/list (map, foldl, concat, reverse)
 import docparse/types/document (mkHeading, mkHeadingRuns, mkList, mkListNested, mkText, mkTextRuns, mkImage, mkImageFull, plainRun, InlineRun, Block)
 import docparse/services/image_size (imageLengthPx)
@@ -95,8 +95,7 @@ export pure func mdInlineRuns(s: string) -> [InlineRun] {
   else if contains(s, mdAtomChar()) || contains(s, "\u{E000}")
   then [plainRun(s)]   -- sentinels already present: refuse to guess
   else {
-    let escaped = if contains(s, "\\") then mdMaskEscapes(s) else s;
-    let lifted = mdExtractAtoms(escaped);
+    let lifted = mdExtractAtoms(s);
     let skeleton = mdEmphRuns(lifted.masked, 0);
     map(mdUnmaskRun, mdSpliceAtoms(skeleton, lifted.atoms))
   }
@@ -131,34 +130,94 @@ pure func mdUnmaskEscapes(s: string) -> string = replaceMany(s, [
 ])
 
 pure func mdUnmaskRun(r: InlineRun) -> InlineRun =
-  { r | text: mdUnmaskEscapes(r.text), href: mdUnmaskEscapes(r.href) }
+  if r.code then r
+  else { r | text: mdUnmaskEscapes(r.text), href: mdUnmaskEscapes(r.href) }
 
--- === Pass 2: lift out code spans and links ===============================
+-- === Pass 2: lift out code spans, links, and backslash escapes ===========
+--
+-- Escapes are masked in the same left-to-right pass rather than globally
+-- beforehand so backslashes inside code spans stay literal (CommonMark §6.1).
 
 pure func mdExtractAtoms(s: string) -> MdAtoms = mdExtractLoop(s, "", [])
+
+pure func mdEarliestPos(a: int, b: int) -> int =
+  if a < 0 then b
+  else if b < 0 then a
+  else if a < b then a
+  else b
 
 pure func mdExtractLoop(rest: string, acc: string, atoms: [InlineRun]) -> MdAtoms {
   let tick = find(rest, "`");
   let brk = find(rest, "[");
-  if tick < 0 && brk < 0 then { masked: "${acc}${rest}", atoms: reverse(atoms) }
-  else if tick >= 0 && (brk < 0 || tick < brk)
-  then mdExtractCode(rest, tick, acc, atoms)
+  let bs = find(rest, "\\");
+  let first = mdEarliestPos(mdEarliestPos(tick, brk), bs);
+  if first < 0 then { masked: "${acc}${rest}", atoms: reverse(atoms) }
+  else if first == bs then mdExtractEscape(rest, bs, acc, atoms)
+  else if first == tick then mdExtractCode(rest, tick, acc, atoms)
   else mdExtractLink(rest, brk, acc, atoms)
 }
 
-pure func mdExtractCode(rest: string, at: int, acc: string, atoms: [InlineRun]) -> MdAtoms {
-  let after = substring(rest, at + 1, length(rest));
-  let close = find(after, "`");
-  if close < 0
-  then mdExtractLoop(after, "${acc}${substring(rest, 0, at)}`", atoms)
+pure func mdExtractEscape(rest: string, at: int, acc: string, atoms: [InlineRun]) -> MdAtoms {
+  let prefix = substring(rest, 0, at);
+  if at + 1 >= length(rest)
+  then { masked: "${acc}${prefix}\\", atoms: reverse(atoms) }
   else {
-    let inner = substring(after, 0, close);
+    let next = substring(rest, at + 1, at + 2);
+    let masked = mdMaskEscapedChar(next);
+    if length(masked) > 0
+    then mdExtractLoop(substring(rest, at + 2, length(rest)), "${acc}${prefix}${masked}", atoms)
+    else mdExtractLoop(substring(rest, at + 1, length(rest)), "${acc}${prefix}\\", atoms)
+  }
+}
+
+pure func mdMaskEscapedChar(c: string) -> string =
+  if c == "\\" then "\u{E000}"
+  else if c == "*" then "\u{E001}"
+  else if c == "_" then "\u{E002}"
+  else if c == "`" then "\u{E003}"
+  else if c == "~" then "\u{E004}"
+  else if c == "[" then "\u{E005}"
+  else if c == "]" then "\u{E006}"
+  else ""
+
+-- CommonMark §6.1: an opening run of N backticks closes only on a run of
+-- exactly N backticks; unmatched runs stay literal. A single leading+trailing
+-- space is stripped when the span is not all spaces.
+pure func mdExtractCode(rest: string, at: int, acc: string, atoms: [InlineRun]) -> MdAtoms {
+  let fromTick = substring(rest, at, length(rest));
+  let openLen = mdLeadingTicks(fromTick, 0);
+  let after = substring(fromTick, openLen, length(fromTick));
+  let close = mdFindClosingTicks(after, openLen, 0);
+  if close < 0
+  then mdExtractLoop(after, "${acc}${substring(rest, 0, at + openLen)}", atoms)
+  else {
+    let inner = mdStripCodeSpace(substring(after, 0, close));
     let head = "${acc}${substring(rest, 0, at)}${mdAtomChar()}";
     let run = { text: inner, bold: false, italic: false, underline: false,
                 strike: false, code: true, href: "", vertAlign: "", color: "", highlight: "" };
-    mdExtractLoop(substring(after, close + 1, length(after)), head, run :: atoms)
+    mdExtractLoop(substring(after, close + openLen, length(after)), head, run :: atoms)
   }
 }
+
+pure func mdLeadingTicks(s: string, acc: int) -> int =
+  if startsWith(s, "`") then mdLeadingTicks(substring(s, 1, length(s)), acc + 1)
+  else acc
+
+pure func mdFindClosingTicks(s: string, need: int, offset: int) -> int {
+  let at = find(s, "`");
+  if at < 0 then -1
+  else {
+    let fromTick = substring(s, at, length(s));
+    let runLen = mdLeadingTicks(fromTick, 0);
+    if runLen == need then offset + at
+    else mdFindClosingTicks(substring(fromTick, runLen, length(fromTick)), need, offset + at + runLen)
+  }
+}
+
+pure func mdStripCodeSpace(raw: string) -> string =
+  if length(raw) >= 2 && startsWith(raw, " ") && endsWith(raw, " ") && replace(raw, " ", "") != ""
+  then substring(raw, 1, length(raw) - 1)
+  else raw
 
 pure func mdExtractLink(rest: string, at: int, acc: string, atoms: [InlineRun]) -> MdAtoms {
   let after = substring(rest, at + 1, length(rest));
@@ -189,8 +248,8 @@ pure func mdExtractLinkBody(rest: string, at: int, after: string, acc: string, a
   if close < 0 || urlEnd < 0
   then mdExtractLoop(after, "${acc}${substring(rest, 0, at)}[", atoms)
   else {
-    let label = substring(after, 0, close);
-    let href = substring(urlPart, 0, urlEnd);
+    let label = mdMaskEscapes(substring(after, 0, close));
+    let href = mdMaskEscapes(substring(urlPart, 0, urlEnd));
     -- An empty label still has a destination worth showing.
     let text = if length(label) > 0 then label else href;
     let head = "${acc}${substring(rest, 0, at)}${mdAtomChar()}";
@@ -433,3 +492,20 @@ pure func mdAttrPx(attrs: string, key: string) -> int {
     imageLengthPx(if sp < 0 then rest else substring(rest, 0, sp))
   }
 }
+
+pure func mdInlineCodeView(source: string) -> [(string, bool)]
+  tests [
+    ("Use `` `foo` `` here", [("Use ", false), ("`foo`", true), (" here", false)]),
+    ("Use ``a ` b`` here", [("Use ", false), ("a ` b", true), (" here", false)]),
+    ("Fence ```` ```go ```` ok", [("Fence ", false), ("```go", true), (" ok", false)]),
+    ("Double `a``b` ok", [("Double ", false), ("a``b", true), (" ok", false)]),
+    ("Pad `  x  ` and ` ` and `  `", [("Pad ", false), (" x ", true), (" and ", false), (" ", true), (" and ", false), ("  ", true)]),
+    ("Asym ` x` and `x `", [("Asym ", false), (" x", true), (" and ", false), ("x ", true)]),
+    ("Unclosed ``foo", [("Unclosed ``foo", false)]),
+    ("Mismatched ``foo and ```bar", [("Mismatched ``foo and ```bar", false)]),
+    ("Bare `` only", [("Bare `` only", false)]),
+    ("Backslash `\\` and `a\\*b` and `` \\` ``", [("Backslash ", false), ("\\", true), (" and ", false), ("a\\*b", true), (" and ", false), ("\\`", true)]),
+    ("Escaped \\`not code\\` and \\\\`ok`", [("Escaped `not code` and \\", false), ("ok", true)]),
+    ("**Use `` `foo` `` here**", [("Use ", false), ("`foo`", true), (" here", false)])
+  ]
+{ map(\r. (r.text, r.code), mdInlineRuns(source)) }

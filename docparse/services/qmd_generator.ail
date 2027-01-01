@@ -2,6 +2,7 @@ module docparse/services/qmd_generator
 
 import std/string (length, join, intToStr, split, startsWith, substring, contains)
 import std/list (map, foldl, length as listLength)
+import docparse/services/markdown_writer (mdInlineCode)
 import docparse/types/document (InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, TableCell, ParsedDocument, DocMetadata, countBlocks, cellText, imageSrcRef)
 
 -- QMD Generator — converts Block ADT to Quarto Markdown (.qmd) format.
@@ -133,7 +134,7 @@ pure func qmdRunsToStr(runs: [InlineRun]) -> string =
 -- Wrappers compose from the inside out in a fixed order, so the same set of
 -- flags always produces the same nesting.
 pure func qmdRunToStr(r: InlineRun) -> string {
-  let withCode = if r.code then "`${r.text}`" else r.text;
+  let withCode = if r.code then mdInlineCode(r.text) else r.text;
   let withVert = if r.vertAlign == "superscript" then "^${withCode}^"
     else if r.vertAlign == "subscript" then "~${withCode}~"
     else withCode;
@@ -162,7 +163,7 @@ pure func qmdHeadingPrefix(level: int) -> string =
 pure func qmdStyledText(text: string, style: string) -> string =
   if style == "bold" || style == "Bold" then "**${text}**"
   else if style == "italic" || style == "Italic" then "*${text}*"
-  else if style == "code" || style == "Code" then "`${text}`"
+  else if style == "code" || style == "Code" then mdInlineCode(text)
   else "[${text}]{.${style}}"
 
 -- Image: use Quarto image syntax with figure div.
@@ -318,3 +319,14 @@ pure func qmdListToStr(items: [string], ordered: bool, idx: int, itemRuns: [[Inl
       else "- ${body}\n${qmdListToStr(rest, ordered, idx + 1, restRuns)}"
     }
   }
+
+pure func qmdInlineCodeView(text: string) -> string
+  tests [
+    ("foo", "`foo`"),
+    ("`foo`", "`` `foo` ``"),
+    ("```go", "```` ```go ````")
+  ]
+{
+  qmdRunToStr({ text: text, bold: false, italic: false, underline: false,
+                strike: false, code: true, href: "", vertAlign: "", color: "", highlight: "" })
+}
