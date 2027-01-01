@@ -1,6 +1,6 @@
 module docparse/services/markdown_writer
 
-import std/string (length, replaceMany, startsWith, substring, repeat, join, split, contains, trim, replace)
+import std/string (length, replaceMany, startsWith, endsWith, substring, repeat, join, split, contains, trim, replace)
 import std/list (map, foldl, reverse, length as listLength)
 import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, TableCell, InlineRun, ParsedDocument, DocMetadata, cellText, cellDisplayText, mkText, mkNamedSection, dropLinkEchoRuns)
 
@@ -167,6 +167,34 @@ pure func mdCodeFence(text: string) -> string =
     }, 3, split(text, "\n"));
     repeat("`", width)
   }
+
+-- Wrap an inline code span with a backtick string longer than any run in
+-- `text`, padding with spaces per CommonMark §6.1 when needed so embedded
+-- backticks and surrounding spaces round-trip verbatim.
+export pure func mdInlineCode(text: string) -> string
+  tests [
+    ("foo", "`foo`"),
+    ("`foo`", "`` `foo` ``"),
+    ("a ` b", "``a ` b``"),
+    ("```go", "```` ```go ````"),
+    (" x ", "`  x  `"),
+    (" ", "` `"),
+    ("`", "`` ` ``"),
+    ("", "")
+  ]
+{
+  if length(text) == 0 then ""
+  else {
+    let delim = mdBacktickDelim(text, "`");
+    let pad = startsWith(text, "`") || endsWith(text, "`") ||
+              (startsWith(text, " ") && endsWith(text, " ") && replace(text, " ", "") != "");
+    if pad then "${delim} ${text} ${delim}"
+    else "${delim}${text}${delim}"
+  }
+}
+
+pure func mdBacktickDelim(text: string, delim: string) -> string =
+  if contains(text, delim) then mdBacktickDelim(text, "${delim}`") else delim
 
 -- A fenced code block is carried as a TextBlock whose style is "code" or
 -- "code:<lang>". Keeping the fence as a style rather than as literal backticks
@@ -363,7 +391,7 @@ pure func mdEmitRuns(runs: [InlineRun], b: bool, i: bool, st: bool, acc: string)
       let head = "${acc}${mdCloseMarks(closeB, closeI, closeS)}${mdOpenMarks(openB, openI, openS)}";
       -- Code content is literal: it must not be escaped, and its own markers
       -- must not be re-wrapped.
-      let body = if r.code then "`${r.text}`" else mdEscapeInline(r.text);
+      let body = if r.code then mdInlineCode(r.text) else mdEscapeInline(r.text);
       let noteRef = mdNoteRef(r.href);
       let piece = if length(noteRef) > 0 then noteRef
         else if length(r.href) > 0 then "[${body}](${r.href})" else body;
