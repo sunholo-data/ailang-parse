@@ -5,10 +5,10 @@ import std/xml (XmlNode, Element, xmlElement, findAll, findFirst, getText, getAt
 import std/option (Some, None, getOrElse)
 import std/result (Ok, Err)
 import std/string (length, trim, find, contains, replace, join, stringToInt, splitAny, stripPrefix)
-import std/list (map, flatMap, filter, concat, any, length as listLength)
+import std/list (map, flatMap, filter, concat, any, span, length as listLength)
 import std/map (lookup)
 import docparse/services/html_layout (htmlLayoutStripEnvelope, htmlLayoutFinish, htmlLayoutDiv, htmlLayoutTableBlocks, htmlLayoutOwnRows, htmlLayoutRowCells)
-import docparse/services/markdown_writer (mdInlineCode)
+import docparse/services/markdown_writer (mdInlineCode, renderBlockMd)
 import docparse/types/document (mkListNested, mkHeadingRuns, mkListRuns, mkHeading, mkList, mkText, mkTextRuns, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, LinkBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, scopedCell, mkImageFull, mkTable, mkTableFull, mkSection)
 
 -- HTML Parser — converts HTML5 to Block ADT.
@@ -839,23 +839,31 @@ pure func htmlParseList(list: XmlNode, ordered: bool) -> [Block] {
   else []
 }
 
--- Parse a <dl> (definition list) into blocks
--- Each <dt>/<dd> pair becomes a text block
-pure func htmlParseDl(dl: XmlNode) -> [Block] {
-  let children = getChildren(dl);
-  flatMap(htmlParseDlChild, children)
-}
+-- Parse a <dl> (definition list) into blocks.
+pure func htmlParseDl(dl: XmlNode) -> [Block] =
+  flatMap(htmlParseDlChild, getChildren(dl))
 
--- Process a single <dt> or <dd> node
 pure func htmlParseDlChild(node: XmlNode) -> [Block] {
   let tag = getTag(node);
+  if tag == "dd" then htmlDescriptionBlocks(getChildren(node))
+  else if tag == "dt" then htmlDefinitionText(node)
+  else []
+}
+
+-- Keep adjacent inline nodes together for formatting, but let each direct
+-- <pre> use the same whitespace and language handling as a standalone block.
+pure func htmlDescriptionBlocks(children: [XmlNode]) -> [Block] {
+  let (inline, rest) = span(\child. getTag(child) != "pre", children);
+  let words = htmlDefinitionText(xmlElement("dd", [], inline));
+  match rest {
+    [] => words,
+    pre :: tail => concat(words, concat(htmlPreBlocks(pre), htmlDescriptionBlocks(tail)))
+  }
+}
+
+pure func htmlDefinitionText(node: XmlNode) -> [Block] {
   let text = trim(htmlDeepText(node));
-  -- Definition lists carry inline formatting like any other block: a <dd> with
-  -- a link in it was the one place a markdown marker still reached Word.
-  if tag == "dt" && length(text) > 0
-    then [mkTextRuns(text, "dt", 0, htmlRunsFor(node))]
-  else if tag == "dd" && length(text) > 0
-    then [mkTextRuns(text, "dd", 0, htmlRunsFor(node))]
+  if length(text) > 0 then [mkTextRuns(text, getTag(node), 0, htmlRunsFor(node))]
   else []
 }
 
@@ -877,8 +885,17 @@ pure func verifyWrappedList(html: string) -> ([string], [int], [[string]])
   }
 }
 
+pure func verifyDescriptionMarkdown(html: string) -> string
+  tests [
+    ("<dl><dd>Before <em>this</em><pre>a</pre><pre>b</pre>After</dd></dl>",
+     "Before *this*\n\n```\na\n```\n\n```\nb\n```\n\nAfter\n\n")
+  ]
+{ join("", map(renderBlockMd, parseHtml(html))) }
+
 pure func verifyPreCode(html: string) -> [Block]
   tests [
+    ("<dl><dt>Example</dt><dd><pre><code class=language-go>x := 1\n  y := 2</code></pre></dd></dl>",
+     [mkText("Example", "dt", 0), mkText("x := 1\n  y := 2", "code:go", 0)]),
     ("<pre><code class=\"language-go`\">x</code></pre>", [mkText("x", "code", 0)]),
     ("<pre><code class=\"language-`bad language-c++\">x</code></pre>", [mkText("x", "code:c++", 0)]),
     ("<pre class=language-js><code class=\"language-a&#96;b\">x</code></pre>", [mkText("x", "code:js", 0)]),
