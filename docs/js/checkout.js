@@ -107,7 +107,7 @@
     var user = typeof firebase !== 'undefined' && firebase.auth && firebase.auth().currentUser;
     if (!user) {
       if (typeof dpSignIn === 'function') dpSignIn();
-      else window.location.href = '/docparse/dashboard.html';
+      else window.location.href = 'https://app.docparse.sunholo.com/dashboard.html';
       return;
     }
 

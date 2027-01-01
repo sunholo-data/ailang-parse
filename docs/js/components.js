@@ -334,7 +334,7 @@ var API_BASE = (_dpParams && _dpParams.get('api')) || _dpApiUrl || 'https://docp
             '</button>' +
             '<div class="dp-header-auth-menu">' +
               '<div id="header-user-email" class="dp-header-auth-email"></div>' +
-              '<a href="/docparse/dashboard.html" class="dp-header-auth-item">Dashboard</a>' +
+              '<a href="https://app.docparse.sunholo.com/dashboard.html" class="dp-header-auth-item">Dashboard</a>' +
               '<button class="dp-header-auth-item" onclick="dpSignOut()">Sign out</button>' +
             '</div>' +
           '</div>' +
