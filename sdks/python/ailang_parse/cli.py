@@ -171,7 +171,7 @@ def _print_help() -> None:
     sys.stderr.write("  mcp    Start MCP stdio server (for Claude Desktop, Cursor, etc.)\n\n")
     sys.stderr.write("Claude Desktop config:\n")
     sys.stderr.write('  { "command": "uvx", "args": ["ailang-parse", "mcp"] }\n\n')
-    sys.stderr.write("More info: https://www.sunholo.com/docparse/mcp.html\n")
+    sys.stderr.write("More info: https://www.sunholo.com/ailang-parse/mcp.html\n")
 
 
 def main() -> int:

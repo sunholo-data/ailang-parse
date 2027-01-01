@@ -222,7 +222,7 @@ func printHelp() {
 	fmt.Fprintln(os.Stderr, "Claude Desktop config:")
 	fmt.Fprintln(os.Stderr, `  { "command": "ailang-parse", "args": ["mcp"] }`)
 	fmt.Fprintln(os.Stderr)
-	fmt.Fprintln(os.Stderr, "More info: https://www.sunholo.com/docparse/mcp.html")
+	fmt.Fprintln(os.Stderr, "More info: https://www.sunholo.com/ailang-parse/mcp.html")
 }
 
 func main() {
