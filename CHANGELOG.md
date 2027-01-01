@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- HTML to Markdown now preserves code examples containing their own backtick fences. The Markdown reader keeps the language and full example when reading longer fences (#250).
 - HTML to Markdown now reads `language-*` classes on `<pre>` when a sole `<code>` child does not specify a language (#250).
 - HTML to Markdown now preserves nested lists inside wrappers such as `<div>` and `<section>`, keeping child text out of the parent item (#251).
 - HTML to Markdown now preserves the fenced code language when HTML comments surround a single `<code>` element inside `<pre>` (#250).

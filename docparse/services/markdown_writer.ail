@@ -1,6 +1,6 @@
 module docparse/services/markdown_writer
 
-import std/string (length, replaceMany, startsWith, substring, repeat, join, split, contains)
+import std/string (length, replaceMany, startsWith, substring, repeat, join, split, contains, trim, replace)
 import std/list (map, foldl, reverse, length as listLength)
 import docparse/types/document (Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, AudioBlock, VideoBlock, SectionBlock, ChangeBlock, LinkBlock, CommentBlock, commentText, TableCell, InlineRun, ParsedDocument, DocMetadata, cellText, cellDisplayText, mkText, mkNamedSection, dropLinkEchoRuns)
 
@@ -76,7 +76,10 @@ export pure func renderBlockMd(block: Block) -> string =
       if isAttachmentPayloadStyle(t.style) then ""
       else if t.style == "hr" then "---\n\n"
       else if t.style == "quote" then "> ${mdOneLine(inlineMd(t.text, t.runs))}\n\n"
-      else if isCodeStyle(t.style) then "```${codeStyleLang(t.style)}\n${t.text}\n```\n\n"
+      else if isCodeStyle(t.style) then {
+        let fence = mdCodeFence(t.text);
+        "${fence}${codeStyleLang(t.style)}\n${t.text}\n${fence}\n\n"
+      }
       else if length(t.text) > 0 || listLength(t.runs) > 0
       then "${inlineMd(t.text, t.runs)}\n\n"
       else "",
@@ -151,6 +154,19 @@ pure func mdAttachmentBytesStayOutOfMarkdown() -> bool
   contains(md, "image0.png (image/png)") && contains(md, "iVBORw0KGgo") == false
     && contains(md, "\n\npng\n\n") == false
 }
+
+-- Only a line of backticks alone can close the block. Keep the usual
+-- three ticks unless the example itself contains a possible closing fence.
+pure func mdCodeFence(text: string) -> string =
+  if not contains(text, "```") then "```"
+  else {
+    let width = foldl(\best. \line. {
+      let ticks = trim(line);
+      if length(ticks) >= best && replace(ticks, "`", "") == ""
+      then length(ticks) + 1 else best
+    }, 3, split(text, "\n"));
+    repeat("`", width)
+  }
 
 -- A fenced code block is carried as a TextBlock whose style is "code" or
 -- "code:<lang>". Keeping the fence as a style rather than as literal backticks
@@ -489,3 +505,11 @@ pure func mdBulletListJumps() -> bool
   renderListMd(["a", "b", "c"], [], false, [], [0, 2, 1]) ==
     "- a\n    - b\n  - c\n"
 }
+
+pure func mdCodeExample(text: string) -> string
+  tests [
+    ("x", "```md\nx\n```\n\n"),
+    ("before\n```\nafter", "````md\nbefore\n```\nafter\n````\n\n"),
+    ("  ````", "`````md\n  ````\n`````\n\n")
+  ]
+{ renderBlockMd(mkText(text, "code:md", 0)) }
