@@ -850,14 +850,13 @@ pure func htmlParseDlChild(node: XmlNode) -> [Block] {
   else []
 }
 
--- Syntax highlighters often wrap <pre> in several block containers.
+-- Disclosure widgets and custom elements can wrap <pre> even when their
+-- tags are absent from the block spacing rules.
 -- Keep code-free subtrees intact so their spacing and inline runs survive.
 pure func htmlDescriptionHasPre(node: XmlNode) -> bool {
   let tag = getTag(node);
-  tag == "pre" || (htmlIsBlockTag(tag) && match findFirst(node, "pre") {
-    Some(_) => true,
-    None => false
-  })
+  tag == "pre" || (nodeKind(node) == KindElement && not htmlIsSkippedTag(tag) &&
+    any(htmlDescriptionHasPre, getChildren(node)))
 }
 
 pure func htmlDescriptionBlocks(children: [XmlNode]) -> [Block] {
@@ -899,6 +898,8 @@ pure func verifyWrappedList(html: string) -> ([string], [int], [[string]])
 
 pure func verifyDescriptionMarkdown(html: string) -> string
   tests [
+    ("<dl><dd>Before<details><summary>Example</summary><code-panel><pre><code class=language-go>x := 1\n  y := 2</code></pre></code-panel></details>After</dd></dl>",
+     "Before\n\nExample\n\n```go\nx := 1\n  y := 2\n```\n\nAfter\n\n"),
     ("<dl><dd>Before<div class=highlight><div><pre><code class=language-go>x := 1\n  y := 2</code></pre></div></div>After</dd></dl>",
      "Before\n\n```go\nx := 1\n  y := 2\n```\n\nAfter\n\n"),
     ("<dl><dd>Before <em>this</em><pre>a</pre><pre>b</pre>After</dd></dl>",
