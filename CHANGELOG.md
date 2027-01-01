@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- HTML to Markdown now preserves fenced code and its language inside disclosure widgets and custom elements in definition descriptions (#250).
 - HTML to Markdown now preserves fenced code, language hints and indentation when block containers wrap `<pre>` inside a definition description (`<dd>`) (#250).
 - HTML to Markdown now preserves code fences, language hints and indentation for `<pre>` blocks directly inside definition descriptions (`<dd>`) (#250).
 - HTML to Markdown now skips language classes containing backticks so code fences remain valid and other language hints can still apply (#250).
