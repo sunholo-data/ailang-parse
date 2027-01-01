@@ -21,7 +21,7 @@ goto find_root
 :no_root
 echo docparse: cannot locate %MAIN_AIL% above %SCRIPT_DIR% 1>&2
 echo   The wrapper needs the AILANG sources beside it. Reinstall from: 1>&2
-echo     https://ailang.sunholo.com/docparse/ 1>&2
+echo     https://www.sunholo.com/ailang-parse/ 1>&2
 exit /b 1
 :found_root
 set "DEFAULT_AI_MODEL=gemini-3.5-flash-lite"

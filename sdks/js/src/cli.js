@@ -36,7 +36,7 @@ if (cmd !== "mcp") {
   process.stderr.write("  mcp    Start MCP stdio server (for Claude Desktop, Cursor, etc.)\n\n");
   process.stderr.write("Claude Desktop config:\n");
   process.stderr.write('  { "command": "npx", "args": ["-y", "@ailang/parse", "mcp"] }\n\n');
-  process.stderr.write("More info: https://www.sunholo.com/docparse/mcp.html\n");
+  process.stderr.write("More info: https://www.sunholo.com/ailang-parse/mcp.html\n");
   process.exit(cmd === "--help" || cmd === "-h" ? 0 : 1);
 }
 
