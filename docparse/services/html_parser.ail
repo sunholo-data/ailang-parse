@@ -8,7 +8,7 @@ import std/string (length, trim, find, contains, replace, join, stringToInt, spl
 import std/list (map, flatMap, filter, concat, any, span, length as listLength)
 import std/map (lookup)
 import docparse/services/html_layout (htmlLayoutStripEnvelope, htmlLayoutFinish, htmlLayoutDiv, htmlLayoutTableBlocks, htmlLayoutOwnRows, htmlLayoutRowCells)
-import docparse/services/markdown_writer (mdInlineCode, renderBlockMd)
+import docparse/services/markdown_writer (isCodeStyle, mdInlineCode, renderBlockMd)
 import docparse/types/document (mkListNested, mkHeadingRuns, mkListRuns, mkHeading, mkList, mkText, mkTextRuns, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, LinkBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, scopedCell, mkImageFull, mkTable, mkTableFull, mkSection)
 
 -- HTML Parser — converts HTML5 to Block ADT.
@@ -372,15 +372,24 @@ pure func htmlChildrenOrText(node: XmlNode) -> [Block] {
 pure func htmlAnchorBlocks(node: XmlNode) -> [Block] {
   let href = getOrElse(getAttr(node, "href"), "");
   let inner = htmlProcessChildrenOf(node);
-  let linkText = trim(htmlDeepText(node));
-  if length(href) > 0 then
-    htmlLinkBlocks(inner, linkText, href, getOrElse(getAttr(node, "title"), ""))
-  else
-    -- No href: not really a link. Just produce inner content or text.
-    if listLength(inner) > 0 then inner
-    else if length(linkText) > 0 then [mkText(linkText, "normal", 0)]
-    else []
+  if length(href) > 0 then {
+    let title = getOrElse(getAttr(node, "title"), "");
+    -- A fence cannot be a Markdown link label. Keep the example in place
+    -- and avoid repeating its contents in the trailing link.
+    if any(htmlContainsCodeBlock, inner) then
+      concat(inner, [LinkBlock({text: "(link)", href: href, title: title})])
+    else htmlLinkBlocks(inner, trim(htmlDeepText(node)), href, title)
+  }
+  else if listLength(inner) > 0 then inner
+  else htmlTrimmedTextBlocks(node, "normal")
 }
+
+pure func htmlContainsCodeBlock(block: Block) -> bool =
+  match block {
+    TextBlock(t) => isCodeStyle(t.style),
+    SectionBlock(s) => any(htmlContainsCodeBlock, s.blocks),
+    _ => false
+  }
 
 -- Has href: the anchor is a real link. If the inner content is just text,
 -- emit a single LinkBlock carrying both the visible text and the URL. If it
@@ -902,6 +911,13 @@ pure func verifyWrappedList(html: string) -> ([string], [int], [[string]])
 
 pure func verifyEmbeddedPreMarkdown(html: string) -> string
   tests [
+    ("<a href='/example'><pre><code class=language-go>x := 1\n  y := 2</code></pre></a>",
+     "```go\nx := 1\n  y := 2\n```\n\n[(link)](/example)\n\n"),
+    ("<a href='/example'>Example<div><pre>  a</pre></div>Result</a>",
+     "Example\n\n```\n  a\n```\n\nResult\n\n[(link)](/example)\n\n"),
+    ("<a href='/example'><section><pre>  a</pre></section></a>",
+     "```\n  a\n```\n\n[(link)](/example)\n\n"),
+    ("<a href='/example'>Read <strong>this</strong></a>", "[Read **this**](/example)\n\n"),
     ("<dl><dt>Signature<pre><code class=language-go>func f() {\n  return\n}</code></pre>Example</dt><dd>Returns immediately</dd></dl>",
      "Signature\n\n```go\nfunc f() {\n  return\n}\n```\n\nExample\n\nReturns immediately\n\n"),
     ("<dl><div><dt>Example</dt><dd>Before<pre><code class=language-go>x := 1\n  y := 2</code></pre>After</dd></div><div><dt>Result</dt><dd>OK</dd></div></dl>",

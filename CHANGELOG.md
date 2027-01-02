@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- HTML to Markdown now preserves fenced code, language hints and indentation inside links. The destination follows the example as a separate link so the code appears once (#250).
 - HTML to Markdown now preserves fenced code, language hints and indentation inside definition terms (`<dt>`) (#250).
 - XLSX generation now preserves explicit header-row hyperlinks, internal workbook destinations (`#Sheet!A1`, `#NamedDestination` via OOXML `location`), external `#fragment` targets, and relative URI links on round-trip without auto-linking plain URL strings in headers.
 - HTML to Markdown now retains terms, descriptions and fenced code examples in definition lists grouped with `<div>` (#250).
