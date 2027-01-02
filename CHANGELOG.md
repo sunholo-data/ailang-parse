@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- HTML to Markdown preserves fenced code, language hints and indentation inside figure captions (#250).
 - The sign-in window's terms and privacy links, and the "More info" links in the Python, JavaScript and Go tools, point at pages that exist. `llms-full.txt` gives the current approval address, `app.docparse.sunholo.com`.
 - HTML to Markdown now preserves fenced code and its language inside disclosure widgets and custom elements in definition descriptions (#250).
 - HTML to Markdown now preserves fenced code, language hints and indentation when block containers wrap `<pre>` inside a definition description (`<dd>`) (#250).
