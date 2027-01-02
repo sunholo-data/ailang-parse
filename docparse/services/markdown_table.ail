@@ -1,10 +1,11 @@
 module docparse/services/markdown_table
 
-import std/string (trim, length, startsWith, endsWith, substring, find, charAt, foldChars, join, replace, stringToInt)
+import std/string (trim, length, startsWith, endsWith, substring, find, charAt, foldChars, join, replace, split, stringToInt)
 import std/list (map, concat, reverse, length as listLength)
 import std/option (Some, None)
-import docparse/types/document (Block, TableCell, simpleCell, mergedCell, simpleCellRuns, spanCellRuns, mkTable)
-import docparse/services/markdown_inline (mdInlineRuns)
+import docparse/types/document (Block, TableBlock, TableCell, plainRun, simpleCell, mergedCell, simpleCellRuns, spanCellRuns, mkTable)
+import docparse/services/markdown_inline (mdCellInlineRuns)
+import docparse/services/markdown_writer (renderBlockMd)
 
 -- GFM table rows -> TableBlock: cell splitting (escaped pipes), separator and
 -- alignment rows, colspan/merged markers from markdown_writer, and fitting
@@ -43,7 +44,7 @@ pure func mdCellFromText(s: string) -> TableCell {
   if endsWith(t, "{merged}") then mergedCell()
   else {
     let idx = find(t, "{colspan=");
-    if idx < 0 || not endsWith(t, "}") then simpleCellRuns(t, mdInlineRuns(t))
+    if idx < 0 || not endsWith(t, "}") then simpleCellRuns(t, mdCellInlineRuns(t))
     else {
       let text = trim(substring(t, 0, idx));
       let digits = substring(t, idx + 9, length(t) - 1);
@@ -51,8 +52,8 @@ pure func mdCellFromText(s: string) -> TableCell {
         -- Clamped: the span sets the table's width, so an absurd or hostile
         -- value ({colspan=99}) padded every data row out to match it. No real
         -- table has more columns than this.
-        Some(n) => if n > 1 && n <= 64 then spanCellRuns(text, n, mdInlineRuns(text)) else simpleCellRuns(text, mdInlineRuns(text)),
-        None => simpleCellRuns(t, mdInlineRuns(t))
+        Some(n) => if n > 1 && n <= 64 then spanCellRuns(text, n, mdCellInlineRuns(text)) else simpleCellRuns(text, mdCellInlineRuns(text)),
+        None => simpleCellRuns(t, mdCellInlineRuns(t))
       }
     }
   }
@@ -198,4 +199,57 @@ pure func mdCellStep(st: MdCellState, c: string) -> MdCellState =
 pure func mdCellFlush(st: MdCellState) -> MdCellState {
   let trailing = if st.esc then "\\" :: st.buf else st.buf;
   { st | cells: join("", reverse(trailing)) :: st.cells, buf: [], esc: false }
+}
+
+-- Round-trip table cells with links through markdown_writer and back.
+pure func mdRoundtripCellLinks(label: string, href: string, span: int) -> (int, [(string, string)])
+  tests [
+    (("Read the guide", "https://guide.example/?x=1&y=2", 1), (1, [("Read the guide", "https://guide.example/?x=1&y=2")])),
+    (("", "mailto:help@example.org", 1), (1, [("", "mailto:help@example.org")])),
+    (("Other tab", "#'Other tab'!B9", 1), (1, [("Other tab", "#'Other tab'!B9")])),
+    (("Merged label", "https://merged.example/", 2), (2, [("Merged label", "https://merged.example/")])),
+    (("A | B", "https://example.com/a|b", 1), (1, [("A | B", "https://example.com/a|b")])),
+    (("Docs [v2](x)", "https://example.com/a)b", 1), (1, [("Docs [v2](x)", "https://example.com/a)b")])),
+    (("C:\\dir", "..\\rel.xlsx", 1), (1, [("C:\\dir", "..\\rel.xlsx")])),
+    (("Line 1\nLine 2", "https://example.com/ml", 1), (1, [("Line 1\nLine 2", "https://example.com/ml")])),
+    (("https://plain.example/", "", 1), (1, [("https://plain.example/", "")]))
+  ]
+{
+  let cell = if length(href) == 0 then
+      (if span > 1 then spanCellRuns(label, span, []) else simpleCell(label))
+    else {
+      let run = { plainRun(label) | href: href };
+      if span > 1 then spanCellRuns(label, span, [run]) else simpleCellRuns(label, [run])
+    };
+  let headers = if span > 1 then [cell, mergedCell()] else [cell];
+  let md = renderBlockMd(mkTable([], headers));
+  let firstLine = match split(md, "\n") { l :: _ => l, [] => "" };
+  match mdTableBlock(mdParseTableRow(firstLine), [], []) {
+    TableBlock(t) => match t.headers {
+      c :: _ => (c.colSpan, map(\r. (r.text, r.href), c.runs)),
+      [] => (0, [])
+    },
+    _ => (0, [])
+  }
+}
+
+-- Mixed inline runs inside a linked table cell (plain + bold link + second link).
+pure func mdRoundtripMixedCellLinks() -> [(string, bool, string)]
+  tests [((), [("See ", false, ""), ("docs", true, "https://example.com/docs"), (" and ", false, ""), ("tab", false, "#'Other tab'!A1")])]
+{
+  let runs = [
+    plainRun("See "),
+    { plainRun("docs") | bold: true, href: "https://example.com/docs" },
+    plainRun(" and "),
+    { plainRun("tab") | href: "#'Other tab'!A1" }
+  ];
+  let md = renderBlockMd(mkTable([], [simpleCellRuns("See docs and tab", runs)]));
+  let firstLine = match split(md, "\n") { l :: _ => l, [] => "" };
+  match mdTableBlock(mdParseTableRow(firstLine), [], []) {
+    TableBlock(t) => match t.headers {
+      c :: _ => map(\r. (r.text, r.bold, r.href), c.runs),
+      [] => []
+    },
+    _ => []
+  }
 }
