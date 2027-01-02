@@ -252,8 +252,9 @@ pure func htmlProcessElement(node: XmlNode) -> [Block] {
   -- caption stays paired with the image instead of floating away.
   else if tag == "figure" then htmlSectionBlocks(node, "figure")
 
-  -- Keep caption text recognisable on either side of a code example.
-  else if tag == "figcaption" then htmlSplitPreBlocks(getChildren(node), tag)
+  -- Like captions, edits can contain both inline prose and entire code blocks.
+  else if tag == "figcaption" || tag == "ins" || tag == "del" then
+    htmlSplitPreBlocks(getChildren(node), tag)
 
   -- <address>: contact info / authorship block. Treated as its own
   -- semantic section so it can be surfaced separately from body text.
@@ -868,13 +869,14 @@ pure func htmlHasPre(node: XmlNode) -> bool {
     any(htmlHasPre, getChildren(node)))
 }
 
--- Split only around preformatted blocks, retaining the surrounding caption
--- or definition style on each contiguous group of siblings.
+-- Split only around preformatted blocks, retaining the surrounding text
+-- style on each contiguous group of siblings.
 pure func htmlSplitPreBlocks(children: [XmlNode], tag: string) -> [Block] {
   let (inline, rest) = span(\child. not htmlHasPre(child), children);
   let fragment = xmlElement(tag, [], inline);
   let words = if tag == "figcaption" then htmlTrimmedTextBlocks(fragment, "caption")
-              else htmlDefinitionText(fragment);
+              else if tag == "dt" || tag == "dd" then htmlDefinitionText(fragment)
+              else htmlTrimmedTextBlocks(fragment, "normal");
   match rest {
     [] => words,
     child :: tail => {
@@ -911,6 +913,10 @@ pure func verifyWrappedList(html: string) -> ([string], [int], [[string]])
 
 pure func verifyEmbeddedPreMarkdown(html: string) -> string
   tests [
+    ("<ins>Keep <strong>this</strong> together</ins>", "Keep **this** together\n\n"),
+    ("<ins>New<pre><code class=language-go>x := 1\n  y := 2</code></pre>End</ins>",
+     "New\n\n```go\nx := 1\n  y := 2\n```\n\nEnd\n\n"),
+    ("<del><div><pre>  old</pre></div></del>", "```\n  old\n```\n\n"),
     ("<a href='/example'><pre><code class=language-go>x := 1\n  y := 2</code></pre></a>",
      "```go\nx := 1\n  y := 2\n```\n\n[(link)](/example)\n\n"),
     ("<a href='/example'>Example<div><pre>  a</pre></div>Result</a>",
