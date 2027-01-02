@@ -30,7 +30,8 @@ import docparse/services/sheet_values (sheetLegalName, sheetUniqueNames, sheetCo
 -- numbers is written as numbers, of ISO dates (YYYY-MM-DD) as dates with a
 -- yyyy-mm-dd format; one cell that is neither keeps the column text. A table's
 -- header row is bold and frozen, columns are sized to their content, and a
--- cell that is or carries an http(s)/mailto link becomes a hyperlink.
+-- cell with an explicit link (external, relative, or internal `#...` destination)
+-- or a data cell holding a bare http(s)/mailto URL becomes a hyperlink.
 --
 -- XLSX structure:
 --   [Content_Types].xml
@@ -40,7 +41,7 @@ import docparse/services/sheet_values (sheetLegalName, sheetUniqueNames, sheetCo
 --   xl/styles.xml
 --   xl/sharedStrings.xml
 --   xl/worksheets/sheet1.xml ... sheetN.xml
---   xl/worksheets/_rels/sheetK.xml.rels     (sheets with pictures only)
+--   xl/worksheets/_rels/sheetK.xml.rels     (sheets with pictures, comments, or external links)
 --   xl/drawings/drawingK.xml                (sheets with pictures only)
 --   xl/drawings/_rels/drawingK.xml.rels
 --   xl/media/imageK_J.ext                   (embedded pictures, binary)
@@ -531,7 +532,7 @@ pure func xlsxBlockToText(block: Block) -> string =
     -- A link a spreadsheet can open becomes a hyperlink cell showing the
     -- text; any other link keeps its target visible beside the text.
     LinkBlock(l) =>
-      if length(sheetLinkTarget(l.href, "")) == 0 then "${l.text} (${l.href})"
+      if not xlsxHasLink(xlsxParseCarriedHref(l.href)) then "${l.text} (${l.href})"
       else if length(l.text) > 0 then l.text else l.href,
     CommentBlock(c) => commentText(c.author, c.text, c.anchorText, c.anchored),
     _ => ""
@@ -728,7 +729,8 @@ pure func xlsxSheetXml(s: XlsxSheet, stringIndex: Map[string, int]) -> string = 
   let hasComments = listLength(s.comments) > 0;
   let links = xlsxSheetLinks(s);
   let hasLinks = listLength(links) > 0;
-  let ns = if hasPics || hasComments || hasLinks
+  let hasExternalLinks = any(\l. length(l.target) > 0, links);
+  let ns = if hasPics || hasComments || hasExternalLinks
     then " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"" else "";
   let views = if s.header && listLength(s.rows) > 1 then xlsxFrozenHeader() else "";
   let fmt = if hasPics || hasComments then "<sheetFormatPr defaultRowHeight=\"15\"/>" else "";
@@ -775,11 +777,11 @@ pure func xlsxCellsToXml(cells: [string], links: [string], kinds: [string], ctx:
       let cellRef = "${xlsxColLetter(colIdx)}${intToStr(rowIdx)}";
       let carried = match links { l :: _ => l, [] => "" };
       let isHeader = ctx.header && rowIdx == 1;
-      let target = if isHeader then "" else sheetLinkTarget(carried, cell);
+      let link = xlsxResolveCellLink(carried, cell, isHeader);
       let kind = match kinds { k :: _ => k, [] => "s" };
       let linksRest = match links { _ :: ls => ls, [] => [] };
       let kindsRest = match kinds { _ :: ks => ks, [] => [] };
-      "${xlsxCellXml(cell, cellRef, kind, isHeader, length(target) > 0, ctx.stringIndex)}${xlsxCellsToXml(rest, linksRest, kindsRest, ctx, rowIdx, colIdx + 1)}"
+      "${xlsxCellXml(cell, cellRef, kind, isHeader, xlsxHasLink(link), ctx.stringIndex)}${xlsxCellsToXml(rest, linksRest, kindsRest, ctx, rowIdx, colIdx + 1)}"
     }
   }
 
@@ -806,12 +808,85 @@ pure func xlsxLinkXf() -> int = 3
 
 -- === Hyperlinks (ECMA-376 §18.3.1.47) =====================================
 --
--- A link cell is listed in the sheet's <hyperlinks> by cell reference, and
--- its target is an external relationship of the sheet, rIdLinkN in order.
+-- External and relative targets become sheet relationships (rIdLinkN in
+-- order) with an optional `location` fragment; internal workbook destinations
+-- (`#Sheet2!A1`, `#NamedDestination`) use `location` alone with no rel entry.
 
-type XlsxCellLink = { ref: string, target: string }
+type XlsxLinkTarget = { target: string, location: string }
 
--- Every hyperlink of a sheet, row by row (header cells are never links)
+type XlsxCellLink = { ref: string, target: string, location: string }
+
+pure func xlsxNoLink() -> XlsxLinkTarget = { target: "", location: "" }
+
+pure func xlsxHasLink(t: XlsxLinkTarget) -> bool =
+  length(t.target) > 0 || length(t.location) > 0
+
+-- Resolve a cell's hyperlink: explicit carried targets are preserved on both
+-- header and data rows (including internal `#...` destinations, `#fragment`
+-- anchors, and relative URIs). Bare http(s)/mailto URLs in cell text are
+-- auto-linked only on non-header rows so plain URL strings in headers stay text.
+pure func xlsxResolveCellLink(carried: string, cell: string, isHeader: bool) -> XlsxLinkTarget {
+  let explicit = xlsxParseCarriedHref(carried);
+  if xlsxHasLink(explicit) then explicit
+  else if isHeader then xlsxNoLink()
+  else {
+    let auto = sheetLinkTarget("", cell);
+    if length(auto) > 0 then xlsxSplitExternalHref(auto) else xlsxNoLink()
+  }
+}
+
+-- Parse an explicit carried href into (external target, location).
+-- Rejects empty targets, control whitespace, values over Excel's 2079-char
+-- limit, and non-http(s)/mailto URI schemes (e.g. javascript:, data:).
+pure func xlsxParseCarriedHref(raw: string) -> XlsxLinkTarget {
+  let s = trim(raw);
+  let n = length(s);
+  if n == 0 || n > 2079 || contains(s, "\n") || contains(s, "\r") || contains(s, "\t") then xlsxNoLink()
+  else if startsWith(s, "#") then {
+    let loc = substring(s, 1, n);
+    if length(loc) > 0 then { target: "", location: loc } else xlsxNoLink()
+  }
+  else {
+    let parts = xlsxSplitExternalHref(s);
+    if xlsxIsValidExternalTarget(parts.target) then parts else xlsxNoLink()
+  }
+}
+
+-- Split an external/relative href on its first `#` into (target, location).
+pure func xlsxSplitExternalHref(s: string) -> XlsxLinkTarget {
+  let hash = find(s, "#");
+  if hash < 0 then { target: s, location: "" }
+  else {
+    let base = substring(s, 0, hash);
+    let loc = substring(s, hash + 1, length(s));
+    { target: base, location: loc }
+  }
+}
+
+pure func xlsxIsValidExternalTarget(base: string) -> bool {
+  let n = length(base);
+  if n == 0 || contains(base, " ") then false
+  else {
+    let lower = toLower(base);
+    if startsWith(lower, "https://") then n > 8
+    else if startsWith(lower, "http://") then n > 7
+    else if startsWith(lower, "mailto:") then n > 7
+    else xlsxIsRelativeUri(base)
+  }
+}
+
+-- RFC 3986 §4.2 relative reference: no scheme colon before `/` or `?`.
+pure func xlsxIsRelativeUri(base: string) -> bool {
+  let colon = find(base, ":");
+  if colon < 0 then true
+  else {
+    let slash = find(base, "/");
+    let query = find(base, "?");
+    (slash >= 0 && slash < colon) || (query >= 0 && query < colon)
+  }
+}
+
+-- Every hyperlink of a sheet, row by row.
 pure func xlsxSheetLinks(s: XlsxSheet) -> [XlsxCellLink] =
   xlsxRowLinks(s.rows, s.links, s.header, 1)
 
@@ -821,44 +896,56 @@ pure func xlsxRowLinks(rows: [[string]], links: [[string]], header: bool, rowIdx
     row :: rest => {
       let linkRow = match links { l :: _ => l, [] => [] };
       let linksRest = match links { _ :: ls => ls, [] => [] };
-      let here = if header && rowIdx == 1 then [] else xlsxCellLinks(row, linkRow, rowIdx, 1);
+      let here = xlsxCellLinks(row, linkRow, header && rowIdx == 1, rowIdx, 1);
       concat(here, xlsxRowLinks(rest, linksRest, header, rowIdx + 1))
     }
   }
 
-pure func xlsxCellLinks(cells: [string], links: [string], rowIdx: int, colIdx: int) -> [XlsxCellLink] =
+pure func xlsxCellLinks(cells: [string], links: [string], isHeader: bool, rowIdx: int, colIdx: int) -> [XlsxCellLink] =
   match cells {
     [] => [],
     cell :: rest => {
-      let target = sheetLinkTarget(match links { l :: _ => l, [] => "" }, cell);
+      let carried = match links { l :: _ => l, [] => "" };
+      let resolved = xlsxResolveCellLink(carried, cell, isHeader);
       let linksRest = match links { _ :: ls => ls, [] => [] };
-      let more = xlsxCellLinks(rest, linksRest, rowIdx, colIdx + 1);
-      if length(target) > 0 then {ref: "${xlsxColLetter(colIdx)}${intToStr(rowIdx)}", target: target} :: more else more
+      let more = xlsxCellLinks(rest, linksRest, isHeader, rowIdx, colIdx + 1);
+      if xlsxHasLink(resolved)
+      then {ref: "${xlsxColLetter(colIdx)}${intToStr(rowIdx)}", target: resolved.target, location: resolved.location} :: more
+      else more
     }
   }
 
 pure func xlsxHyperlinkTags(links: [XlsxCellLink], n: int) -> string =
   match links {
     [] => "",
-    l :: rest => "<hyperlink ref=\"${l.ref}\" r:id=\"rIdLink${intToStr(n)}\"/>${xlsxHyperlinkTags(rest, n + 1)}"
+    l :: rest =>
+      if length(l.target) > 0 then {
+        let loc = if length(l.location) > 0 then " location=\"${xmlEscape(l.location)}\"" else "";
+        "<hyperlink ref=\"${l.ref}\" r:id=\"rIdLink${intToStr(n)}\"${loc}/>${xlsxHyperlinkTags(rest, n + 1)}"
+      }
+      else "<hyperlink ref=\"${l.ref}\" location=\"${xmlEscape(l.location)}\"/>${xlsxHyperlinkTags(rest, n)}"
   }
 
 pure func xlsxHyperlinkRels(links: [XlsxCellLink], n: int) -> string =
   match links {
     [] => "",
-    l :: rest => "<Relationship Id=\"rIdLink${intToStr(n)}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"${xmlEscape(l.target)}\" TargetMode=\"External\"/>${xlsxHyperlinkRels(rest, n + 1)}"
+    l :: rest =>
+      if length(l.target) > 0 then
+        "<Relationship Id=\"rIdLink${intToStr(n)}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"${xmlEscape(l.target)}\" TargetMode=\"External\"/>${xlsxHyperlinkRels(rest, n + 1)}"
+      else xlsxHyperlinkRels(rest, n)
   }
 
 -- One rels part per sheet that needs one: its drawing (rId1), its comment
--- parts, and its hyperlink targets. Pictures, comments and links all hang off
--- the same part, so it is written once here.
+-- parts, and its external hyperlink targets. Pictures, comments and external
+-- links all hang off the same part, so it is written once here.
 pure func xlsxSheetRelsParts(sheets: [XlsxSheet], k: int) -> [{name: string, content: string}] =
   match sheets {
     [] => [],
     s :: rest => {
       let links = xlsxSheetLinks(s);
+      let hasExternalLinks = any(\l. length(l.target) > 0, links);
       let more = xlsxSheetRelsParts(rest, k + 1);
-      if listLength(s.pics) == 0 && listLength(s.comments) == 0 && listLength(links) == 0 then more
+      if listLength(s.pics) == 0 && listLength(s.comments) == 0 && not hasExternalLinks then more
       else {name: "xl/worksheets/_rels/sheet${intToStr(k)}.xml.rels", content: xlsxSheetRelsXml(s, links, k)} :: more
     }
   }
@@ -1386,4 +1473,73 @@ export pure func testXlsxNoSheetMarkerBackwardsCompat() -> bool
     _ => false
   };
   headedOk && plainOk
+}
+
+pure func xlsxParseCarriedHrefView(raw: string) -> string
+  tests [
+    ("https://guide.example/?x=1&y=2", "https://guide.example/?x=1&y=2|"),
+    ("https://resource.example/manual#Part2", "https://resource.example/manual|Part2"),
+    ("#'Other tab'!B9", "|'Other tab'!B9"),
+    ("#NamedDestination", "|NamedDestination"),
+    ("../relative.xlsx", "../relative.xlsx|"),
+    ("docs/guide.pdf#Page2", "docs/guide.pdf|Page2"),
+    ("mailto:help@example.org", "mailto:help@example.org|"),
+    ("javascript:alert(1)", "|"),
+    ("data:text/html,hi", "|"),
+    ("#", "|"),
+    ("", "|")
+  ]
+{
+  let parsed = xlsxParseCarriedHref(raw);
+  "${parsed.target}|${parsed.location}"
+}
+
+export pure func testXlsxHyperlinkHeaderAndInternal() -> bool
+  tests [((), true)]
+{
+  let sheet = {
+    name: "Contacts",
+    rows: [
+      ["https://plain.example/", "Guide", "Other tab", "Manual"],
+      ["https://auto.example/", "", "", ""]
+    ],
+    links: [
+      ["", "https://guide.example/", "#'Other tab'!B9", "https://resource.example/manual#Part2"],
+      ["", "../relative.xlsx", "", ""]
+    ],
+    header: true,
+    pics: [],
+    comments: []
+  };
+  let xml = xlsxSheetXml(sheet, emptyMap());
+  let rels = xlsxSheetRelsParts([sheet], 1);
+  let relXml = match rels { [r] => r.content, _ => "" };
+  not contains(xml, "ref=\"A1\"")
+    && contains(xml, "<hyperlink ref=\"B1\" r:id=\"rIdLink1\"/>")
+    && contains(xml, "<hyperlink ref=\"C1\" location=\"${xmlEscape("'Other tab'!B9")}\"/>")
+    && contains(xml, "<hyperlink ref=\"D1\" r:id=\"rIdLink2\" location=\"Part2\"/>")
+    && contains(xml, "<hyperlink ref=\"A2\" r:id=\"rIdLink3\"/>")
+    && contains(xml, "<hyperlink ref=\"B2\" r:id=\"rIdLink4\"/>")
+    && contains(relXml, "Id=\"rIdLink1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://guide.example/\" TargetMode=\"External\"")
+    && contains(relXml, "Id=\"rIdLink2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://resource.example/manual\" TargetMode=\"External\"")
+    && contains(relXml, "Id=\"rIdLink3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://auto.example/\" TargetMode=\"External\"")
+    && contains(relXml, "Id=\"rIdLink4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"../relative.xlsx\" TargetMode=\"External\"")
+    && not contains(relXml, "rIdLink5")
+}
+
+export pure func testXlsxInternalOnlyLinksNeedNoRels() -> bool
+  tests [((), true)]
+{
+  let sheet = {
+    name: "TOC",
+    rows: [["Jump"]],
+    links: [["#Summary!A1"]],
+    header: true,
+    pics: [],
+    comments: []
+  };
+  let xml = xlsxSheetXml(sheet, emptyMap());
+  contains(xml, "<hyperlink ref=\"A1\" location=\"Summary!A1\"/>")
+    && not contains(xml, "xmlns:r")
+    && listLength(xlsxSheetRelsParts([sheet], 1)) == 0
 }

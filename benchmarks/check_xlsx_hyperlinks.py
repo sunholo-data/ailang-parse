@@ -105,10 +105,10 @@ def actual(blocks):
     return sorted(links, key=lambda x: (x['sheet'], x['row'], x['col'])), shapes
 
 
-def parse(source, out, convert=False):
+def parse(source, out, convert=None):
     cmd = [str(ROOT / 'bin/docparse'), str(source)]
     if convert:
-        cmd += ['--convert', str(out / 'links.html')]
+        cmd += ['--convert', str(convert)]
     run = subprocess.run(cmd, cwd=ROOT, env={**os.environ, 'DOCPARSE_OUTPUT_DIR': str(out), 'AILANG_NO_TRACE': '1'},
                          capture_output=True, text=True, timeout=120)
     if run.returncode:
@@ -167,6 +167,48 @@ def check_bounds(out):
     assert any('hyperlink A5001: kept 0 of 1' in w for w in doc['warnings'])
 
 
+def check_xlsx_generation(out):
+    want = expectations()
+    generated = out / 'roundtrip.xlsx'
+    parse(SOURCE, out, convert=generated)
+    # Inspect generated OOXML parts directly: every r:id must match a hyperlink
+    # relationship 1-to-1, and internal destinations must use location only.
+    with zipfile.ZipFile(generated) as z:
+        names = set(z.namelist())
+        for part in (1, 2):
+            sheet = ET.fromstring(z.read(f'xl/worksheets/sheet{part}.xml'))
+            rels_path = f'xl/worksheets/_rels/sheet{part}.xml.rels'
+            rels = {}
+            if rels_path in names:
+                rels = {n.get('Id'): n for n in ET.fromstring(z.read(rels_path))
+                        if n.get('Type', '').endswith('/hyperlink')}
+            used_rids = set()
+            for link in sheet.findall(f'{S}hyperlinks/{S}hyperlink'):
+                rid = link.get(R + 'id')
+                loc = link.get('location', '')
+                if rid:
+                    assert rid in rels, f'sheet{part}: dangling hyperlink r:id {rid}'
+                    assert rels[rid].get('TargetMode') == 'External', (part, rid)
+                    used_rids.add(rid)
+                else:
+                    assert loc, f'sheet{part}: hyperlink without r:id or location'
+            assert used_rids == set(rels.keys()), f'sheet{part}: unused rels {set(rels.keys()) - used_rids}'
+        # Spot-check internal destination and external+fragment splitting on sheet1
+        s1 = ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
+        s1_links = {n.get('ref'): n for n in s1.findall(f'{S}hyperlinks/{S}hyperlink')}
+        assert s1_links.get('D1') is not None and s1_links['D1'].get(R + 'id') is None
+        assert s1_links['D1'].get('location') == "'Other tab'!B9"
+        assert s1_links.get('E1') is not None and s1_links['E1'].get(R + 'id') is not None
+        assert s1_links['E1'].get('location') == 'Part2'
+    # Parse the generated workbook back and verify every target survives at its
+    # exact sheet name and retained (row, col), with no invented links or warnings.
+    roundtrip = parse(generated, out)
+    links, shapes = actual(roundtrip['document']['blocks'])
+    assert links == want['links'], f'generated XLSX cell links differ: got {links}, expected {want["links"]}'
+    assert shapes == want['shapes'], f'generated XLSX shape differs: got {shapes}, expected {want["shapes"]}'
+    assert roundtrip['warnings'] == [], f'unexpected warnings on generated XLSX: {roundtrip["warnings"]}'
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--expect-json', action='store_true')
@@ -180,13 +222,14 @@ def main():
         return
     with tempfile.TemporaryDirectory(prefix='xlsx-links-') as temp:
         out = Path(temp)
-        result = parse(SOURCE, out, convert=True)
+        result = parse(SOURCE, out, convert=out / 'links.html')
         check(result)
         html = Anchors()
         html.feed((out / 'links.html').read_text())
         assert Counter(html.links) == Counter(link['href'] for link in expectations()['links'])
+        check_xlsx_generation(out)
         check_bounds(out)
-    print('OK XLSX: 11 source-derived cell targets, HTML targets, sparse rows, ranges and metadata/row limits')
+    print('OK XLSX: 11 source-derived cell targets, HTML & XLSX generation roundtrip, sparse rows, ranges and metadata/row limits')
 
 
 if __name__ == '__main__':
