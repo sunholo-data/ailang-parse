@@ -252,9 +252,8 @@ pure func htmlProcessElement(node: XmlNode) -> [Block] {
   -- caption stays paired with the image instead of floating away.
   else if tag == "figure" then htmlSectionBlocks(node, "figure")
 
-  -- <figcaption>: the caption inside a <figure>. Promoted to a small
-  -- TextBlock with the "caption" style so consumers can recognise it.
-  else if tag == "figcaption" then htmlTrimmedTextBlocks(node, "caption")
+  -- Keep caption text recognisable on either side of a code example.
+  else if tag == "figcaption" then htmlSplitPreBlocks(getChildren(node), tag)
 
   -- <address>: contact info / authorship block. Treated as its own
   -- semantic section so it can be surfaced separately from body text.
@@ -845,7 +844,7 @@ pure func htmlParseDl(dl: XmlNode) -> [Block] =
 
 pure func htmlParseDlChild(node: XmlNode) -> [Block] {
   let tag = getTag(node);
-  if tag == "dd" then htmlDescriptionBlocks(getChildren(node))
+  if tag == "dd" then htmlSplitPreBlocks(getChildren(node), tag)
   else if tag == "dt" then htmlDefinitionText(node)
   else []
 }
@@ -853,21 +852,25 @@ pure func htmlParseDlChild(node: XmlNode) -> [Block] {
 -- Disclosure widgets and custom elements can wrap <pre> even when their
 -- tags are absent from the block spacing rules.
 -- Keep code-free subtrees intact so their spacing and inline runs survive.
-pure func htmlDescriptionHasPre(node: XmlNode) -> bool {
+pure func htmlHasPre(node: XmlNode) -> bool {
   let tag = getTag(node);
   tag == "pre" || (nodeKind(node) == KindElement && not htmlIsSkippedTag(tag) &&
-    any(htmlDescriptionHasPre, getChildren(node)))
+    any(htmlHasPre, getChildren(node)))
 }
 
-pure func htmlDescriptionBlocks(children: [XmlNode]) -> [Block] {
-  let (inline, rest) = span(\child. not htmlDescriptionHasPre(child), children);
-  let words = htmlDefinitionText(xmlElement("dd", [], inline));
+-- Split only around preformatted blocks, retaining the surrounding caption
+-- or definition style on each contiguous group of siblings.
+pure func htmlSplitPreBlocks(children: [XmlNode], tag: string) -> [Block] {
+  let (inline, rest) = span(\child. not htmlHasPre(child), children);
+  let fragment = xmlElement(tag, [], inline);
+  let words = if tag == "figcaption" then htmlTrimmedTextBlocks(fragment, "caption")
+              else htmlDefinitionText(fragment);
   match rest {
     [] => words,
     child :: tail => {
       let blocks = if getTag(child) == "pre" then htmlPreBlocks(child)
-                   else htmlDescriptionBlocks(getChildren(child));
-      concat(words, concat(blocks, htmlDescriptionBlocks(tail)))
+                   else htmlSplitPreBlocks(getChildren(child), tag);
+      concat(words, concat(blocks, htmlSplitPreBlocks(tail, tag)))
     }
   }
 }
@@ -896,8 +899,10 @@ pure func verifyWrappedList(html: string) -> ([string], [int], [[string]])
   }
 }
 
-pure func verifyDescriptionMarkdown(html: string) -> string
+pure func verifyEmbeddedPreMarkdown(html: string) -> string
   tests [
+    ("<figure><figcaption>Before<div><pre><code class=language-go>x := 1\n  y := 2</code></pre></div>After</figcaption></figure>",
+     "Before\n\n```go\nx := 1\n  y := 2\n```\n\nAfter\n\n"),
     ("<dl><dd>Before<details><summary>Example</summary><code-panel><pre><code class=language-go>x := 1\n  y := 2</code></pre></code-panel></details>After</dd></dl>",
      "Before\n\nExample\n\n```go\nx := 1\n  y := 2\n```\n\nAfter\n\n"),
     ("<dl><dd>Before<div class=highlight><div><pre><code class=language-go>x := 1\n  y := 2</code></pre></div></div>After</dd></dl>",
@@ -909,6 +914,8 @@ pure func verifyDescriptionMarkdown(html: string) -> string
 
 pure func verifyPreCode(html: string) -> [Block]
   tests [
+    ("<figure><figcaption>Example<pre>  a</pre>Result</figcaption></figure>",
+     [mkSection("figure", [mkText("Example", "caption", 0), mkText("  a", "code", 0), mkText("Result", "caption", 0)])]),
     ("<dl><dt>Example</dt><dd><pre><code class=language-go>x := 1\n  y := 2</code></pre></dd></dl>",
      [mkText("Example", "dt", 0), mkText("x := 1\n  y := 2", "code:go", 0)]),
     ("<pre><code class=\"language-go`\">x</code></pre>", [mkText("x", "code", 0)]),
