@@ -88,14 +88,22 @@ pure func mdAtomChar() -> string = "\u{E010}"
 
 type MdAtoms = { masked: string, atoms: [InlineRun] }
 
-export pure func mdInlineRuns(s: string) -> [InlineRun] {
+export pure func mdInlineRuns(s: string) -> [InlineRun] =
+  mdInlineRunsOpts(s, false)
+
+-- Table-cell inline parsing preserves empty link labels (`[](href)`) so blank
+-- linked spreadsheet cells round-trip without inventing label text.
+export pure func mdCellInlineRuns(s: string) -> [InlineRun] =
+  mdInlineRunsOpts(s, true)
+
+pure func mdInlineRunsOpts(s: string, keepEmptyLink: bool) -> [InlineRun] {
   -- Prose with no marker character at all is the common case, and `contains`
   -- is a native scan where everything below allocates.
   if not mdHasMarker(s) then [plainRun(s)]
   else if contains(s, mdAtomChar()) || contains(s, "\u{E000}")
   then [plainRun(s)]   -- sentinels already present: refuse to guess
   else {
-    let lifted = mdExtractAtoms(s);
+    let lifted = mdExtractAtoms(s, keepEmptyLink);
     let skeleton = mdEmphRuns(lifted.masked, 0);
     map(mdUnmaskRun, mdSpliceAtoms(skeleton, lifted.atoms))
   }
@@ -119,6 +127,18 @@ pure func mdEscapePairs() -> [(string, string)] = [
 
 pure func mdMaskEscapes(s: string) -> string = replaceMany(s, mdEscapePairs())
 
+pure func mdMaskAngleHref(s: string) -> string = replaceMany(s, [
+  ("\\\\", "\u{E000}"),
+  ("\\<", "\u{E007}"),
+  ("\\>", "\u{E008}"),
+  ("\\*", "\u{E001}"),
+  ("\\_", "\u{E002}"),
+  ("\\`", "\u{E003}"),
+  ("\\~", "\u{E004}"),
+  ("\\[", "\u{E005}"),
+  ("\\]", "\u{E006}")
+])
+
 pure func mdUnmaskEscapes(s: string) -> string = replaceMany(s, [
   ("\u{E000}", "\\"),
   ("\u{E001}", "*"),
@@ -126,7 +146,9 @@ pure func mdUnmaskEscapes(s: string) -> string = replaceMany(s, [
   ("\u{E003}", "`"),
   ("\u{E004}", "~"),
   ("\u{E005}", "["),
-  ("\u{E006}", "]")
+  ("\u{E006}", "]"),
+  ("\u{E007}", "<"),
+  ("\u{E008}", ">")
 ])
 
 pure func mdUnmaskRun(r: InlineRun) -> InlineRun =
@@ -138,7 +160,8 @@ pure func mdUnmaskRun(r: InlineRun) -> InlineRun =
 -- Escapes are masked in the same left-to-right pass rather than globally
 -- beforehand so backslashes inside code spans stay literal (CommonMark §6.1).
 
-pure func mdExtractAtoms(s: string) -> MdAtoms = mdExtractLoop(s, "", [])
+pure func mdExtractAtoms(s: string, keepEmptyLink: bool) -> MdAtoms =
+  mdExtractLoop(s, "", [], keepEmptyLink)
 
 pure func mdEarliestPos(a: int, b: int) -> int =
   if a < 0 then b
@@ -146,18 +169,18 @@ pure func mdEarliestPos(a: int, b: int) -> int =
   else if a < b then a
   else b
 
-pure func mdExtractLoop(rest: string, acc: string, atoms: [InlineRun]) -> MdAtoms {
+pure func mdExtractLoop(rest: string, acc: string, atoms: [InlineRun], keepEmptyLink: bool) -> MdAtoms {
   let tick = find(rest, "`");
   let brk = find(rest, "[");
   let bs = find(rest, "\\");
   let first = mdEarliestPos(mdEarliestPos(tick, brk), bs);
   if first < 0 then { masked: "${acc}${rest}", atoms: reverse(atoms) }
-  else if first == bs then mdExtractEscape(rest, bs, acc, atoms)
-  else if first == tick then mdExtractCode(rest, tick, acc, atoms)
-  else mdExtractLink(rest, brk, acc, atoms)
+  else if first == bs then mdExtractEscape(rest, bs, acc, atoms, keepEmptyLink)
+  else if first == tick then mdExtractCode(rest, tick, acc, atoms, keepEmptyLink)
+  else mdExtractLink(rest, brk, acc, atoms, keepEmptyLink)
 }
 
-pure func mdExtractEscape(rest: string, at: int, acc: string, atoms: [InlineRun]) -> MdAtoms {
+pure func mdExtractEscape(rest: string, at: int, acc: string, atoms: [InlineRun], keepEmptyLink: bool) -> MdAtoms {
   let prefix = substring(rest, 0, at);
   if at + 1 >= length(rest)
   then { masked: "${acc}${prefix}\\", atoms: reverse(atoms) }
@@ -165,8 +188,8 @@ pure func mdExtractEscape(rest: string, at: int, acc: string, atoms: [InlineRun]
     let next = substring(rest, at + 1, at + 2);
     let masked = mdMaskEscapedChar(next);
     if length(masked) > 0
-    then mdExtractLoop(substring(rest, at + 2, length(rest)), "${acc}${prefix}${masked}", atoms)
-    else mdExtractLoop(substring(rest, at + 1, length(rest)), "${acc}${prefix}\\", atoms)
+    then mdExtractLoop(substring(rest, at + 2, length(rest)), "${acc}${prefix}${masked}", atoms, keepEmptyLink)
+    else mdExtractLoop(substring(rest, at + 1, length(rest)), "${acc}${prefix}\\", atoms, keepEmptyLink)
   }
 }
 
@@ -183,19 +206,19 @@ pure func mdMaskEscapedChar(c: string) -> string =
 -- CommonMark §6.1: an opening run of N backticks closes only on a run of
 -- exactly N backticks; unmatched runs stay literal. A single leading+trailing
 -- space is stripped when the span is not all spaces.
-pure func mdExtractCode(rest: string, at: int, acc: string, atoms: [InlineRun]) -> MdAtoms {
+pure func mdExtractCode(rest: string, at: int, acc: string, atoms: [InlineRun], keepEmptyLink: bool) -> MdAtoms {
   let fromTick = substring(rest, at, length(rest));
   let openLen = mdLeadingTicks(fromTick, 0);
   let after = substring(fromTick, openLen, length(fromTick));
   let close = mdFindClosingTicks(after, openLen, 0);
   if close < 0
-  then mdExtractLoop(after, "${acc}${substring(rest, 0, at + openLen)}", atoms)
+  then mdExtractLoop(after, "${acc}${substring(rest, 0, at + openLen)}", atoms, keepEmptyLink)
   else {
     let inner = mdStripCodeSpace(substring(after, 0, close));
     let head = "${acc}${substring(rest, 0, at)}${mdAtomChar()}";
     let run = { text: inner, bold: false, italic: false, underline: false,
                 strike: false, code: true, href: "", vertAlign: "", color: "", highlight: "" };
-    mdExtractLoop(substring(after, close + openLen, length(after)), head, run :: atoms)
+    mdExtractLoop(substring(after, close + openLen, length(after)), head, run :: atoms, keepEmptyLink)
   }
 }
 
@@ -219,45 +242,84 @@ pure func mdStripCodeSpace(raw: string) -> string =
   then substring(raw, 1, length(raw) - 1)
   else raw
 
-pure func mdExtractLink(rest: string, at: int, acc: string, atoms: [InlineRun]) -> MdAtoms {
+pure func mdExtractLink(rest: string, at: int, acc: string, atoms: [InlineRun], keepEmptyLink: bool) -> MdAtoms {
   let after = substring(rest, at + 1, length(rest));
   -- A footnote reference "[^1]" lifts as an atom like a link or code span:
   -- leaving it in the skeleton would let the "]" of the reference pair with
   -- the "(" of a real link further right, mis-pairing both.
-  if startsWith(after, "^") then mdExtractFnRef(rest, at, after, acc, atoms)
-  else mdExtractLinkBody(rest, at, after, acc, atoms)
+  if startsWith(after, "^") then mdExtractFnRef(rest, at, after, acc, atoms, keepEmptyLink)
+  else mdExtractLinkBody(rest, at, after, acc, atoms, keepEmptyLink)
 }
 
-pure func mdExtractFnRef(rest: string, at: int, after: string, acc: string, atoms: [InlineRun]) -> MdAtoms {
+pure func mdExtractFnRef(rest: string, at: int, after: string, acc: string, atoms: [InlineRun], keepEmptyLink: bool) -> MdAtoms {
   let close = find(after, "]");
   if close < 2
-  then mdExtractLoop(after, "${acc}${substring(rest, 0, at)}[", atoms)
+  then mdExtractLoop(after, "${acc}${substring(rest, 0, at)}[", atoms, keepEmptyLink)
   else {
     let whole = substring(rest, at, at + close + 2);
     let head = "${acc}${substring(rest, 0, at)}${mdAtomChar()}";
     let run = { text: whole, bold: false, italic: false, underline: false,
                 strike: false, code: false, href: "", vertAlign: "", color: "", highlight: "" };
-    mdExtractLoop(substring(after, close + 1, length(after)), head, run :: atoms)
+    mdExtractLoop(substring(after, close + 1, length(after)), head, run :: atoms, keepEmptyLink)
   }
 }
 
-pure func mdExtractLinkBody(rest: string, at: int, after: string, acc: string, atoms: [InlineRun]) -> MdAtoms {
-  let close = find(after, "](");
-  let urlPart = if close < 0 then "" else substring(after, close + 2, length(after));
-  let urlEnd = if close < 0 then -1 else mdMatchParen(urlPart, 0, 0);
-  if close < 0 || urlEnd < 0
-  then mdExtractLoop(after, "${acc}${substring(rest, 0, at)}[", atoms)
+pure func mdExtractLinkBody(rest: string, at: int, after: string, acc: string, atoms: [InlineRun], keepEmptyLink: bool) -> MdAtoms {
+  let close = mdFindLinkClose(after, 0);
+  if close < 0
+  then mdExtractLoop(after, "${acc}${substring(rest, 0, at)}[", atoms, keepEmptyLink)
   else {
-    let label = mdMaskEscapes(substring(after, 0, close));
-    let href = mdMaskEscapes(substring(urlPart, 0, urlEnd));
-    -- An empty label still has a destination worth showing.
-    let text = if length(label) > 0 then label else href;
-    let head = "${acc}${substring(rest, 0, at)}${mdAtomChar()}";
-    let run = { text: text, bold: false, italic: false, underline: false,
-                strike: false, code: false, href: href, vertAlign: "", color: "", highlight: "" };
-    mdExtractLoop(substring(urlPart, urlEnd + 1, length(urlPart)), head, run :: atoms)
+    let urlPart = substring(after, close + 2, length(after));
+    let angle = startsWith(urlPart, "<");
+    let urlEnd = if angle then mdMatchAngleDest(urlPart, 1) else mdMatchParen(urlPart, 0, 0);
+    if urlEnd < 0
+    then mdExtractLoop(after, "${acc}${substring(rest, 0, at)}[", atoms, keepEmptyLink)
+    else {
+      let label = mdMaskEscapes(substring(after, 0, close));
+      let href = if angle
+        then mdMaskAngleHref(substring(urlPart, 1, urlEnd))
+        else mdMaskEscapes(substring(urlPart, 0, urlEnd));
+      let nextPos = if angle then urlEnd + 2 else urlEnd + 1;
+      -- An empty label still has a destination worth showing in prose;
+      -- table cells keep empty labels verbatim so blank linked cells round-trip.
+      let text = if keepEmptyLink || length(label) > 0 then label else href;
+      let head = "${acc}${substring(rest, 0, at)}${mdAtomChar()}";
+      let run = { text: text, bold: false, italic: false, underline: false,
+                  strike: false, code: false, href: href, vertAlign: "", color: "", highlight: "" };
+      mdExtractLoop(substring(urlPart, nextPos, length(urlPart)), head, run :: atoms, keepEmptyLink)
+    }
   }
 }
+
+-- Find the first unescaped "](" closing a link label.
+pure func mdFindLinkClose(s: string, offset: int) -> int {
+  let sub = substring(s, offset, length(s));
+  let at = find(sub, "](");
+  if at < 0 then -1
+  else {
+    let pos = offset + at;
+    if mdOddBackslashes(s, pos - 1, false)
+    then mdFindLinkClose(s, pos + 2)
+    else pos
+  }
+}
+
+pure func mdOddBackslashes(s: string, i: int, odd: bool) -> bool =
+  if i < 0 then odd
+  else if charAt(s, i) == "\\" then mdOddBackslashes(s, i - 1, not odd)
+  else odd
+
+-- Index of the ">" closing an angle-bracketed CommonMark link destination
+-- `(<dest>)`, requiring an immediate ")". Returns -1 if malformed.
+pure func mdMatchAngleDest(s: string, i: int) -> int =
+  if i >= length(s) then -1
+  else {
+    let c = charAt(s, i);
+    if c == "\\" then (if i + 1 < length(s) then mdMatchAngleDest(s, i + 2) else -1)
+    else if c == "\n" || c == "\r" || c == "<" then -1
+    else if c == ">" then (if i + 1 < length(s) && charAt(s, i + 1) == ")" then i else -1)
+    else mdMatchAngleDest(s, i + 1)
+  }
 
 -- Index of the ")" closing a link destination, tracking nesting so a URL may
 -- contain balanced parentheses — Wikipedia links routinely do, and taking the
@@ -509,3 +571,17 @@ pure func mdInlineCodeView(source: string) -> [(string, bool)]
     ("**Use `` `foo` `` here**", [("Use ", false), ("`foo`", true), (" here", false)])
   ]
 { map(\r. (r.text, r.code), mdInlineRuns(source)) }
+
+pure func mdCellLinkView(source: string) -> [(string, string)]
+  tests [
+    ("[Read the guide](https://guide.example/?x=1&y=2)", [("Read the guide", "https://guide.example/?x=1&y=2")]),
+    ("[](mailto:help@example.org)", [("", "mailto:help@example.org")]),
+    ("[Other tab](<#'Other tab'!B9>)", [("Other tab", "#'Other tab'!B9")]),
+    ("[Paren](<https://example.com/a)b>)", [("Paren", "https://example.com/a)b")]),
+    ("[Angle](<https://example.com/a\\>b>)", [("Angle", "https://example.com/a>b")]),
+    ("[Docs \\[v2\\]](https://example.com/v2)", [("Docs [v2]", "https://example.com/v2")]),
+    ("[foo\\](bar](https://example.com/x)", [("foo](bar", "https://example.com/x")]),
+    ("[foo\\\\](https://example.com/bs)", [("foo\\", "https://example.com/bs")]),
+    ("https://plain.example/", [("https://plain.example/", "")])
+  ]
+{ map(\r. (r.text, r.href), mdCellInlineRuns(source)) }

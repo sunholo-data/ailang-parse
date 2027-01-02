@@ -349,8 +349,17 @@ pure func cellTextMd(cell: TableCell) -> string {
     else "";
   -- cellDisplayText: a formula cell saved without a value shows "=formula".
   -- Only a formula cell can differ, so the common case skips the call.
-  "${mdEscapeCell(if cell.formula == "" then cell.text else cellDisplayText(cell))}${suffix}"
+  let body = if mdCellHasHref(cell.runs) then inlineMd(cell.text, cell.runs)
+    else if cell.formula == "" then cell.text
+    else cellDisplayText(cell);
+  "${mdEscapeCell(body)}${suffix}"
 }
+
+pure func mdCellHasHref(runs: [InlineRun]) -> bool =
+  match runs {
+    [] => false,
+    r :: rest => length(r.href) > 0 || mdCellHasHref(rest)
+  }
 
 -- A markdown table row is one line, with cells separated by pipes. Cell text
 -- that contains either breaks the grammar: a DOCX cell holding two paragraphs
@@ -394,10 +403,21 @@ pure func mdEmitRuns(runs: [InlineRun], b: bool, i: bool, st: bool, acc: string)
       let body = if r.code then mdInlineCode(r.text) else mdEscapeInline(r.text);
       let noteRef = mdNoteRef(r.href);
       let piece = if length(noteRef) > 0 then noteRef
-        else if length(r.href) > 0 then "[${body}](${r.href})" else body;
+        else if length(r.href) > 0
+        then "[${if r.code then body else replace(body, "]", "\\]")}](${mdLinkDest(r.href)})"
+        else body;
       mdEmitRuns(rest, r.bold, r.italic, r.strike, "${head}${piece}")
     }
   }
+
+-- CommonMark §6.3: wrap destinations containing spaces, parens, angle brackets,
+-- or backslashes in `<...>` so sheet refs like `#'Other tab'!B9` round-trip.
+pure func mdLinkDest(href: string) -> string =
+  if contains(href, " ") || contains(href, "\t") || contains(href, "(")
+     || contains(href, ")") || contains(href, "<") || contains(href, ">")
+     || contains(href, "\\")
+  then "<${replaceMany(href, [("\\", "\\\\"), ("<", "\\<"), (">", "\\>")])}>"
+  else href
 
 pure func mdOpenMarks(b: bool, i: bool, st: bool) -> string =
   "${if b then "**" else ""}${if i then "*" else ""}${if st then "~~" else ""}"

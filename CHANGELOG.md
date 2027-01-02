@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- Markdown table writing and read-back now preserve table-cell hyperlinks (including header cells, blank-label links, angle-bracketed destinations with spaces/parens such as `#'Other tab'!B9`, external `#fragment` targets, relative URIs, and merged/spanned cells) without auto-linking plain URLs or formulas.
 - HTML to Markdown now preserves fenced code, language hints and indentation inside links. The destination follows the example as a separate link so the code appears once (#250).
 - HTML to Markdown now preserves fenced code, language hints and indentation inside definition terms (`<dt>`) (#250).
 - XLSX generation now preserves explicit header-row hyperlinks, internal workbook destinations (`#Sheet!A1`, `#NamedDestination` via OOXML `location`), external `#fragment` targets, and relative URI links on round-trip without auto-linking plain URL strings in headers.

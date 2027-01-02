@@ -48,7 +48,8 @@ It also checks HTML target writing, the 5000-row/5000-link/100-range limits and
 full-sheet range metadata without expanding the worksheet. Missing targets and
 links outside retained cells produce diagnostics. The dedicated fixture stays
 outside the public 87-file corpus; all competitors remain compared on that same
-corpus. XLSX and Markdown generation remain explicit follow-ups below.
+corpus. XLSX and Markdown cell-link generation and read-back are now covered in
+`benchmarks/check_xlsx_hyperlinks.py` and `benchmarks/roundtrip_check.py`.
 
 The legacy audit now covers selected fields in eight cases. In addition to the
 six addressed in PR #114, `pandoc_basic.pptx` and `poi_comment.pptx` have source-
@@ -57,7 +58,6 @@ are not slide pictures.
 
 | Priority | Gap and reproduction | Acceptance criterion |
 |---|---|---|
-| P1 | Markdown cell-link writing (XLSX hyperlink generation and read-back now preserve explicit header links, internal sheet/named destinations, `#fragment` targets, and relative URIs in `xlsx_generator.ail` and `benchmarks/check_xlsx_hyperlinks.py`; Markdown table cells still remain text-only). | Preserve table-cell links through Markdown writing/read-back without breaking `roundtrip_check.py`. |
 | P1 | Nested lists in DOCX cells: `pandoc_table_list.docx` flattens six list items into cell text. Inline run formatting is implemented in [PR #115](https://github.com/sunholo-data/ailang-parse/pull/115). | Design additive nested cell blocks; preserve item depth, order and numbering without changing current text, spans, coordinates or inline runs. Prove parse/generate/read-back behavior. |
 | P2 | Nested HTML structures: source-audited complex HTML has nested lists and tables, while native output flattens nested list type/depth and duplicates nested-table text/cells. | Preserve source item depth and ordered/unordered identity, and emit each table's own rows/cells once. Keep checks derived from source HTML. |
 

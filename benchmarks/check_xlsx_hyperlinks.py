@@ -209,6 +209,44 @@ def check_xlsx_generation(out):
     assert roundtrip['warnings'] == [], f'unexpected warnings on generated XLSX: {roundtrip["warnings"]}'
 
 
+def actual_markdown_tables(blocks):
+    links, shapes = [], []
+    sheet = None
+    for b in blocks:
+        if b.get('type') == 'heading' and b.get('level') == 1:
+            sheet = b.get('text', '')
+        elif b.get('type') == 'table' and sheet is not None:
+            rows = ([b['headers']] if b.get('headers') else []) + b['rows']
+            shapes.append([sheet, len(rows), max(map(len, rows), default=0)])
+            for ri, row in enumerate(rows, 1):
+                for ci, cell in enumerate(row, 1):
+                    if isinstance(cell, dict):
+                        for run in cell.get('runs', []):
+                            if run.get('href'):
+                                links.append({'sheet': sheet, 'row': ri, 'col': ci,
+                                              'text': run['text'], 'href': run['href']})
+    return sorted(links, key=lambda x: (x['sheet'], x['row'], x['col'])), shapes
+
+
+def check_markdown_generation(out):
+    want = expectations()
+    generated = out / 'roundtrip.md'
+    parse(SOURCE, out, convert=generated)
+    # Parse the generated Markdown back and verify every table-cell target
+    # survives at its exact sheet heading and retained (row, col), including
+    # blank labels, internal destinations with spaces, fragments, relative URIs,
+    # and merged cells, without inventing links for plain URLs or formulas.
+    roundtrip = parse(generated, out, convert=out / 'from_md.html')
+    links, shapes = actual_markdown_tables(roundtrip['document']['blocks'])
+    assert links == want['links'], f'generated Markdown cell links differ: got {links}, expected {want["links"]}'
+    assert shapes == want['shapes'], f'generated Markdown table shapes differ: got {shapes}, expected {want["shapes"]}'
+    html = Anchors()
+    html.feed((out / 'from_md.html').read_text())
+    assert Counter(html.links) == Counter(link['href'] for link in want['links']), (
+        f'MD->HTML cell links differ: got {html.links}, expected {[l["href"] for l in want["links"]]}'
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--expect-json', action='store_true')
@@ -228,8 +266,9 @@ def main():
         html.feed((out / 'links.html').read_text())
         assert Counter(html.links) == Counter(link['href'] for link in expectations()['links'])
         check_xlsx_generation(out)
+        check_markdown_generation(out)
         check_bounds(out)
-    print('OK XLSX: 11 source-derived cell targets, HTML & XLSX generation roundtrip, sparse rows, ranges and metadata/row limits')
+    print('OK XLSX: 11 source-derived cell targets, HTML, XLSX & Markdown generation roundtrip, sparse rows, ranges and metadata/row limits')
 
 
 if __name__ == '__main__':
