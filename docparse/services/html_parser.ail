@@ -4,12 +4,12 @@ import std/html (parse)
 import std/xml (XmlNode, Element, xmlElement, findAll, findFirst, getText, getAttr, getChildren, getTag, getAttrMap, nodeKind, NodeKind, KindElement, KindText, KindComment, flatMapChildren)
 import std/option (Some, None, getOrElse)
 import std/result (Ok, Err)
-import std/string (length, trim, find, contains, replace, join, stringToInt, splitAny, stripPrefix)
-import std/list (map, flatMap, filter, concat, any, span, length as listLength)
+import std/string (length, trim, find, contains, replace, join, stringToInt, splitAny, stripPrefix, charAt, substring)
+import std/list (map, flatMap, filter, concat, any, span, foldl, reverse, length as listLength)
 import std/map (lookup)
 import docparse/services/html_layout (htmlLayoutStripEnvelope, htmlLayoutFinish, htmlLayoutDiv, htmlLayoutTableBlocks, htmlLayoutOwnRows, htmlLayoutRowCells)
 import docparse/services/markdown_writer (isCodeStyle, mdInlineCode, renderBlockMd)
-import docparse/types/document (mkListNested, mkHeadingRuns, mkListRuns, mkHeading, mkList, mkText, mkTextRuns, InlineRun, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, LinkBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, scopedCell, mkImageFull, mkTable, mkTableFull, mkSection)
+import docparse/types/document (mkListNested, mkHeadingRuns, mkListRuns, mkHeading, mkList, mkText, mkTextRuns, InlineRun, plainRun, coalesceRuns, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, ImageBlock, SectionBlock, LinkBlock, TableCell, DocMetadata, emptyMetadata, simpleCell, scopedCell, mkImageFull, mkTable, mkTableFull, mkSection)
 
 -- HTML Parser — converts HTML5 to Block ADT.
 -- Pure AILANG implementation using std/html (WHATWG HTML5 spec via
@@ -777,12 +777,133 @@ pure func htmlChildTextSkipTables(node: XmlNode) -> string {
   }
 }
 
+type HtmlCellRunAcc = { chunks: [[InlineRun]], hasContent: bool, afterBlock: bool }
+
+-- Extract inline formatting and link runs for a table cell's own content,
+-- excluding nested <table> subtrees and skipped tags, trimming source
+-- indentation whitespace at the cell boundaries, and separating block
+-- children (<p>, <div>, ...) with a newline. Plain cells keep runs empty.
+pure func htmlCellOwnRuns(cell: XmlNode) -> [InlineRun] {
+  let runs = htmlTrimRuns(htmlCollectCellRuns(cell, htmlNoFmt()));
+  if htmlAnyFormatted(runs) then coalesceRuns(runs) else []
+}
+
+pure func htmlCollectCellRuns(node: XmlNode, fmt: HtmlFmt) -> [InlineRun] {
+  let children = getChildren(node);
+  if listLength(children) == 0
+  then htmlLeafRun(getText(node), fmt)
+  else {
+    let st = foldl(\acc c. htmlCellRunStep(acc, c, fmt),
+                   {chunks: [], hasContent: false, afterBlock: false},
+                   children);
+    flatMap(\rs. rs, reverse(st.chunks))
+  }
+}
+
+pure func htmlCellRunStep(acc: HtmlCellRunAcc, child: XmlNode, fmt: HtmlFmt) -> HtmlCellRunAcc =
+  match nodeKind(child) {
+    KindComment => acc,
+    KindText => htmlCellTextStep(acc, getText(child), fmt),
+    KindElement => htmlCellElemStep(acc, child, fmt)
+  }
+
+pure func htmlCellTextStep(acc: HtmlCellRunAcc, text: string, fmt: HtmlFmt) -> HtmlCellRunAcc =
+  if acc.afterBlock && length(trim(text)) == 0 then acc
+  else if acc.afterBlock then {
+    let clean = htmlTrimLeftAt(text, 0, length(text));
+    let rs = htmlLeafRun(clean, fmt);
+    if listLength(rs) == 0 then acc
+    else {chunks: (plainRun("\n") :: rs) :: acc.chunks, hasContent: true, afterBlock: false}
+  }
+  else {
+    let rs = htmlLeafRun(text, fmt);
+    if listLength(rs) == 0 then acc
+    else {chunks: rs :: acc.chunks, hasContent: acc.hasContent || length(trim(text)) > 0, afterBlock: false}
+  }
+
+pure func htmlCellElemStep(acc: HtmlCellRunAcc, child: XmlNode, fmt: HtmlFmt) -> HtmlCellRunAcc {
+  let tag = getTag(child);
+  if tag == "table" || htmlIsSkippedTag(tag) then acc
+  else if tag == "br" then
+    {chunks: htmlLeafRun("\n", fmt) :: acc.chunks, hasContent: acc.hasContent, afterBlock: false}
+  else if htmlIsBlockTag(tag) then {
+    let inner = htmlTrimRuns(htmlCollectCellRuns(child, htmlApplyTag(fmt, tag, child)));
+    if listLength(inner) == 0 then acc
+    else if acc.hasContent then
+      {chunks: (plainRun("\n") :: inner) :: htmlTrimChunksRight(acc.chunks), hasContent: true, afterBlock: true}
+    else
+      {chunks: [inner], hasContent: true, afterBlock: true}
+  }
+  else {
+    let inner = htmlCollectCellRuns(child, htmlApplyTag(fmt, tag, child));
+    if listLength(inner) == 0 then acc
+    else {
+      let piece = if acc.afterBlock then plainRun("\n") :: inner else inner;
+      {chunks: piece :: acc.chunks, hasContent: acc.hasContent || htmlRunsHaveNonSpace(inner), afterBlock: false}
+    }
+  }
+}
+
+pure func htmlRunsHaveNonSpace(runs: [InlineRun]) -> bool =
+  any(\r. length(trim(r.text)) > 0, runs)
+
+pure func htmlIsSpace(c: string) -> bool =
+  c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\x0c"
+
+pure func htmlTrimLeftAt(s: string, i: int, n: int) -> string =
+  if i >= n then ""
+  else if htmlIsSpace(charAt(s, i)) then htmlTrimLeftAt(s, i + 1, n)
+  else substring(s, i, n)
+
+pure func htmlTrimRightAt(s: string, i: int) -> string =
+  if i <= 0 then ""
+  else if htmlIsSpace(charAt(s, i - 1)) then htmlTrimRightAt(s, i - 1)
+  else substring(s, 0, i)
+
+pure func htmlTrimRuns(runs: [InlineRun]) -> [InlineRun] =
+  htmlTrimRunsRight(htmlTrimRunsLeft(runs))
+
+pure func htmlTrimRunsLeft(runs: [InlineRun]) -> [InlineRun] =
+  match runs {
+    [] => [],
+    r :: rest => {
+      let t = htmlTrimLeftAt(r.text, 0, length(r.text));
+      if length(t) == 0 then htmlTrimRunsLeft(rest)
+      else {r | text: t} :: rest
+    }
+  }
+
+pure func htmlTrimRunsRight(runs: [InlineRun]) -> [InlineRun] =
+  reverse(htmlTrimRunsRightRev(reverse(runs)))
+
+pure func htmlTrimRunsRightRev(runs: [InlineRun]) -> [InlineRun] =
+  match runs {
+    [] => [],
+    r :: rest => {
+      let t = htmlTrimRightAt(r.text, length(r.text));
+      if length(t) == 0 then htmlTrimRunsRightRev(rest)
+      else {r | text: t} :: rest
+    }
+  }
+
+pure func htmlTrimChunksRight(chunks: [[InlineRun]]) -> [[InlineRun]] =
+  match chunks {
+    [] => [],
+    rs :: rest => {
+      let trimmed = htmlTrimRunsRight(rs);
+      if listLength(trimmed) == 0 then htmlTrimChunksRight(rest)
+      else trimmed :: rest
+    }
+  }
+
 -- Parse a <td> or <th> into a TableCell. Reads:
 --   colspan / rowspan → cell merge dimensions
 --   scope (on <th>)   → accessibility-style scope hint ("row" | "col" |
 --                       "rowgroup" | "colgroup"); empty for <td>.
+--   runs              → inline formatting and links for cell content.
 pure func htmlParseTableCell(cell: XmlNode) -> TableCell {
   let text = htmlCellOwnText(cell);
+  let runs = htmlCellOwnRuns(cell);
   let colSpanStr = getOrElse(getAttr(cell, "colspan"), "1");
   let colSpan = htmlParseIntDefault(colSpanStr);
   let rowSpanStr = getOrElse(getAttr(cell, "rowspan"), "1");
@@ -790,7 +911,7 @@ pure func htmlParseTableCell(cell: XmlNode) -> TableCell {
   let scope = if getTag(cell) == "th"
               then getOrElse(getAttr(cell, "scope"), "")
               else "";
-  {text: text, colSpan: colSpan, rowSpan: rowSpan, merged: false, scope: scope, align: "", runs: [], fill: "", color: "", formula: ""}
+  {text: text, colSpan: colSpan, rowSpan: rowSpan, merged: false, scope: scope, align: "", runs: runs, fill: "", color: "", formula: ""}
 }
 
 -- Parse an integer string for colspan/rowspan values
@@ -1024,3 +1145,61 @@ pure func verifyHtmlInlineBackticks(html: string) -> (string, [(string, bool)])
     _ => ("", [])
   }
 }
+
+pure func htmlRunSummary(r: InlineRun) -> (string, bool, bool, bool, string, string) =
+  (r.text, r.bold, r.italic, r.code, r.vertAlign, r.href)
+
+pure func htmlTableCellRunsShape(block: Block) -> [[[(string, bool, bool, bool, string, string)]]] =
+  match block {
+    TableBlock(t) =>
+      concat([map(\c. map(htmlRunSummary, c.runs), t.headers)],
+             map(\row. map(\c. map(htmlRunSummary, c.runs), row), t.rows)),
+    _ => []
+  }
+
+pure func verifyHtmlTableCellRuns(html: string) -> [[[[(string, bool, bool, bool, string, string)]]]]
+  tests [
+    -- Header and body cells preserve inline runs; plain cells keep runs empty
+    ("<table><tr><th><strong>Name</strong></th><th><a href=\"https://example.com/docs\">Docs</a></th></tr><tr><td>Plain</td><td>Use <code>cli</code> and <em>fast</em> km<sup>2</sup></td></tr></table>",
+     [[[[("Name", true, false, false, "", "")],
+        [("Docs", false, false, false, "", "https://example.com/docs")]],
+       [[],
+        [("Use ", false, false, false, "", ""),
+         ("cli", false, false, true, "", ""),
+         (" and ", false, false, false, "", ""),
+         ("fast", false, true, false, "", ""),
+         (" km", false, false, false, "", ""),
+         ("2", false, false, false, "superscript", "")]]]]),
+    -- Nested tables do not leak runs into outer cell; inner table keeps its own runs
+    ("<table><tr><td>See <a href=\"https://example.com\">ref</a><table><tr><td><strong>Inner</strong></td></tr></table></td></tr></table>",
+     [[[[("See ", false, false, false, "", ""),
+         ("ref", false, false, false, "", "https://example.com")]]],
+      [[[("Inner", true, false, false, "", "")]]]]),
+    -- Source whitespace around cell content is trimmed; multi-paragraph cells separate with newline
+    ("<table><tr><td>\n  <strong>Core</strong> and <a href=\"https://example.com/a)b\">guide</a>\n</td><td>\n  <p>First</p>\n  <p><strong>Second</strong></p>\n</td></tr></table>",
+     [[[[("Core", true, false, false, "", ""),
+         (" and ", false, false, false, "", ""),
+         ("guide", false, false, false, "", "https://example.com/a)b")],
+        [("First\n", false, false, false, "", ""),
+         ("Second", true, false, false, "", "")]]]]),
+    -- Skipped tags are omitted and anchor-only # links keep plain cells empty
+    ("<table><tr><td><style>.x{}</style><strong>Safe</strong><script>bad()</script></td><td><a href=\"#top\">Top</a></td></tr></table>",
+     [[[[("Safe", true, false, false, "", "")], []]]]),
+    -- Nested formatting in links, backtick code, inline-before-block, multiline links, and whitespace-only formatted cells
+    ("<table><tr><td><a href=\"https://example.com\"><strong>Bold</strong> link</a></td><td><code>`foo`</code></td><td>Intro  \n  <p><strong>Next</strong></p></td><td><a href=\"https://example.com/ml\">Line 1<br/>Line 2</a></td><td><strong>   </strong></td></tr></table>",
+     [[[[("Bold", true, false, false, "", "https://example.com"),
+         (" link", false, false, false, "", "https://example.com")],
+        [("`foo`", false, false, true, "", "")],
+        [("Intro\n", false, false, false, "", ""),
+         ("Next", true, false, false, "", "")],
+        [("Line 1\nLine 2", false, false, false, "", "https://example.com/ml")],
+        []]]])
+  ]
+{ map(htmlTableCellRunsShape, parseHtml(html)) }
+
+pure func verifyHtmlTableLinkMarkdown(html: string) -> string
+  tests [
+    ("<table><tr><th><a href=\"https://example.com/a)b\">Docs</a></th></tr><tr><td><strong>Ok</strong></td></tr></table>",
+     "| [Docs](<https://example.com/a)b>) |\n| --- |\n| **Ok** |\n\n")
+  ]
+{ join("", map(renderBlockMd, parseHtml(html))) }

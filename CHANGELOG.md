@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- HTML table parsing now preserves inline formatting (`<strong>`, `<em>`, `<code>`, `<u>`, `<del>`, `<sup>`, `<sub>`) and hyperlinks (`<a href>`) as structured `TableCell.runs` on `<th>`/`<td>` cells (excluding nested tables and skipped tags), so HTML conversions to DOCX, XLSX, HTML, and Markdown keep real formatting and clickable links instead of literal Markdown markers.
 - HTML to Markdown preserves code fences, language hints and indentation for `<pre>` blocks inside `<ins>` and `<del>` (#250).
 - Markdown table writing and read-back now preserve table-cell hyperlinks (including header cells, blank-label links, angle-bracketed destinations with spaces/parens such as `#'Other tab'!B9`, external `#fragment` targets, relative URIs, and merged/spanned cells) without auto-linking plain URLs or formulas.
 - HTML to Markdown now preserves fenced code, language hints and indentation inside links. The destination follows the example as a separate link so the code appears once (#250).
