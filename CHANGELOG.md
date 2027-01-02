@@ -9,6 +9,7 @@ separately — see `sdks/` for per-SDK changelogs.
 
 ---
 ## [Unreleased]
+- EML parsing for `multipart/alternative` messages now preserves hyperlinks from the sibling `text/html` part (including nested `multipart/related` wrappers, base64/quoted-printable decoding, and anchors inside paragraphs, headings, lists, tables, and sections) as additive `LinkBlock` entries while keeping the `text/plain` body block unchanged.
 - HTML table parsing now preserves inline formatting (`<strong>`, `<em>`, `<code>`, `<u>`, `<del>`, `<sup>`, `<sub>`) and hyperlinks (`<a href>`) as structured `TableCell.runs` on `<th>`/`<td>` cells (excluding nested tables and skipped tags), so HTML conversions to DOCX, XLSX, HTML, and Markdown keep real formatting and clickable links instead of literal Markdown markers.
 - HTML to Markdown preserves code fences, language hints and indentation for `<pre>` blocks inside `<ins>` and `<del>` (#250).
 - Markdown table writing and read-back now preserve table-cell hyperlinks (including header cells, blank-label links, angle-bracketed destinations with spaces/parens such as `#'Other tab'!B9`, external `#fragment` targets, relative URIs, and merged/spanned cells) without auto-linking plain URLs or formulas.

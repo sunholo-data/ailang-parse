@@ -14,7 +14,7 @@ import std/string (length, substring, find, split, join, trim, toLower, startsWi
 import std/list (map, flatMap, filter, foldl, concat, reverse, length as listLength)
 import std/option (Option, Some, None)
 import std/bytes (fromBase64, toBase64, toString as bytesToString, fromString as stringToBytes, fromInts, toInts)
-import docparse/types/document (mkText, Block, TextBlock, HeadingBlock, SectionBlock, DocMetadata, emptyMetadata, mkSection, mkNamedSection)
+import docparse/types/document (mkText, Block, TextBlock, HeadingBlock, TableBlock, ListBlock, SectionBlock, LinkBlock, TableCell, InlineRun, DocMetadata, emptyMetadata, mkSection, mkNamedSection)
 import docparse/services/html_parser (parseHtml)
 import docparse/services/csv_parser (parseCsv)
 import docparse/services/markdown_parser (parseMarkdown)
@@ -320,9 +320,125 @@ pure func emlFindPartByMime(parts: [string], mimeType: string) -> Option[string]
     }
   }
 
--- For multipart/alternative: pick text/plain, fall back to text/html, then first part.
--- RFC 2046 §5.1.4 — the last part a reader can display is "most faithful", but
--- for programmatic/AI use plain text is almost always the right choice.
+-- Find a non-attachment text/html part directly or inside nested multipart
+-- containers (e.g. multipart/alternative holding [text/plain, multipart/related
+-- (text/html, cid images)]).
+pure func emlFindHtmlPart(parts: [string]) -> Option[string] =
+  match emlFindHtmlPartDirect(parts) {
+    Some(part) => Some(part),
+    None => emlFindHtmlPartNested(parts)
+  }
+
+pure func emlFindHtmlPartDirect(parts: [string]) -> Option[string] =
+  match parts {
+    [] => None,
+    part :: rest => {
+      let sp = emlSplitHeaderBody(part);
+      let headers = emlParseHeaders(sp.headers);
+      let ct = emlExtractMimeType(emlGetHeader(headers, "content-type"));
+      let disp = toLower(emlGetHeader(headers, "content-disposition"));
+      if ct == "text/html" && contains(disp, "attachment") == false then Some(part)
+      else emlFindHtmlPartDirect(rest)
+    }
+  }
+
+pure func emlFindHtmlPartNested(parts: [string]) -> Option[string] =
+  match parts {
+    [] => None,
+    part :: rest => {
+      let sp = emlSplitHeaderBody(part);
+      let headers = emlParseHeaders(sp.headers);
+      let ct = emlGetHeader(headers, "content-type");
+      let baseType = emlExtractMimeType(ct);
+      if startsWith(baseType, "multipart/") then {
+        let boundary = emlExtractBoundary(ct);
+        if length(boundary) == 0 then emlFindHtmlPartNested(rest)
+        else match emlFindHtmlPart(emlSplitMultipart(sp.body, boundary)) {
+          Some(found) => Some(found),
+          None => emlFindHtmlPartNested(rest)
+        }
+      }
+      else emlFindHtmlPartNested(rest)
+    }
+  }
+
+-- Is an HTML href worth preserving as a LinkBlock?
+-- Drops empty values, fragment-only page anchors (#section), and script/data URIs.
+pure func emlIsUsableHref(href: string) -> bool {
+  let h = trim(href);
+  let lower = toLower(h);
+  length(h) > 0 &&
+  startsWith(h, "#") == false &&
+  startsWith(lower, "javascript:") == false &&
+  startsWith(lower, "vbscript:") == false &&
+  startsWith(lower, "data:") == false
+}
+
+pure func emlPrependRunLink(href: string, textAcc: string, acc: [Block]) -> [Block] {
+  let label = trim(textAcc);
+  if emlIsUsableHref(href) && length(label) > 0
+  then LinkBlock({text: label, href: trim(href), title: ""}) :: acc
+  else acc
+}
+
+-- Extract LinkBlocks from InlineRuns, coalescing adjacent runs that share the
+-- same href (e.g. `<a href="...">Annual <strong>Report</strong></a>`).
+pure func emlExtractLinksFromRunsAcc(runs: [InlineRun], curHref: string, curText: string, acc: [Block]) -> [Block] =
+  match runs {
+    [] => reverse(emlPrependRunLink(curHref, curText, acc)),
+    r :: rest => {
+      let h = trim(r.href);
+      if length(h) == 0 then
+        emlExtractLinksFromRunsAcc(rest, "", "", emlPrependRunLink(curHref, curText, acc))
+      else if h == curHref then
+        emlExtractLinksFromRunsAcc(rest, curHref, "${curText}${r.text}", acc)
+      else
+        emlExtractLinksFromRunsAcc(rest, h, r.text, emlPrependRunLink(curHref, curText, acc))
+    }
+  }
+
+pure func emlExtractLinksFromRuns(runs: [InlineRun]) -> [Block] =
+  emlExtractLinksFromRunsAcc(runs, "", "", [])
+
+pure func emlExtractLinksFromCells(cells: [TableCell]) -> [Block] =
+  flatMap(\c. if c.merged then [] else emlExtractLinksFromRuns(c.runs), cells)
+
+pure func emlExtractLinksFromBlock(block: Block) -> [Block] =
+  match block {
+    LinkBlock(l) =>
+      if emlIsUsableHref(l.href) then {
+        let label = trim(l.text);
+        [LinkBlock({text: if length(label) > 0 then label else "(link)", href: trim(l.href), title: l.title})]
+      }
+      else [],
+    TextBlock(t) => emlExtractLinksFromRuns(t.runs),
+    HeadingBlock(h) => emlExtractLinksFromRuns(h.runs),
+    ListBlock(l) => flatMap(emlExtractLinksFromRuns, l.itemRuns),
+    TableBlock(tb) => concat(
+      emlExtractLinksFromCells(tb.headers),
+      flatMap(emlExtractLinksFromCells, tb.rows)
+    ),
+    SectionBlock(s) => emlExtractLinksFromBlocks(s.blocks),
+    _ => []
+  }
+
+pure func emlExtractLinksFromBlocks(blocks: [Block]) -> [Block] =
+  flatMap(emlExtractLinksFromBlock, blocks)
+
+pure func emlDecodeHtmlPartLinks(part: string) -> [Block] {
+  let sp = emlSplitHeaderBody(part);
+  let headers = emlParseHeaders(sp.headers);
+  let enc = emlGetHeader(headers, "content-transfer-encoding");
+  let cs = emlExtractCharset(emlGetHeader(headers, "content-type"));
+  let decoded = emlDecodeBody(sp.body, enc, cs);
+  emlExtractLinksFromBlocks(parseHtml(decoded))
+}
+
+-- For multipart/alternative: keep text/plain as the body block, and also mine
+-- any sibling text/html part (direct or nested inside multipart/related) for
+-- hyperlinks so URLs omitted or stripped from the plaintext alternative survive
+-- as LinkBlocks. Falls back to text/html, then first part, when no text/plain
+-- alternative exists.
 pure func emlSelectAlternativePart(parts: [string]) -> [Block] {
   let plainPart = emlFindPartByMime(parts, "text/plain");
   match plainPart {
@@ -332,7 +448,12 @@ pure func emlSelectAlternativePart(parts: [string]) -> [Block] {
       let enc = emlGetHeader(headers, "content-transfer-encoding");
       let cs = emlExtractCharset(emlGetHeader(headers, "content-type"));
       let decoded = emlDecodeBody(sp.body, enc, cs);
-      [mkText(decoded, "Normal", 0)]
+      let plainBlock = mkText(decoded, "Normal", 0);
+      let htmlLinks = match emlFindHtmlPart(parts) {
+        Some(hPart) => emlDecodeHtmlPartLinks(hPart),
+        None => []
+      };
+      plainBlock :: htmlLinks
     },
     None => {
       let htmlPart = emlFindPartByMime(parts, "text/html");
