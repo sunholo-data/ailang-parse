@@ -1,6 +1,6 @@
 # Multipart/alternative hyperlink loss — investigation
 
-**Status**: INVESTIGATING (2026-08-14)
+**Status**: Implemented (pending release) — `emlSelectAlternativePart` in `docparse/services/eml_parser.ail` now keeps the `text/plain` body block unchanged and appends `LinkBlock` entries mined from any non-attachment sibling `text/html` part (direct or nested inside `multipart/related`), covering block anchors and inline link runs across paragraphs, headings, lists, tables, and sections while filtering fragment-only and unsafe schemes.
 **Theme**: `emlSelectAlternativePart` picks `text/plain` and never looks at
 the sibling `text/html` part when both exist — so every `LinkBlock`/`href`
 the HTML part would have produced is silently thrown away for the single

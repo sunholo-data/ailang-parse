@@ -9,7 +9,7 @@ import std/string (contains, join)
 import std/list (flatMap, length as listLength)
 import std/bytes (fromBase64, toBase64, toString as bytesToString, fromString as stringToBytes)
 import std/option (Some, None)
-import docparse/types/document (Block, TextBlock, SectionBlock)
+import docparse/types/document (Block, TextBlock, SectionBlock, LinkBlock)
 import docparse/services/eml_parser (parseEml)
 
 -- The first text block with a given style anywhere in a block tree.
@@ -148,4 +148,95 @@ export pure func testEmlRfc822InlineIsAnAttachment() -> bool
   emlPTFindStyle(blocks, "attachment-meta") == "attachment.eml (message/rfc822)" &&
   emlPTFindStyle(blocks, "attachment-ext") == "eml" &&
   contains(join("|", emlPTAllStyle(blocks, "Normal")), "The original body.")
+}
+
+-- ============================================================
+-- Tests: multipart/alternative HTML hyperlink preservation
+-- ============================================================
+
+-- Collect (text, href, title) for every LinkBlock in a block tree, in order.
+pure func emlPTAllLinks(blocks: [Block]) -> [(string, string, string)] =
+  flatMap(\b. match b {
+    LinkBlock(l) => [(l.text, l.href, l.title)],
+    SectionBlock(s) => emlPTAllLinks(s.blocks),
+    _ => []
+  }, blocks)
+
+pure func emlPTAltMessage(plainBody: string, htmlHeaders: string, htmlBody: string) -> string =
+  "From: broker@example.com\nSubject: Documents\nMIME-Version: 1.0\nContent-Type: multipart/alternative; boundary=\"ALT1\"\n\n--ALT1\nContent-Type: text/plain; charset=utf-8\n\n${plainBody}\n--ALT1\n${htmlHeaders}\n\n${htmlBody}\n--ALT1--\n"
+
+-- A multipart/alternative email with both text/plain and text/html keeps the
+-- plaintext body unchanged and appends links extracted across block anchors,
+-- paragraphs (including multi-run formatted anchors), headings, list items,
+-- table headers/cells, and semantic sections while filtering out fragment-only
+-- and unsafe hrefs.
+export pure func testEmlAltPreservesInlineAndBlockHtmlLinks() -> bool
+  tests [((), true)]
+{
+  let html = "<html><body><h2><a href=\"https://example.com/news\">Top Story</a></h2><p>Read <a href=\"https://example.com/changelog\">changelog</a> and <a href=\"https://example.com/doc.pdf\">Annual <strong>Report</strong></a>.</p><div><a href=\"https://example.com/brochure\" title=\"PDF Brochure\">Download Brochure</a></div><ul><li>Try <a href=\"https://example.com/demo\">live demo</a></li></ul><table><tr><th><a href=\"https://example.com/col\">Document</a></th></tr><tr><td><a href=\"https://example.com/file/1\">Salgsopstilling</a></td></tr></table><footer><a href=\"mailto:support@example.com\">Support</a><a href=\"#top\">Top</a><a href=\"javascript:alert(1)\">Bad</a></footer></body></html>";
+  let blocks = parseEml(emlPTAltMessage("Plain summary text.", "Content-Type: text/html; charset=utf-8", html));
+  let body = emlPTFindStyle(blocks, "Normal");
+  let links = emlPTAllLinks(blocks);
+  body == "Plain summary text.\n" &&
+  links == [
+    ("Top Story", "https://example.com/news", ""),
+    ("changelog", "https://example.com/changelog", ""),
+    ("Annual Report", "https://example.com/doc.pdf", ""),
+    ("Download Brochure", "https://example.com/brochure", "PDF Brochure"),
+    ("live demo", "https://example.com/demo", ""),
+    ("Document", "https://example.com/col", ""),
+    ("Salgsopstilling", "https://example.com/file/1", ""),
+    ("Support", "mailto:support@example.com", "")
+  ]
+}
+
+-- Real Gmail/Outlook/Apple Mail messages often nest the HTML alternative inside
+-- multipart/related alongside inline cid images, and encode it as
+-- quoted-printable. Both layers must be unwrapped so hyperlinks survive.
+export pure func testEmlAltPreservesLinksFromNestedMultipartRelated() -> bool
+  tests [((), true)]
+{
+  let msg = "From: broker@example.com\nSubject: Boligmateriale\nMIME-Version: 1.0\nContent-Type: multipart/alternative; boundary=\"ALT2\"\n\n--ALT2\nContent-Type: text/plain; charset=utf-8\n\nPlain body with stripped link.\n--ALT2\nContent-Type: multipart/related; boundary=\"REL2\"; type=\"text/html\"\n\n--REL2\nContent-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: quoted-printable\n\n<html><body><table><tr><td><a href=3D\"https://example.com/api/Documents/abc?a=3D1&amp;b=3D2\">Salgsopstilling</a></td></tr></table></body></html>\n--REL2\nContent-Type: image/png\nContent-ID: <logo@example.com>\nContent-Transfer-Encoding: base64\n\niVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAHAwqtQAAAABJRU5ErkJggg==\n--REL2--\n--ALT2--\n";
+  let blocks = parseEml(msg);
+  emlPTFindStyle(blocks, "Normal") == "Plain body with stripped link.\n" &&
+  emlPTAllLinks(blocks) == [("Salgsopstilling", "https://example.com/api/Documents/abc?a=1&b=2", "")]
+}
+
+-- Base64-encoded text/html alternative decodes before link extraction.
+export pure func testEmlAltBase64HtmlPartLinks() -> bool
+  tests [((), true)]
+{
+  let html = "<html><body><p>Open <a href=\"https://example.com/invoice/42\">Invoice 42</a>.</p></body></html>";
+  let b64 = toBase64(stringToBytes(html));
+  let blocks = parseEml(emlPTAltMessage(
+    "Plain invoice text.",
+    "Content-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: base64",
+    b64
+  ));
+  emlPTFindStyle(blocks, "Normal") == "Plain invoice text.\n" &&
+  emlPTAllLinks(blocks) == [("Invoice 42", "https://example.com/invoice/42", "")]
+}
+
+-- A multipart/alternative whose HTML part has no links emits no extra blocks.
+export pure func testEmlAltWithoutHtmlLinksIsUnchanged() -> bool
+  tests [((), true)]
+{
+  let blocks = parseEml(emlPTAltMessage(
+    "Plain only content.",
+    "Content-Type: text/html; charset=utf-8",
+    "<html><body><p><strong>Plain</strong> only content.</p></body></html>"
+  ));
+  listLength(blocks) == 2 &&
+  listLength(emlPTAllLinks(blocks)) == 0 &&
+  emlPTFindStyle(blocks, "Normal") == "Plain only content.\n"
+}
+
+-- An attached HTML file inside a nested multipart/mixed is not treated as the
+-- alternative HTML body.
+export pure func testEmlAltSkipsHtmlAttachmentInsideMixed() -> bool
+  tests [((), true)]
+{
+  let msg = "From: sender@example.com\nSubject: Test\nMIME-Version: 1.0\nContent-Type: multipart/alternative; boundary=\"ALT3\"\n\n--ALT3\nContent-Type: text/plain; charset=utf-8\n\nPlain body.\n--ALT3\nContent-Type: multipart/mixed; boundary=\"MIX3\"\n\n--MIX3\nContent-Type: text/html; name=\"attached.html\"\nContent-Disposition: attachment; filename=\"attached.html\"\n\n<html><body><a href=\"https://example.com/not-body\">Attached</a></body></html>\n--MIX3--\n--ALT3--\n";
+  let blocks = parseEml(msg);
+  listLength(emlPTAllLinks(blocks)) == 0
 }
